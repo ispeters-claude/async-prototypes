@@ -25,7 +25,7 @@ Everything under "Observed" was run or measured. "Reading" is inference.
 
 | File | What |
 |---|---|
-| `handle.hpp`, `payload.hpp`, `env.hpp`, `algos.hpp`, `sched.hpp` | `typed-handle/`'s protocol and algorithms, unchanged |
+| `handle.hpp`, `payload.hpp`, `env.hpp`, `algos.hpp`, `sched.hpp` | `typed-handle/`'s protocol and algorithms, with receivers reduced to one pointer that a child needn't store ("Receivers", below) |
 | `stack.hpp` | The async stack: a strand of slabs with `push`, `top` and `pop_to`, and `get_frame_allocator` |
 | `function.hpp` | The stand-in `function`, its generated entry point, `submit`, the continuation record and the four destination designs; `erase_handles` |
 | `kv.hpp` | The bodies, the interfaces they're behind, the root |
@@ -112,6 +112,40 @@ In statically composed code every build uses the member template,
 `destination<Sig>()`, which is the half of 5A they all share. A chain of
 erased pass-through layers chains `CHAIN`'s calls, one per layer.
 
+### Receivers
+
+A typed receiver is the pointer to its parent's operation and nothing
+else. It derives from `operation_handle<R, Op>`, which holds the `Op*` and
+provides the receiver's members, `complete<Sig>()`, `destination<Sig>()`
+and `get_env()`. `R` writes private static functions of `Op&`:
+`resume<Sig>`, `destination_for<Sig>` and `env_for`. The static hooks can't
+take the members' names, because a static `destination<Sig>` in `R` would
+hide the base's member. The root's receiver was the only one holding more
+(the strand), which is now in the root's state.
+
+Where the child's place in `Op` is fixed, `R` also writes
+`parent_of(child)`, which finds `Op` from the child's address, and the base
+turns that into P3986R1's `make_receiver_for`. `TH_INLINE_RECEIVERS`
+decides, per build, whether an operation stores such a receiver or holds
+an empty `inlined_receiver` that makes it again from the operation's own
+address whenever it's used. The member's type is `receiver_member_t<R,
+Self>`. Every typed receiver on the measured paths can be inlined: a
+body's `await_rcvr` (its awaited call's), and every algorithm's. Three
+kinds can't:
+
+- the erased receivers (`fn_receiver`, `erased_receiver`): the caller's
+  record isn't at a fixed offset from the callee's operation;
+- the roots: their state doesn't contain the operation;
+- `erase_boundary`'s: it's held by a base of the operation, not by the
+  operation the parent knows.
+
+The offset is computed against a stand-in address (`container_of`), as
+`offsetof` was classically implemented: formally undefined, and folded to
+a constant. `offsetof` itself can't name a child that is a base class or
+sits in a slot, as several of these do. In debug builds each inlined
+receiver checks, when it's constructed, that the parent it computes is the
+one its child was connected to.
+
 ### The bodies
 
 Each body is an operation state written as a compiler would lower its
@@ -145,23 +179,26 @@ direct-style source, given in `kv.hpp` beside it. The rules:
 
 `cmake --workflow --preset gcc-debug` builds and runs everything with the
 rest of the repository. `ctest -R '^slice\.'` runs just these: the checks
-in all 16 configurations (four modes by four destination designs), a short
-run of every bench scenario, and the build-time chain at depth 16.
+in all 32 configurations (four modes by four destination designs, with
+receivers stored or inlined), a short run of every bench scenario, and the
+build-time chain at depth 16.
 
 By hand, with `$STDEXEC` stdexec's `include` directory at 30acdb0:
 
 ```sh
 g++ -std=c++23 -O1 -fsanitize=address,undefined -DSLICE_COUNT -isystem "$STDEXEC" \
-  -DTH_MODE=3 -DSLICE_DEST=0 checks.cpp stores.cpp -o checks && ./checks
+  -DTH_MODE=3 -DSLICE_DEST=0 -DTH_INLINE_RECEIVERS=1 checks.cpp stores.cpp -o checks && ./checks
 ./cg.sh g++ 1000; ./cg.sh clang++ 1000      # STDEXEC defaults to a preset's copy
+CONFIGS="3:0:0 3:0:1" ./cg.sh g++ 1000       # TH_MODE:SLICE_DEST:TH_INLINE_RECEIVERS
 ./time.sh g++ 500000; ./build_time.sh g++
 ```
 
 Measured with GCC 13.3 and Clang 18.1, libstdc++, at `-O2 -DNDEBUG`,
 statically linked, on x86-64. The callees are in their own translation
 unit, built without LTO. In the `gcc-debug` preset the checks run under
-ASan and UBSan, and all 21 tests pass. Clang ran the checks in TYPED and
-VARIANT without sanitizers, because the sandbox lacks their runtimes. Both compilers build everything with
+ASan and UBSan, and all 37 tests pass. Clang ran the checks in TYPED and
+VARIANT, receivers stored and inlined, without sanitizers, because the
+sandbox lacks their runtimes. Both compilers build everything with
 `-Wall -Wextra -Wpedantic` and no warnings.
 
 ## Observed
@@ -434,6 +471,68 @@ three changes, measured one at a time. VARIANT, `CHAIN`:
     as one pointer to their tuple. `submit` takes four arguments, five in
     `OUT`.
 
+### Receivers: one pointer, and inlined
+
+Counted against the tip before this change (286574e), built and counted
+in the same run, VARIANT.
+
+22. **Making the hooks static changed no layer's code.** With receivers
+    stored, every scenario's count is within 2 instructions of 286574e's,
+    with both compilers and in all four designs, and every indirect-branch
+    count is identical. The difference is the same at depth 1 and depth
+    40 (Clang: +2 in both), so it isn't in the layers. The root changed
+    (its strand moved into its state), which is the likely source; that
+    isn't confirmed.
+23. **Inlining takes 8 bytes per stored receiver out of the frames.** Each
+    waiting body stops storing its awaited call's `await_rcvr`, 8 B of a
+    pass-through layer's 128 (6%). Frame storage, stored → inlined:
+
+    | | CHAIN | ONCE | RECORD | OUT |
+    |---|---|---|---|---|
+    | `get_miss` | 136 → 128 B | 144 → 136 | 144 → 136 | 152 → 144 |
+    | `tier_secondary` | 232 → 216 | 264 → 248 | 264 → 248 | 272 → 256 |
+    | `pass8_value` | 1,024 → 960 | 1,152 → 1,088 | 1,152 → 1,088 | 1,216 → 1,152 |
+    | `pass40_value` | 5,120 → 4,800 | 5,760 → 5,440 | 5,760 → 5,440 | 6,080 → 5,760 |
+    | `five_value` | 256 → 240 | 336 → 320 | 336 → 320 | 352 → 336 |
+    | `generic_then` | 104 → 88 | 104 → 88 | 104 → 88 | 112 → 96 |
+
+    `generic_then` saves two receivers: the wrapper's and `then`'s.
+24. **It also saves 2 to 5 instructions per layer, and no indirect
+    branches.** Per erased pass-through layer (`pass8_value` less
+    `pass1_value`, over 7), stored → inlined: GCC `CHAIN` 168 → 164,
+    `ONCE` 181 → 176, `RECORD` 168 → 165, `OUT` 173 → 170; Clang 208 →
+    205, 220 → 216, 210 → 208, 217 → 215. Instructions, stored → inlined,
+    GCC (Clang):
+
+    | | CHAIN | ONCE | RECORD | OUT |
+    |---|---|---|---|---|
+    | `get_miss` | 668 → 664 (694 → 691) | 670 → 667 (696 → 694) | 655 → 652 (659 → 657) | 653 → 650 (664 → 662) |
+    | `tier_secondary` | 834 → 829 (935 → 930) | 863 → 856 (959 → 953) | 828 → 824 (932 → 929) | 836 → 832 (943 → 940) |
+    | `pass1_value` | 541 → 537 (605 → 602) | 557 → 552 (619 → 615) | 537 → 534 (603 → 601) | 544 → 541 (613 → 611) |
+    | `pass8_value` | 1717 → 1685 (2061 → 2037) | 1824 → 1784 (2159 → 2127) | 1713 → 1689 (2073 → 2057) | 1755 → 1731 (2132 → 2116) |
+    | `pass40_value` | 7461 → 7301 (9085 → 8962) | 7984 → 7802 (9567 → 9422) | 7457 → 7355 (9161 → 9096) | 7679 → 7541 (9462 → 9361) |
+    | `five_value` | 713 → 705 (791 → 785) | 775 → 761 (847 → 835) | 721 → 715 (801 → 797) | 730 → 724 (817 → 813) |
+    | `generic_then` | 281 → 279 (264 → 263) | 282 → 280 (265 → 264) | 278 → 275 (260 → 258) | 280 → 277 (264 → 261) |
+
+25. **Finding 6 stands.** `CHAIN` gains about one instruction per layer
+    more than the pointer tables. At depth 8 it costs 1,685 against
+    `RECORD`'s 1,689 and `OUT`'s 1,731 with GCC (was 1,717, 1,713,
+    1,755), and 2,037 against 2,057 and 2,116 with Clang, still one more
+    indirect branch per layer. That `CHAIN` gains more is likely because its
+    destination function reaches the caller's operation through the
+    receiver at every layer, a load inlining removes, where the pointer
+    tables do that once, at `start` (inference). The larger gain expected
+    for chains, offsets composing into one constant, needs a chain the
+    compiler can see through. Across `function`s each layer is behind
+    indirect calls, so each saves only its own load. The bench's only
+    statically composed chain is `generic_then`'s two levels.
+26. **No timing separates any of this.** In the same run, 286574e and this
+    change with receivers stored, whose layers compile to the same code,
+    differed by up to 38% in a scenario (`or_else_value`, Clang, the better
+    of two runs of each), and the synchronous scenarios, whose code didn't
+    change at all, by up to 27%. Inlining's effect is 2 to 3% of the
+    instructions. The VM was noisier than for 9 above.
+
 ## Reading
 
 1. **The decision tree's third step comes out "yes": 4A.** Chaining
@@ -472,6 +571,12 @@ three changes, measured one at a time. VARIANT, `CHAIN`:
    modes are the same. In composed code, VARIANT's build time is the
    cost, and `erase_handles` contains it for one indirect call per
    crossing. TYPED offers no such trade: it erases at every merge.
+6. **Inlined receivers are worth having, and decide nothing between the
+   designs.** They take 6% out of every waiting frame and 2 to 5
+   instructions out of every layer, in all four designs alike, so 1 (4A)
+   stands. With 4A, `fn_receiver` needs no `out`, which leaves the record
+   and the strand: the two-word receiver 4 asks for. Whether the strand
+   belongs in the receiver or behind the record is still open.
 
 ## What it doesn't show
 
@@ -491,3 +596,5 @@ three changes, measured one at a time. VARIANT, `CHAIN`:
 - Code size of the bodies, MSVC, other architectures, CFI or retpolines,
   and a machine that isn't a shared VM.
 - The P4014 acceptance suite (W-151).
+- Inlined receivers in long statically composed chains, and their effect
+  on build time.
