@@ -74,6 +74,18 @@ The caller pushes the callee's frame on its strand, either at `connect`
 resume function destroys the callee's operation and pops its frame, then
 carries on. So the frame is gone before the caller's code runs.
 
+Fusing `connect` and `start` into one call isn't new. Eric Niebler's
+`submit` in stdexec ([954159ad](https://github.com/NVIDIA/stdexec/commit/954159ad82386b3564ea4125d9f4b7a68ccb912c),
+[#1519](https://github.com/NVIDIA/stdexec/pull/1519), April 2025; `__submit`
+in `__submit.hpp`) does it for any statically typed sender, and a sender can
+customize it. Its return type says what must outlive the call: nothing
+(`void`, as for `just`), or an object the caller keeps. `enter` is the same
+fusion at `function`'s erasure, and it is narrower: it is always generated
+as `connect` then `start`, and it always builds the whole operation in a
+frame of fixed size that the caller pushed first. Generating it from the
+factory's sender's `submit` instead would need the callee to push its own
+frame once it knew what it keeps.
+
 ### The record and the destinations
 
 The record is one pointer to a static table, with one resume function per
