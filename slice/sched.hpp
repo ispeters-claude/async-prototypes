@@ -104,7 +104,7 @@ struct schedule_sender {
 
     template <class R>
     struct op : task {
-        R           rcvr;
+        [[no_unique_address]] receiver_member_t<R, op> rcvr;
         task_queue* queue;
 
         op(R r, task_queue* q) noexcept : rcvr(std::move(r)), queue(q) {}
@@ -212,18 +212,27 @@ struct continues_on_op {
         using base_t = operation_handle<child_rcvr, continues_on_op>;
         using base_t::base_t;
 
-        template <class Sig>
-        void* destination() noexcept {
-            if constexpr (decays<Sig>) {
-                return this->op()->staged.address();
-            } else {
-                return destination_of<R, Sig>(this->op()->rcvr);
-            }
-        }
-        TH_INLINE env_t get_env() const noexcept { return th::get_env(this->op()->rcvr); }
-
       private:
         friend base_t;
+
+        // Inlinable: the child is at a fixed place in continues_on_op.
+        template <class C>
+        TH_INLINE static continues_on_op* parent_of(C* c) noexcept {
+            return container_of<continues_on_op>(
+                c, [](continues_on_op* p) { return &p->child; });
+        }
+
+        template <class Sig>
+        static void* destination_for(continues_on_op& self) noexcept {
+            if constexpr (decays<Sig>) {
+                return self.staged.address();
+            } else {
+                return destination_of<R, Sig>(self.rcvr);
+            }
+        }
+        TH_INLINE static env_t env_for(continues_on_op& self) noexcept {
+            return th::get_env(self.rcvr);
+        }
 
         // Remember which completion arrived, then hop.
         template <class Sig>
@@ -237,16 +246,25 @@ struct continues_on_op {
         using base_t = operation_handle<hop_rcvr, continues_on_op>;
         using base_t::base_t;
 
+      private:
+        friend base_t;
+
+        // Inlinable: the child is at a fixed place in continues_on_op.
+        template <class C>
+        TH_INLINE static continues_on_op* parent_of(C* c) noexcept {
+            return container_of<continues_on_op>(
+                c, [](continues_on_op* p) { return &p->hop; });
+        }
+
         template <class Sig>
-        void* destination() noexcept {
+        static void* destination_for(continues_on_op&) noexcept {
             static_assert(!has_payload<Sig>,
                           "a scheduler's completion carries nothing here");
             return nullptr;
         }
-        TH_INLINE env_t get_env() const noexcept { return th::get_env(this->op()->rcvr); }
-
-      private:
-        friend base_t;
+        TH_INLINE static env_t env_for(continues_on_op& self) noexcept {
+            return th::get_env(self.rcvr);
+        }
 
         template <class Sig>
         TH_INLINE static auto resume(continues_on_op& self) noexcept {
@@ -259,7 +277,7 @@ struct continues_on_op {
         }
     };
 
-    R                                      rcvr;
+    [[no_unique_address]] receiver_member_t<R, continues_on_op> rcvr;
     int                                    which = -1;
     storage_for_t<child_list>              staged; // only for signatures that decay
     connect_result_t<Child, child_rcvr>    child;
@@ -355,16 +373,23 @@ struct starts_on_op {
         using base_t = operation_handle<child_rcvr, starts_on_op>;
         using base_t::base_t;
 
-        template <class Sig>
-        void* destination() noexcept {
-            return destination_of<R, Sig>(this->op()->rcvr);
-        }
-        TH_INLINE env_t get_env() const noexcept {
-            return {{this->op()->sch}, th::get_env(this->op()->rcvr)};
-        }
-
       private:
         friend base_t;
+
+        // Inlinable: the child is at a fixed place in starts_on_op.
+        template <class C>
+        TH_INLINE static starts_on_op* parent_of(C* c) noexcept {
+            return container_of<starts_on_op>(c,
+                                              [](starts_on_op* p) { return &p->child; });
+        }
+
+        template <class Sig>
+        static void* destination_for(starts_on_op& self) noexcept {
+            return destination_of<R, Sig>(self.rcvr);
+        }
+        TH_INLINE static env_t env_for(starts_on_op& self) noexcept {
+            return {{self.sch}, th::get_env(self.rcvr)};
+        }
 
         template <class Sig>
         TH_INLINE static auto resume(starts_on_op& self) noexcept {
@@ -376,18 +401,24 @@ struct starts_on_op {
         using base_t = operation_handle<hop_rcvr, starts_on_op>;
         using base_t::base_t;
 
+      private:
+        friend base_t;
+
+        // Inlinable: the child is at a fixed place in starts_on_op.
+        template <class C>
+        TH_INLINE static starts_on_op* parent_of(C* c) noexcept {
+            return container_of<starts_on_op>(c, [](starts_on_op* p) { return &p->hop; });
+        }
+
         template <class Sig>
-        void* destination() noexcept {
+        static void* destination_for(starts_on_op&) noexcept {
             static_assert(!has_payload<Sig>,
                           "a scheduler's completion carries nothing here");
             return nullptr;
         }
-        TH_INLINE env_of_t<R> get_env() const noexcept {
-            return th::get_env(this->op()->rcvr);
+        TH_INLINE static env_of_t<R> env_for(starts_on_op& self) noexcept {
+            return th::get_env(self.rcvr);
         }
-
-      private:
-        friend base_t;
 
         template <class Sig>
         TH_INLINE static auto resume(starts_on_op& self) noexcept {
@@ -399,7 +430,7 @@ struct starts_on_op {
         }
     };
 
-    R                                      rcvr;
+    [[no_unique_address]] receiver_member_t<R, starts_on_op> rcvr;
     Sch                                    sch;
     connect_result_t<Child, child_rcvr>    child;
     connect_result_t<hop_sender, hop_rcvr> hop;
@@ -498,16 +529,16 @@ struct sync_wait_rcvr : operation_handle<sync_wait_rcvr<Sigs>, sync_wait_state<S
     using base_t  = operation_handle<sync_wait_rcvr, state_t>;
     using base_t::base_t;
 
-    TH_INLINE sync_wait_env get_env() const noexcept {
-        return {this->op()->loop.get_scheduler()};
-    }
-    template <class Sig>
-    void* destination() noexcept {
-        return this->op()->storage.address();
-    }
-
   private:
     friend base_t;
+
+    TH_INLINE static sync_wait_env env_for(sync_wait_state<Sigs>& self) noexcept {
+        return {self.loop.get_scheduler()};
+    }
+    template <class Sig>
+    static void* destination_for(sync_wait_state<Sigs>& self) noexcept {
+        return self.storage.address();
+    }
 
     // Record which completion arrived, then let the loop's run() return.
     template <class Sig>

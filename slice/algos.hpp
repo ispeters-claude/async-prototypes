@@ -12,9 +12,11 @@
 // a typed handle where only one outcome is possible, and the erased handle
 // where outcomes branch (either(), common_handle_t). A receiver's
 // environment comes from its parent through get_env(). A receiver derives
-// from operation_handle<R, Op>, writing resume<Sig>() for the work a
-// completion does; receivers are moved, never copied, and what a completion
-// needs lives in an operation state.
+// from operation_handle<R, Op>, writing static functions of Op&: resume<Sig>
+// for the work a completion does, destination_for<Sig> and env_for, and
+// parent_of where its child is at a fixed place in Op. Receivers are moved,
+// never copied, and what a completion needs lives in an operation state,
+// which holds its own receiver as receiver_member_t.
 #pragma once
 #include "env.hpp"
 #include "handle.hpp"
@@ -77,7 +79,7 @@ struct just_sender {
 
     template <class R>
     struct op {
-        R                 rcvr;
+        [[no_unique_address]] receiver_member_t<R, op> rcvr;
         std::tuple<Ts...> vals;
 
         TH_INLINE auto start() & noexcept {
@@ -123,7 +125,7 @@ struct just_unless_stopped_sender {
 
     template <class R>
     struct op {
-        R                 rcvr;
+        [[no_unique_address]] receiver_member_t<R, op> rcvr;
         std::tuple<Ts...> vals;
 
         TH_INLINE auto values() noexcept {
@@ -172,21 +174,27 @@ struct then_op {
         using base_t = operation_handle<rcvr_t, then_op>;
         using base_t::base_t;
 
+      private:
+        friend base_t;
+
+        // Inlinable: the child is at a fixed place in then_op.
+        template <class C>
+        TH_INLINE static then_op* parent_of(C* c) noexcept {
+            return container_of<then_op>(c, [](then_op* p) { return &p->child; });
+        }
+
         template <class Sig>
-        void* destination() noexcept {
+        static void* destination_for(then_op& self) noexcept {
             if constexpr (same_as<tag_of_t<Sig>, Tag>) {
-                return this->op()->held.address(); // filtered: F needs it
+                return self.held.address(); // filtered: F needs it
             } else {
-                return destination_of<R, Sig>(this->op()->rcvr); // passed through
+                return destination_of<R, Sig>(self.rcvr); // passed through
             }
         }
 
-        TH_INLINE env_of_t<R> get_env() const noexcept {
-            return th::get_env(this->op()->rcvr);
+        TH_INLINE static env_of_t<R> env_for(then_op& self) noexcept {
+            return th::get_env(self.rcvr);
         }
-
-      private:
-        friend base_t;
 
         template <class Sig>
         TH_INLINE static auto resume(then_op& self) noexcept {
@@ -199,7 +207,7 @@ struct then_op {
     };
 
     F                               f;
-    R                               rcvr;
+    [[no_unique_address]] receiver_member_t<R, then_op> rcvr;
     storage_for_t<filtered>         held; // the child's payload, whichever it is
     connect_result_t<Child, rcvr_t> child;
 
@@ -329,23 +337,29 @@ struct let_op {
         using base_t = operation_handle<rcvr1_t, let_op>;
         using base_t::base_t;
 
+      private:
+        friend base_t;
+
+        // Inlinable: the child is at a fixed place in let_op.
+        template <class C>
+        TH_INLINE static let_op* parent_of(C* c) noexcept {
+            return container_of<let_op>(c, [](let_op* p) { return &*p->first; });
+        }
+
         template <class Sig>
-        void* destination() noexcept {
+        static void* destination_for(let_op& self) noexcept {
             if constexpr (!same_as<tag_of_t<Sig>, Tag>) {
-                return destination_of<R, Sig>(this->op()->rcvr);
+                return destination_of<R, Sig>(self.rcvr);
             } else if constexpr (sig_traits<Sig>::has_references) {
-                return this->op()->scratch.address(); // addresses, copied in next()
+                return self.scratch.address(); // addresses, copied in next()
             } else {
-                return this->op()->kept.address(); // kept: F's sender may borrow it
+                return self.kept.address(); // kept: F's sender may borrow it
             }
         }
 
-        TH_INLINE env_of_t<R> get_env() const noexcept {
-            return th::get_env(this->op()->rcvr);
+        TH_INLINE static env_of_t<R> env_for(let_op& self) noexcept {
+            return th::get_env(self.rcvr);
         }
-
-      private:
-        friend base_t;
 
         template <class Sig>
         TH_INLINE static auto resume(let_op& self) noexcept {
@@ -362,16 +376,22 @@ struct let_op {
         using base_t = operation_handle<rcvr2_t, let_op>;
         using base_t::base_t;
 
-        template <class Sig>
-        void* destination() noexcept {
-            return destination_of<R, Sig>(this->op()->rcvr);
-        }
-        TH_INLINE env_of_t<R> get_env() const noexcept {
-            return th::get_env(this->op()->rcvr);
-        }
-
       private:
         friend base_t;
+
+        // Inlinable: the child is at a fixed place in let_op.
+        template <class C>
+        TH_INLINE static let_op* parent_of(C* c) noexcept {
+            return container_of<let_op>(c, [](let_op* p) { return p->second; });
+        }
+
+        template <class Sig>
+        static void* destination_for(let_op& self) noexcept {
+            return destination_of<R, Sig>(self.rcvr);
+        }
+        TH_INLINE static env_of_t<R> env_for(let_op& self) noexcept {
+            return th::get_env(self.rcvr);
+        }
 
         template <class Sig>
         TH_INLINE static auto resume(let_op& self) noexcept {
@@ -401,7 +421,7 @@ struct let_op {
     using sz = sizes<std::make_index_sequence<n>>;
 
     F                                      f;
-    R                                      rcvr;
+    [[no_unique_address]] receiver_member_t<R, let_op> rcvr;
     slot<connect_result_t<Child, rcvr1_t>> first;
     typename sz::kept_t    kept; // the decayed arguments, while the second runs
     typename sz::scratch_t scratch;
@@ -603,29 +623,35 @@ struct when_all_op {
         using base_t = operation_handle<rcvr_t, when_all_op>;
         using base_t::base_t;
 
+      private:
+        friend base_t;
+
+        // Inlinable: the child is at a fixed place in when_all_op.
+        template <class C>
+        TH_INLINE static when_all_op* parent_of(C* c) noexcept {
+            return container_of<when_all_op>(
+                c, [](when_all_op* p) { return &p->template part<I>().op; });
+        }
+
         template <class Sig>
-        void* destination() noexcept {
+        static void* destination_for(when_all_op& self) noexcept {
             if constexpr (same_as<tag_of_t<Sig>, set_error_t>) {
                 // staged: several may fail
-                return this->op()->template part<I>().errors.address();
+                return self.template part<I>().errors.address();
             } else if constexpr (direct<Sig>) {
-                return this->op()
-                    ->template element<offset<I>>(); // into our parent's storage
+                return self.template element<offset<I>>(); // into our parent's storage
             } else {
-                return this->op()->template part<I>().values.address();
+                return self.template part<I>().values.address();
             }
         }
 
         // The children's stop token is when_all's own; the rest is the parent's.
         // (Named, not deduced: a child asks for it while when_all_op is still
         // being defined.)
-        TH_INLINE when_all_env_t<env_of_t<R>> get_env() const noexcept {
-            return {when_all_env_prop{this->op()->stop_source.get_token()},
-                    th::get_env(this->op()->rcvr)};
+        TH_INLINE static when_all_env_t<env_of_t<R>> env_for(when_all_op& self) noexcept {
+            return {when_all_env_prop{self.stop_source.get_token()},
+                    th::get_env(self.rcvr)};
         }
-
-      private:
-        friend base_t;
 
         template <class Sig>
         TH_INLINE static auto resume(when_all_op& self) noexcept {
@@ -675,7 +701,7 @@ struct when_all_op {
         void reset() noexcept {}
     };
 
-    R                   rcvr;
+    [[no_unique_address]] receiver_member_t<R, when_all_op> rcvr;
     inplace_stop_source stop_source;
     [[no_unique_address]] std::
         conditional_t<unstoppable<parent_token>, no_callback, slot<on_stop_t>> on_stop;
@@ -908,21 +934,28 @@ struct repeat_until_op {
         using base_t = operation_handle<rcvr_t, repeat_until_op>;
         using base_t::base_t;
 
+      private:
+        friend base_t;
+
+        // Inlinable: the child is at a fixed place in repeat_until_op.
+        template <class C>
+        TH_INLINE static repeat_until_op* parent_of(C* c) noexcept {
+            return container_of<repeat_until_op>(
+                c, [](repeat_until_op* p) { return &*p->child_op; });
+        }
+
         template <class Sig>
-        void* destination() noexcept {
+        static void* destination_for(repeat_until_op& self) noexcept {
             if constexpr (same_as<tag_of_t<Sig>, set_value_t>) {
-                return this->op()->flag.address();
+                return self.flag.address();
             } else {
-                return destination_of<R, Sig>(this->op()->rcvr);
+                return destination_of<R, Sig>(self.rcvr);
             }
         }
 
-        TH_INLINE env_of_t<R> get_env() const noexcept {
-            return th::get_env(this->op()->rcvr);
+        TH_INLINE static env_of_t<R> env_for(repeat_until_op& self) noexcept {
+            return th::get_env(self.rcvr);
         }
-
-      private:
-        friend base_t;
 
         template <class Sig>
         TH_INLINE static auto resume(repeat_until_op& self) noexcept {
@@ -946,7 +979,7 @@ struct repeat_until_op {
         noexcept(th::connect(std::declval<Child>(), std::declval<rcvr_t>()));
 
     Child                     child;
-    R                         rcvr;
+    [[no_unique_address]] receiver_member_t<R, repeat_until_op> rcvr;
     storage_for_t<value_list> flag;
     slot<child_op_t>          child_op;
 
@@ -1131,7 +1164,7 @@ struct boundary_base : record {
         return t;
     }
 
-    R rcvr;
+    R rcvr; // stored: a base of the operation, so not where a parent would look
 
     explicit boundary_base(R r) : record{&table_of<boundary_base>}, rcvr(std::move(r)) {}
     boundary_base(boundary_base&&) = delete;
@@ -1274,21 +1307,21 @@ struct root_rcvr : operation_handle<root_rcvr<Sigs, Token>, root_state<Sigs, Tok
     root_rcvr(root_rcvr&&) noexcept = default;
     root_rcvr(const root_rcvr&)     = delete;
 
-    TH_INLINE auto get_env() const noexcept {
+  private:
+    friend base_t;
+
+    TH_INLINE static auto env_for(root_state<Sigs, Token>& self) noexcept {
         if constexpr (unstoppable<Token>) {
             return empty_env{};
         } else {
-            return prop<get_stop_token_t, Token>{this->op()->token};
+            return prop<get_stop_token_t, Token>{self.token};
         }
     }
 
     template <class Sig>
-    void* destination() noexcept {
-        return this->op()->storage.address();
+    static void* destination_for(root_state<Sigs, Token>& self) noexcept {
+        return self.storage.address();
     }
-
-  private:
-    friend base_t;
 
     template <class Sig>
     TH_INLINE static no_operation resume(state_t& self) noexcept {
@@ -1337,16 +1370,22 @@ struct bulk_op {
         using base_t = operation_handle<rcvr_t, bulk_op>;
         using base_t::base_t;
 
-        template <class Sig>
-        void* destination() noexcept {
-            return destination_of<R, Sig>(this->op()->rcvr);
-        }
-        TH_INLINE env_of_t<R> get_env() const noexcept {
-            return th::get_env(this->op()->rcvr);
-        }
-
       private:
         friend base_t;
+
+        // Inlinable: the child is at a fixed place in bulk_op.
+        template <class C>
+        TH_INLINE static bulk_op* parent_of(C* c) noexcept {
+            return container_of<bulk_op>(c, [](bulk_op* p) { return &p->child; });
+        }
+
+        template <class Sig>
+        static void* destination_for(bulk_op& self) noexcept {
+            return destination_of<R, Sig>(self.rcvr);
+        }
+        TH_INLINE static env_of_t<R> env_for(bulk_op& self) noexcept {
+            return th::get_env(self.rcvr);
+        }
 
         template <class Sig>
         TH_INLINE static auto resume(bulk_op& self) noexcept {
@@ -1360,7 +1399,7 @@ struct bulk_op {
 
     Shape                           shape;
     F                               f;
-    R                               rcvr;
+    [[no_unique_address]] receiver_member_t<R, bulk_op> rcvr;
     connect_result_t<Child, rcvr_t> child;
 
     bulk_op(Child&& c, Shape s, F fn, R r)
@@ -1461,20 +1500,27 @@ struct into_variant_op {
         using base_t = operation_handle<rcvr_t, into_variant_op>;
         using base_t::base_t;
 
-        template <class Sig>
-        void* destination() noexcept {
-            if constexpr (same_as<tag_of_t<Sig>, set_value_t>) {
-                return this->op()->staged.address();
-            } else {
-                return destination_of<R, Sig>(this->op()->rcvr);
-            }
-        }
-        TH_INLINE env_of_t<R> get_env() const noexcept {
-            return th::get_env(this->op()->rcvr);
-        }
-
       private:
         friend base_t;
+
+        // Inlinable: the child is at a fixed place in into_variant_op.
+        template <class C>
+        TH_INLINE static into_variant_op* parent_of(C* c) noexcept {
+            return container_of<into_variant_op>(
+                c, [](into_variant_op* p) { return &p->child; });
+        }
+
+        template <class Sig>
+        static void* destination_for(into_variant_op& self) noexcept {
+            if constexpr (same_as<tag_of_t<Sig>, set_value_t>) {
+                return self.staged.address();
+            } else {
+                return destination_of<R, Sig>(self.rcvr);
+            }
+        }
+        TH_INLINE static env_of_t<R> env_for(into_variant_op& self) noexcept {
+            return th::get_env(self.rcvr);
+        }
 
         template <class Sig>
         TH_INLINE static auto resume(into_variant_op& self) noexcept {
@@ -1486,7 +1532,7 @@ struct into_variant_op {
         }
     };
 
-    R                               rcvr;
+    [[no_unique_address]] receiver_member_t<R, into_variant_op> rcvr;
     storage_for_t<value_list>       staged;
     connect_result_t<Child, rcvr_t> child;
 

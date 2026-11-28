@@ -5,21 +5,24 @@
 async_prototypes_stdexec(30acdb0)
 
 # The checks in every configuration: TH_MODE (EAGER 0, ERASED 1, TYPED 2,
-# VARIANT 3) by SLICE_DEST (CHAIN 0, ONCE 1, RECORD 2, OUT 3).
+# VARIANT 3) by SLICE_DEST (CHAIN 0, ONCE 1, RECORD 2, OUT 3) by
+# TH_INLINE_RECEIVERS (0, 1).
 foreach(mode 0 1 2 3)
     foreach(dest 0 1 2 3)
-        set(config ${mode}.${dest})
-        add_executable(async_prototypes.slice.checks.${config})
-        target_sources(async_prototypes.slice.checks.${config} PRIVATE checks.cpp stores.cpp)
-        target_compile_definitions(
-            async_prototypes.slice.checks.${config}
-            PRIVATE TH_MODE=${mode} SLICE_DEST=${dest} SLICE_COUNT
-        )
-        target_link_libraries(
-            async_prototypes.slice.checks.${config}
-            PRIVATE async_prototypes.stdexec.30acdb0
-        )
-        add_test(NAME slice.checks.${config} COMMAND async_prototypes.slice.checks.${config})
+        foreach(inl 0 1)
+            set(config ${mode}.${dest}.${inl})
+            add_executable(async_prototypes.slice.checks.${config})
+            target_sources(async_prototypes.slice.checks.${config} PRIVATE checks.cpp stores.cpp)
+            target_compile_definitions(
+                async_prototypes.slice.checks.${config}
+                PRIVATE TH_MODE=${mode} SLICE_DEST=${dest} TH_INLINE_RECEIVERS=${inl} SLICE_COUNT
+            )
+            target_link_libraries(
+                async_prototypes.slice.checks.${config}
+                PRIVATE async_prototypes.stdexec.30acdb0
+            )
+            add_test(NAME slice.checks.${config} COMMAND async_prototypes.slice.checks.${config})
+        endforeach()
     endforeach()
 endforeach()
 

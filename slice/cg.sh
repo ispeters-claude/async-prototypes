@@ -3,7 +3,7 @@
 # under Callgrind: the difference between N and 3N calls, over 2N.
 #
 #   ./cg.sh [CXX [N]]          e.g. ./cg.sh g++ 1000
-#   CONFIGS="3:0 2:1" ./cg.sh    only these TH_MODE:SLICE_DEST
+#   CONFIGS="3:0 2:1:1" ./cg.sh  only these TH_MODE:SLICE_DEST[:TH_INLINE_RECEIVERS]
 #   SCENARIOS="get_hit get_miss" ./cg.sh    only these
 #
 # The synchronous scenarios don't depend on the configuration and run in
@@ -24,15 +24,16 @@ totals() {  # Ir Bi from a Callgrind output file
        /^totals:/ { print $(col["Ir"] + 1), $(col["Bi"] + 1) }' "$1"
 }
 
-printf '%-8s %-7s %-26s %10s %6s\n' mode dest scenario Ir/call Bi/call
+printf '%-8s %-7s %-4s %-26s %10s %6s\n' mode dest inl scenario Ir/call Bi/call
 first=1
 for c in $CONFIGS; do
-  m=${c%%:*}; d=${c#*:}
+  m=${c%%:*}; d=${c#*:}; i=0
+  case $d in *:*) i=${d#*:}; d=${d%%:*} ;; esac
   mode=$(echo EAGER ERASED TYPED VARIANT | cut -d' ' -f$((m + 1)))
   dest=$(echo CHAIN ONCE RECORD OUT | cut -d' ' -f$((d + 1)))
   # The callees in their own translation unit, without LTO.
   "$CXX" -std=c++23 -O2 -DNDEBUG -static -DTH_MODE=$m -DSLICE_DEST=$d \
-    -isystem "$STDEXEC" -I"$DIR" "$DIR/bench.cpp" "$DIR/stores.cpp" -o "$OUT/bench"
+    -DTH_INLINE_RECEIVERS=$i -isystem "$STDEXEC" -I"$DIR" "$DIR/bench.cpp" "$DIR/stores.cpp" -o "$OUT/bench"
   for s in ${SCENARIOS:-$("$OUT/bench" list)}; do
     case $s in sync_*) [ $first = 1 ] || continue ;; esac
     for k in 1 3; do
@@ -41,9 +42,9 @@ for c in $CONFIGS; do
         >/dev/null 2>&1
     done
     set -- $(totals "$OUT/cg.1") $(totals "$OUT/cg.3")
-    awk -v m="$mode" -v d="$dest" -v s="$s" -v n="$N" \
+    awk -v m="$mode" -v d="$dest" -v i="$i" -v s="$s" -v n="$N" \
         -v a="$1" -v b="$2" -v c="$3" -v e="$4" \
-      'BEGIN { printf "%-8s %-7s %-26s %10.1f %6.2f\n", m, d, s, (c - a) / (2 * n), (e - b) / (2 * n) }'
+      'BEGIN { printf "%-8s %-7s %-4s %-26s %10.1f %6.2f\n", m, d, i, s, (c - a) / (2 * n), (e - b) / (2 * n) }'
   done
   first=0
 done

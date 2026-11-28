@@ -171,20 +171,28 @@ struct await_slot {
 };
 
 // A receiver for an awaited call inside the operation Op: destinations and
-// completions are Op's business (Op::dest<Which, Sig>, Op::on<Which, Sig>).
+// completions are Op's business (Op::dest<Which, Sig>, Op::on<Which, Sig>), and
+// so is where the call is (Op::awaited<Which>()).
 template <class Op, int Which>
 struct await_rcvr : operation_handle<await_rcvr<Op, Which>, Op> {
     using base_t = operation_handle<await_rcvr, Op>;
     using base_t::base_t;
 
-    template <class Sig>
-    TH_INLINE void* destination() noexcept {
-        return this->op()->template dest<Which, Sig>();
-    }
-    TH_INLINE auto get_env() const noexcept { return th::get_env(this->op()->rcvr); }
-
   private:
     friend base_t;
+
+    // Inlinable: the child is at a fixed place in Op.
+    template <class C>
+    TH_INLINE static Op* parent_of(C* c) noexcept {
+        return container_of<Op>(c,
+                                [](Op* p) { return &*p->template awaited<Which>().op; });
+    }
+
+    template <class Sig>
+    TH_INLINE static void* destination_for(Op& self) noexcept {
+        return self.template dest<Which, Sig>();
+    }
+    TH_INLINE static auto env_for(Op& self) noexcept { return th::get_env(self.rcvr); }
     template <class Sig>
     TH_INLINE static auto resume(Op& self) noexcept {
         return self.template on<Which, Sig>();
@@ -265,7 +273,7 @@ template <bool Fetch>
 struct mem_body {
     template <class R>
     struct op : task {
-        R                rcvr;
+        [[no_unique_address]] receiver_member_t<R, op> rcvr;
         const mem_store* self;
         str*             key;
 
@@ -377,11 +385,16 @@ struct cache_get_op {
     using vsig = set_value_t(value_t);
     using ar   = await_rcvr<cache_get_op, 0>;
 
-    R                      rcvr;
+    [[no_unique_address]] receiver_member_t<R, cache_get_op> rcvr;
     const cache*           self;
     str*                   key;
     value_t*               value = nullptr; // the returned local, at the caller's destination
     await_slot<get_fn, ar> call;
+    // The awaited call each await_rcvr<cache_get_op, Which> completes.
+    template <int>
+    TH_INLINE auto& awaited() noexcept {
+        return call;
+    }
 
     cache_get_op(R r, const cache* s, str* k) noexcept : rcvr(std::move(r)), self(s), key(k) {}
     cache_get_op(cache_get_op&&) = delete;
@@ -436,10 +449,15 @@ struct pass_op {
 
     using ar = await_rcvr<pass_op, 0>;
 
-    R                  rcvr;
+    [[no_unique_address]] receiver_member_t<R, pass_op> rcvr;
     const Iface*       inner;
     str*               key;
     await_slot<Fn, ar> call;
+    // The awaited call each await_rcvr<pass_op, Which> completes.
+    template <int>
+    TH_INLINE auto& awaited() noexcept {
+        return call;
+    }
 
     pass_op(R r, const Iface* i, str* k) noexcept : rcvr(std::move(r)), inner(i), key(k) {}
     pass_op(pass_op&&) = delete;
@@ -502,12 +520,21 @@ struct tier_fetch_op {
     using a1 = await_rcvr<tier_fetch_op, 0>;
     using a2 = await_rcvr<tier_fetch_op, 1>;
 
-    R                        rcvr;
+    [[no_unique_address]] receiver_member_t<R, tier_fetch_op> rcvr;
     const two_tier*          self;
     str*                     key;
     uninit<not_found>        caught; // the handler's error
     await_slot<fetch_fn, a1> first;
     await_slot<fetch_fn, a2> second;
+    // The awaited call each await_rcvr<tier_fetch_op, Which> completes.
+    template <int Which>
+    TH_INLINE auto& awaited() noexcept {
+        if constexpr (Which == 0) {
+            return first;
+        } else {
+            return second;
+        }
+    }
 
     tier_fetch_op(R r, const two_tier* s, str* k) noexcept : rcvr(std::move(r)), self(s), key(k) {}
     tier_fetch_op(tier_fetch_op&&) = delete;
@@ -549,12 +576,21 @@ struct tier_get_op {
     using a1   = await_rcvr<tier_get_op, 0>;
     using a2   = await_rcvr<tier_get_op, 1>;
 
-    R                      rcvr;
+    [[no_unique_address]] receiver_member_t<R, tier_get_op> rcvr;
     const two_tier*        self;
     str*                   key;
     value_t*               v = nullptr; // the returned local
     await_slot<get_fn, a1> first;
     await_slot<get_fn, a2> second;
+    // The awaited call each await_rcvr<tier_get_op, Which> completes.
+    template <int Which>
+    TH_INLINE auto& awaited() noexcept {
+        if constexpr (Which == 0) {
+            return first;
+        } else {
+            return second;
+        }
+    }
 
     tier_get_op(R r, const two_tier* s, str* k) noexcept : rcvr(std::move(r)), self(s), key(k) {}
     tier_get_op(tier_get_op&&) = delete;
@@ -613,12 +649,17 @@ struct get_or_op {
     using vsig = set_value_t(str);
     using ar   = await_rcvr<get_or_op, 0>;
 
-    R                        rcvr;
+    [[no_unique_address]] receiver_member_t<R, get_or_op> rcvr;
     const with_default*      self;
     str*                     key;
     str*                     fallback;
     uninit<not_found>        caught;
     await_slot<fetch_fn, ar> call;
+    // The awaited call each await_rcvr<get_or_op, Which> completes.
+    template <int>
+    TH_INLINE auto& awaited() noexcept {
+        return call;
+    }
 
     get_or_op(R r, const with_default* s, str* k, str* f) noexcept
         : rcvr(std::move(r)), self(s), key(k), fallback(f) {}
@@ -660,7 +701,7 @@ template <class R>
 struct mem5_op {
     static constexpr bool completes_inline = true;
 
-    R                 rcvr;
+    [[no_unique_address]] receiver_member_t<R, mem5_op> rcvr;
     const mem5_store* self;
     str*              key;
     mem5_op(R r, const mem5_store* s, str* k) noexcept : rcvr(std::move(r)), self(s), key(k) {}
@@ -736,7 +777,7 @@ template <class R>
 struct pinned_fetch_op {
     static constexpr bool completes_inline = true;
 
-    R    rcvr;
+    [[no_unique_address]] receiver_member_t<R, pinned_fetch_op> rcvr;
     str* key;
     pinned_fetch_op(R r, const pinned_mem*, str* k) noexcept : rcvr(std::move(r)), key(k) {}
     pinned_fetch_op(pinned_fetch_op&&) = delete;
@@ -760,11 +801,16 @@ struct pinned_get_or_op {
 
     using vsig = set_value_t(pinned);
     using ar   = await_rcvr<pinned_get_or_op, 0>;
-    R                         rcvr;
+    [[no_unique_address]] receiver_member_t<R, pinned_get_or_op> rcvr;
     const pinned_default*     self;
     str*                      key;
     uninit<not_found>         caught;
     await_slot<pinned_fn, ar> call;
+    // The awaited call each await_rcvr<pinned_get_or_op, Which> completes.
+    template <int>
+    TH_INLINE auto& awaited() noexcept {
+        return call;
+    }
     pinned_get_or_op(R r, const pinned_default* s, str* k) noexcept
         : rcvr(std::move(r)), self(s), key(k) {}
     pinned_get_or_op(pinned_get_or_op&&) = delete;
@@ -821,24 +867,31 @@ struct root_env {
     TH_INLINE strand* query(get_frame_allocator_t) const noexcept { return sp; }
 };
 
+// The root's state: where the result goes, and the strand, which the
+// root's environment offers as the frame allocator.
 template <class Sigs>
-struct slice_root_rcvr : operation_handle<slice_root_rcvr<Sigs>, root_state<Sigs>> {
-    using state_t = root_state<Sigs>;
-    using base_t  = operation_handle<slice_root_rcvr, state_t>;
+struct slice_root_state : root_state<Sigs> {
+    explicit slice_root_state(strand* p) noexcept : sp(p) {}
     strand* sp;
+};
 
-    slice_root_rcvr(state_t* s, strand* p) noexcept : base_t(s), sp(p) {}
+template <class Sigs>
+struct slice_root_rcvr : operation_handle<slice_root_rcvr<Sigs>, slice_root_state<Sigs>> {
+    using state_t = slice_root_state<Sigs>;
+    using base_t  = operation_handle<slice_root_rcvr, state_t>;
+
+    explicit slice_root_rcvr(state_t* s) noexcept : base_t(s) {}
     slice_root_rcvr(slice_root_rcvr&&) noexcept = default;
     slice_root_rcvr(const slice_root_rcvr&)     = delete;
 
-    TH_INLINE root_env get_env() const noexcept { return {sp}; }
-    template <class Sig>
-    TH_INLINE void* destination() noexcept {
-        return this->op()->storage.address();
-    }
-
   private:
     friend base_t;
+
+    TH_INLINE static root_env env_for(state_t& self) noexcept { return {self.sp}; }
+    template <class Sig>
+    TH_INLINE static void* destination_for(state_t& self) noexcept {
+        return self.storage.address();
+    }
     template <class Sig>
     TH_INLINE static no_operation resume(state_t& self) noexcept {
         self.which = int(index_in<Sig, typename state_t::list>);
@@ -853,9 +906,9 @@ void run_slice(S&& s, Use use) {
     alignas(std::max_align_t) std::byte stack[4096];
     strand                              sp(stack, sizeof stack);
     using Sigs = completions_of_t<S, root_env>;
-    root_state<Sigs> st;
+    slice_root_state<Sigs> st(&sp);
     {
-        auto op = th::connect(std::forward<S>(s), slice_root_rcvr<Sigs>{&st, &sp});
+        auto op = th::connect(std::forward<S>(s), slice_root_rcvr<Sigs>(&st));
         th::run(th::start(op));
         g_loop.drain();
     }

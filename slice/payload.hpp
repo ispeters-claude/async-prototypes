@@ -386,6 +386,11 @@ template <class R, class Sig>
 TH_INLINE void* destination_of(R& r) noexcept {
     return r.template destination<Sig>();
 }
+// An operation's inlined receiver, named by the R it stands for.
+template <class R, class Sig, class Self>
+TH_INLINE void* destination_of(inlined_receiver<R, Self>& r) noexcept {
+    return r.template destination<Sig>();
+}
 
 // Construct the payload, if there is one, then deliver. Forwarding a
 // completion whose payload a child already constructed is later<Sig>(rcvr)

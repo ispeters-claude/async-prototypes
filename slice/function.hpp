@@ -198,16 +198,22 @@ struct owned_op {
         using base_t = operation_handle<rcvr_t, owned_op>;
         using base_t::base_t;
 
-        template <class Sig>
-        TH_INLINE void* destination() noexcept {
-            return destination_of<R, Sig>(this->op()->rcvr);
-        }
-        TH_INLINE env_of_t<R> get_env() const noexcept {
-            return th::get_env(this->op()->rcvr);
-        }
-
       private:
         friend base_t;
+
+        // Inlinable: the child is at a fixed place in owned_op.
+        template <class C>
+        TH_INLINE static owned_op* parent_of(C* c) noexcept {
+            return container_of<owned_op>(c, [](owned_op* p) { return &p->child; });
+        }
+
+        template <class Sig>
+        TH_INLINE static void* destination_for(owned_op& self) noexcept {
+            return destination_of<R, Sig>(self.rcvr);
+        }
+        TH_INLINE static env_of_t<R> env_for(owned_op& self) noexcept {
+            return th::get_env(self.rcvr);
+        }
         // The child's code has returned by the time this runs.
         template <class Sig>
         TH_INLINE static auto resume(owned_op& self) noexcept {
@@ -217,7 +223,7 @@ struct owned_op {
         }
     };
 
-    R                               rcvr;
+    [[no_unique_address]] receiver_member_t<R, owned_op> rcvr;
     connect_result_t<Child, rcvr_t> child;
 
     owned_op(Child&& c, R r) noexcept
@@ -328,7 +334,7 @@ struct fn_op : fn_record<Fn::n> {
 
     using held_t = std::conditional_t<Owns, Fn, Fn*>;
     held_t fn;
-    R      rcvr;
+    [[no_unique_address]] receiver_member_t<R, fn_op> rcvr;
     void*  mark = nullptr; // the strand's top before the call
 #if SLICE_DEST == SLICE_DEST_ONCE
     void* saved[n];
@@ -438,23 +444,30 @@ struct erase_handles_op {
         using base_t = operation_handle<rcvr_t, erase_handles_op>;
         using base_t::base_t;
 
-        template <class Sig>
-        TH_INLINE void* destination() noexcept {
-            return destination_of<R, Sig>(this->op()->rcvr);
-        }
-        TH_INLINE env_of_t<R> get_env() const noexcept {
-            return th::get_env(this->op()->rcvr);
-        }
-
       private:
         friend base_t;
+
+        // Inlinable: the child is at a fixed place in erase_handles_op.
+        template <class C>
+        TH_INLINE static erase_handles_op* parent_of(C* c) noexcept {
+            return container_of<erase_handles_op>(
+                c, [](erase_handles_op* p) { return &p->child; });
+        }
+
+        template <class Sig>
+        TH_INLINE static void* destination_for(erase_handles_op& self) noexcept {
+            return destination_of<R, Sig>(self.rcvr);
+        }
+        TH_INLINE static env_of_t<R> env_for(erase_handles_op& self) noexcept {
+            return th::get_env(self.rcvr);
+        }
         template <class Sig>
         TH_INLINE static erased_handle resume(erase_handles_op& self) noexcept {
             return erased_handle(later<Sig>(self.rcvr));
         }
     };
 
-    R                               rcvr;
+    [[no_unique_address]] receiver_member_t<R, erase_handles_op> rcvr;
     connect_result_t<Child, rcvr_t> child;
 
     erase_handles_op(Child&& c, R r)

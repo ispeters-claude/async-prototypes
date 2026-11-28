@@ -21,13 +21,16 @@
 // by the time the handle runs.
 //
 // A receiver of type R derives from operation_handle<R, Op>, where Op is the
-// operation that contains it. That base holds the Op*, and its
-// complete<Sig>() makes the handle for Sig without running anything; the
-// handle, when run, calls R's private static resume<Sig>(Op&), which does
-// the work. A receiver writes resume, destination<Sig>() and get_env(), but
-// never complete, so it can't do its operation's work before the child has
-// returned. Completions carry no values: a value is constructed at the
-// receiver's destination before the completion is delivered.
+// operation that contains it. That base holds the Op*, and it alone: R
+// writes only private static functions of Op&. The base's complete<Sig>()
+// makes the handle for Sig without running anything; the handle, when run,
+// calls R's resume<Sig>(Op&), which does the work. A receiver writes
+// resume, destination_for<Sig>(Op&) and env_for(Op&), but never complete,
+// so it can't do its operation's work before the child has returned.
+// Completions carry no values: a value is constructed at the receiver's
+// destination before the completion is delivered. Where a child's place in
+// Op is fixed, R can also be made again from the child's address
+// (parent_of), and the child needn't store it (TH_INLINE_RECEIVERS).
 //
 // Where two different typed handles meet (a branch that may complete either
 // way), the common type is the erased handle, or in VARIANT mode a choice of
@@ -39,8 +42,10 @@
 #pragma once
 
 #include <algorithm>
+#include <cassert>
 #include <concepts>
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <new>
 #include <tuple>
@@ -138,6 +143,21 @@ class operation_handle<Op> {
 // handle with no completion chosen yet. It can't be run; complete<Sig>()
 // chooses one. Op may be incomplete where R derives from this, as it is for
 // a receiver defined inside its operation, so nothing here may constrain it.
+//
+// R writes its hooks as private static functions of Op&, and befriends this
+// base, which provides the receiver's members:
+//
+//   static auto  resume<Sig>(Op&)            the work Sig's completion does
+//   static void* destination_for<Sig>(Op&)   where Sig's payload goes
+//   static Env   env_for(Op&)                optional
+//   static Op*   parent_of(Child*)       optional: Op, from the address of
+//                                        the child operation R is
+//                                        connected to
+//
+// So the receiver is the Op* and nothing else, and resume, which runs after
+// the child may have ended, can't use anything else. The hooks' names differ
+// from the members' because a static destination<Sig> in R would hide the
+// base's member destination<Sig>.
 template <class R, class Op>
 class operation_handle<R, Op> {
   public:
@@ -149,8 +169,28 @@ class operation_handle<R, Op> {
         return operation_handle<R, Sig>(static_cast<void*>(op_));
     }
 
-  protected:
-    TH_INLINE Op* op() const noexcept { return op_; }
+    template <class Sig>
+    TH_INLINE void* destination() noexcept {
+        return R::template destination_for<Sig>(*op_);
+    }
+
+    // Deduced: Op may still be incomplete, and R::env_for names its type.
+    TH_INLINE decltype(auto) get_env() const noexcept
+        requires requires(Op& op) { R::env_for(op); }
+    {
+        return R::env_for(*op_);
+    }
+
+    // P3986R1's inlinable_receiver: a child needn't store R when R can be
+    // made again from the child's address.
+    template <class Child>
+    TH_INLINE static R make_receiver_for(Child* child) noexcept
+        requires requires { R::parent_of(child); }
+    {
+        return R(R::parent_of(child));
+    }
+
+    friend bool operator==(const operation_handle&, const operation_handle&) = default;
 
   private:
     template <class...>
@@ -553,8 +593,82 @@ TH_INLINE auto by_index(int i, F f) noexcept {
 //   r.destination<Sig>()   where Sig's payload goes
 //   r.get_env()
 //
-// A receiver deriving from operation_handle<R, Op> gets complete from there.
-// The erased boundary's receiver writes its own, returning an erased handle.
+// A receiver deriving from operation_handle<R, Op> gets all three from
+// there. The erased boundary's receiver writes its own, returning an erased
+// handle.
+
+// ---- Inlined receivers ------------------------------------------------------
+// Each build either stores every receiver or inlines every receiver that can
+// be (TH_INLINE_RECEIVERS), so that the two can be measured against each
+// other.
+#ifndef TH_INLINE_RECEIVERS
+    #define TH_INLINE_RECEIVERS 0
+#endif
+
+// The object of type Parent containing *c, where at(p) is the address c
+// would have in a Parent at p. The offset is computed against a stand-in
+// address that is suitably aligned and never dereferenced, as offsetof was
+// classically implemented: formally undefined, and folded to a constant by
+// the compilers measured here. offsetof itself can't name a child that is a
+// base class or sits in a slot, and standard library support would be
+// needed to do this portably.
+template <class Parent, class Child, class At>
+TH_INLINE Parent* container_of(Child* c, At at) noexcept {
+    Parent* stand_in = reinterpret_cast<Parent*>(std::uintptr_t(alignof(Parent)) << 12);
+    std::ptrdiff_t offset =
+        reinterpret_cast<char*>(at(stand_in)) - reinterpret_cast<char*>(stand_in);
+    return reinterpret_cast<Parent*>(reinterpret_cast<char*>(c) - offset);
+}
+
+template <class R>
+concept inlinable_receiver = TH_INLINE_RECEIVERS != 0 && requires(struct any_child* c) {
+    { R::make_receiver_for(c) } noexcept -> std::same_as<R>;
+};
+
+// How an operation of type Self holds its receiver: as the member `rcvr`,
+// of type receiver_member_t<R, Self>. That's R, unless R is inlined; then
+// it's an empty object that makes R again, from Self's address, whenever
+// it's used.
+template <class R, class Self>
+class inlined_receiver {
+  public:
+    TH_INLINE inlined_receiver(R r) noexcept { // implicit: operations are aggregates
+        assert(get() == r && "the child isn't where its parent says it is");
+        (void)r;
+    }
+    // Moved only where GCC asks for it in aggregate initialization (a
+    // just's operation); an operation that is moved after it's connected
+    // would find the wrong parent, as it would with a stored receiver
+    // whose operation had moved.
+    inlined_receiver(inlined_receiver&&) = default;
+
+    TH_INLINE R get() const noexcept { return R::make_receiver_for(self()); }
+    TH_INLINE   operator R() const noexcept { return get(); }
+
+    template <class Sig>
+    TH_INLINE auto complete() const noexcept {
+        return get().template complete<Sig>();
+    }
+    template <class Sig>
+    TH_INLINE void* destination() noexcept {
+        return get().template destination<Sig>();
+    }
+    TH_INLINE decltype(auto) get_env() const noexcept
+        requires requires(const R& r) { r.get_env(); }
+    {
+        return get().get_env();
+    }
+
+  private:
+    TH_INLINE Self* self() const noexcept {
+        return container_of<Self>(const_cast<inlined_receiver*>(this),
+                                  [](Self* p) { return &p->rcvr; });
+    }
+};
+
+template <class R, class Self>
+using receiver_member_t =
+    std::conditional_t<inlinable_receiver<R>, inlined_receiver<R, Self>, R>;
 
 // Delivering a completion from inside another delivery: the one place the
 // mode shows. EAGER runs the completion at once (the call nests), unless the

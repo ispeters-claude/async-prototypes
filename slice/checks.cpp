@@ -57,7 +57,12 @@ static const char* mode_name() {
     static const char* modes[] = {"EAGER", "ERASED", "TYPED", "VARIANT"};
     static const char* dests[] = {"CHAIN", "ONCE", "RECORD", "OUT"};
     static char        buf[64];
-    std::snprintf(buf, sizeof buf, "%s %s", modes[TH_MODE], dests[SLICE_DEST]);
+    std::snprintf(buf,
+                  sizeof buf,
+                  "%s %s%s",
+                  modes[TH_MODE],
+                  dests[SLICE_DEST],
+                  TH_INLINE_RECEIVERS ? " inlined" : "");
     return buf;
 }
 
