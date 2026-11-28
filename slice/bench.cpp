@@ -8,9 +8,18 @@
 // cg.sh runs each twice under Callgrind and reports the difference per run.
 // The scenarios are scenarios.hpp's; here each run keeps only which
 // completion arrived, so that the root's use of the result costs little.
+//
+// main pins where the stack sits within its page before anything else runs.
+// Otherwise the stack's start moves with the length of argv and the
+// environment, and with it every string, frame and strand on the machine
+// stack. Some of glibc's string functions take a slower path near a page
+// boundary, so the same binary's counts moved by up to 18 instructions per
+// call depending only on how it was invoked.
 #include "scenarios.hpp"
 
+#include <alloca.h>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 
@@ -34,7 +43,7 @@ TH_INLINE void bench_sync(T&& r) {
 #define BENCH_S(expr) bench_sync(expr)
 
 #define X(name, expect, kind, expr) \
-    [[gnu::noinline]] void name(world& w) { BENCH_##kind(expr); }
+    [[gnu::noinline]] void name([[maybe_unused]] world& w) { BENCH_##kind(expr); }
 SLICE_SCENARIOS(X)
 #undef X
 
@@ -46,7 +55,20 @@ struct entry {
 static const entry entries[] = {SLICE_SCENARIOS(X)};
 #undef X
 
+[[gnu::noinline]] int run(int argc, char** argv);
+
 int main(int argc, char** argv) {
+    constexpr std::uintptr_t page = 4096, offset = 2048;
+    auto        at  = reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0));
+    std::size_t pad = (at - offset) % page;
+    auto*       gap = static_cast<volatile char*>(alloca(pad + 1));
+    gap[0]          = 0;
+    int rc          = run(argc, argv);
+    gap[0]          = 1; // used after the call, so it can't be a tail call that drops the gap
+    return rc;
+}
+
+int run(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "list") == 0) {
         for (const entry& e : entries) {
             std::printf("%s\n", e.name);

@@ -147,11 +147,30 @@ sandbox lacks their runtimes. Both compilers build everything with
 
 ## Observed
 
-Instructions and indirect branches are the difference between 1000 and
-3000 calls under Callgrind, per call. Each call includes the root: `run_slice`
-over `just(7)` costs 44 / 23 instructions and 1 indirect branch. Each
-cell is GCC (Clang), written instructions/indirect branches. Returns
-aren't counted as indirect branches.
+Instructions and indirect branches are counted by Callgrind, per call.
+`bench` builds its stores once and then calls the scenario N times, so a
+run's total is a fixed cost (startup, building the stores, exit) plus N
+times the cost of a call. `cg.sh` runs each scenario with N = 1000 and N =
+3000 and divides the difference by 2000, which cancels the fixed cost.
+Indirect branches are Callgrind's `Bi` (`--branch-sim=yes`): calls and
+jumps through a register or memory, executed rather than mispredicted.
+Returns aren't counted. Each cell is GCC (Clang), written
+instructions/indirect branches.
+
+Each asynchronous call includes its root. `run_slice` puts a strand on the
+machine stack, connects and starts the sender, drains the event loop and
+records the completion. Over `just(7)` that costs 44 instructions (23 with
+Clang) and one indirect branch. The indirect branch is the bench's own call
+of the scenario through a function pointer, which the synchronous
+scenarios make too. The root's instructions they don't have.
+
+`bench`'s `main` pins where the stack sits within its page before it does
+anything else. Without that, the counts moved by up to 18 instructions per
+call with the length of the binary's path or of the environment, all in
+glibc's `memcmp` comparing keys that are on the machine stack. The
+indirect-branch counts didn't move. With the stack pinned, every count is
+the same across twelve combinations of path length and environment size,
+with both compilers.
 
 ### Correctness, moves and storage
 
@@ -210,24 +229,25 @@ VARIANT, frames pushed at `connect`:
 
 | Scenario | Sync | CHAIN | ONCE | RECORD | OUT |
 |---|---|---|---|---|---|
-| `get_hit` | 243/4 (223/4) | 454/9 (463/11) | 456/9 (447/11) | 437/8 (461/10) | 452/8 (444/10) |
-| `get_miss` | 352/6 (296/6) | 747/16 (775/19) | 751/16 (798/19) | 742/13 (786/16) | 737/13 (771/16) |
-| `get_or_value` | 308/5 (295/7) | 718/14 (794/20) | 726/14 (803/20) | 733/12 (794/18) | 720/12 (795/18) |
-| `get_or_error` | 234/3 (225/5) | 671/12 (739/19) | 683/13 (751/20) | 684/10 (737/17) | 671/10 (738/17) |
-| `or_else_error` | – | 375/6 (475/11) | 379/6 (479/11) | 375/5 (475/10) | 374/5 (475/10) |
-| `tier_secondary` | 455/9 (438/10) | 996/22 (1098/27) | 1020/24 (1121/29) | 1000/19 (1097/24) | 975/19 (1096/24) |
-| `tier_get_secondary` | 456/9 (442/10) | 1029/24 (1121/29) | 1036/24 (1131/29) | 1022/20 (1126/25) | 1020/20 (1132/25) |
-| `pass1_value` | 265/5 (259/6) | 651/14 (720/18) | 666/15 (733/19) | 654/12 (723/16) | 654/12 (722/16) |
+| `get_hit` | 225/4 (205/4) | 436/9 (445/11) | 438/9 (447/11) | 437/8 (443/10) | 434/8 (444/10) |
+| `get_miss` | 352/6 (296/6) | 729/16 (757/19) | 733/16 (780/19) | 724/13 (768/16) | 719/13 (771/16) |
+| `get_or_value` | 308/5 (295/7) | 718/14 (776/20) | 726/14 (785/20) | 733/12 (776/18) | 720/12 (777/18) |
+| `get_or_error` | 234/3 (225/5) | 671/12 (733/19) | 683/13 (745/20) | 684/10 (731/17) | 671/10 (732/17) |
+| `or_else_error` | – | 369/6 (475/11) | 373/6 (479/11) | 369/5 (475/10) | 368/5 (475/10) |
+| `tier_secondary` | 455/9 (438/10) | 966/22 (1092/27) | 990/24 (1115/29) | 970/19 (1091/24) | 969/19 (1090/24) |
+| `tier_get_secondary` | 456/9 (442/10) | 999/24 (1115/29) | 1006/24 (1125/29) | 992/20 (1120/25) | 990/20 (1126/25) |
+| `pass1_value` | 265/5 (259/6) | 633/14 (702/18) | 648/15 (715/19) | 636/12 (705/16) | 636/12 (704/16) |
 | `pass2_value` | 324/6 (320/8) | 853/20 (968/26) | 880/22 (992/28) | 859/17 (974/23) | 860/17 (973/23) |
 | `pass4_value` | 442/8 (442/12) | 1293/32 (1500/42) | 1344/36 (1546/46) | 1305/27 (1512/37) | 1308/27 (1511/37) |
-| `pass8_value` | 678/12 (704/20) | 2173/56 (2564/74) | 2272/64 (2654/82) | 2197/47 (2588/65) | 2204/47 (2587/65) |
-| `pass8_error` | 595/10 (614/18) | 2089/54 (2484/72) | 2188/62 (2574/80) | 2112/45 (2507/63) | 2119/45 (2506/63) |
+| `pass8_value` | 678/12 (686/20) | 2173/56 (2564/74) | 2272/64 (2654/82) | 2197/47 (2588/65) | 2204/47 (2587/65) |
+| `pass8_error` | 595/10 (608/18) | 2089/54 (2484/72) | 2188/62 (2574/80) | 2112/45 (2507/63) | 2119/45 (2506/63) |
 | `five_value` | – | 849/20 (957/26) | 909/26 (1012/32) | 867/17 (983/23) | 865/17 (977/23) |
 | `five_timeout` | – | 851/19 (902/25) | 913/25 (957/31) | 878/16 (928/22) | 871/16 (923/22) |
 | `pinned_error` | – | 474/10 (542/15) | 486/11 (554/16) | 467/8 (527/13) | 464/8 (529/13) |
 
 Nanoseconds per call (GCC / Clang), the best of seven runs of 500,000, on
-a shared two-core VM, so differences under about 10% aren't findings:
+a shared two-core VM, so differences under about 10% aren't findings.
+These were measured before the stack was pinned:
 
 | Scenario | Sync | CHAIN | ONCE | RECORD | OUT | CHAIN, start | RECORD, start |
 |---|---|---|---|---|---|---|---|
@@ -240,8 +260,9 @@ a shared two-core VM, so differences under about 10% aren't findings:
 | `five_value` | – | 60 / 67 | 61 / 74 | 59 / 64 | 61 / 64 | 57 / 61 | 60 / 61 |
 
 6. **4A as `kv-dest` built it (CHAIN) is within noise of the pointer
-   tables.** Its instructions are within 4% of `RECORD`'s and `OUT`'s in
-   every scenario, and fewer in the deepest chains. In `pass8_value` it costs 2,173 against
+   tables.** Its instructions are between 5% fewer and 3% more than
+   `RECORD`'s and `OUT`'s in every scenario, and fewer in the deepest
+   chains. In `pass8_value` it costs 2,173 against
    2,197 and 2,204 with GCC, and 2,564 against 2,588 and 2,587 with
    Clang. It costs one more indirect branch per erased layer that a
    payload crosses: 56 against 47 at depth 8. No timing separates the
@@ -265,18 +286,18 @@ VARIANT:
 
 | Scenario | CHAIN, connect | CHAIN, start | RECORD, connect | RECORD, start |
 |---|---|---|---|---|
-| `get_hit` | 454/9 (463/11) | 449/8 (440/10) | 437/8 (461/10) | 430/7 (437/9) |
-| `get_miss` | 747/16 (775/19) | 737/14 (749/17) | 742/13 (786/16) | 725/11 (739/14) |
-| `get_or_error` | 671/12 (739/19) | 663/10 (692/17) | 684/10 (737/17) | 669/8 (690/15) |
-| `tier_secondary` | 996/22 (1098/27) | 983/19 (1027/24) | 1000/19 (1097/24) | 985/16 (1029/21) |
-| `pass1_value` | 651/14 (720/18) | 641/12 (675/16) | 654/12 (723/16) | 645/10 (677/14) |
+| `get_hit` | 436/9 (445/11) | 431/8 (422/10) | 437/8 (443/10) | 430/7 (419/9) |
+| `get_miss` | 729/16 (757/19) | 719/14 (731/17) | 724/13 (768/16) | 707/11 (721/14) |
+| `get_or_error` | 671/12 (733/19) | 663/10 (686/17) | 684/10 (731/17) | 669/8 (684/15) |
+| `tier_secondary` | 966/22 (1092/27) | 953/19 (1021/24) | 970/19 (1091/24) | 955/16 (1023/21) |
+| `pass1_value` | 633/14 (702/18) | 623/12 (657/16) | 636/12 (705/16) | 627/10 (659/14) |
 | `pass8_value` | 2173/56 (2564/74) | 2121/47 (2379/65) | 2197/47 (2588/65) | 2153/38 (2402/56) |
 | `five_value` | 849/20 (957/26) | 838/17 (894/23) | 867/17 (983/23) | 859/14 (915/20) |
 
 9. **Allocating at `start` saves one indirect call per erased call.**
    With nothing between connecting and starting, `connect` and `start`
-   fold into one entry (`enter`). That saves 5 to 7 instructions per call
-   with GCC and 20 to 25 with Clang (`pass8_value`: 2,564 to 2,379). The
+   fold into one entry (`enter`). That saves 3 to 8 instructions per call
+   with GCC and 20 to 24 with Clang (`pass8_value`: 2,564 to 2,379). The
    timings mostly agree, by a few percent. Frame storage doesn't change,
    because the strand is LIFO either way. What the choice costs
    elsewhere wasn't exercised: no allocation fails here, so nothing
@@ -284,10 +305,10 @@ VARIANT:
 
 ### Against the synchronous call
 
-10. **The asynchronous calls cost 1.9 to 3.6 times the synchronous ones'
-    instructions, and 1.7 to 3.8 times their time.** Per erased pass-through layer
-    (`pass8_value` less `pass1_value`, over 7), GCC spends 217
-    instructions and about 6 indirect branches, against 59 and 1
+10. **The asynchronous calls cost 1.9 to 3.5 times the synchronous ones'
+    instructions with GCC (2.2 to 4.1 with Clang), and 1.7 to 3.8 times
+    their time.** Per erased pass-through layer (`pass8_value` less
+    `pass1_value`, over 7), GCC spends 220 instructions and about 6 indirect branches, against 59 and 1
     synchronously.
 11. **About half of each layer is the argument.** Callgrind's
     per-function costs, `pass8_value` less `pass1_value` (GCC, `CHAIN`,
@@ -372,7 +393,7 @@ At depth 8 every point takes about 1 s. The full table is
    (allocation failure as a completion, P4223 §9) is semantic, and the
    slice doesn't test it.
 3. **What makes an erased call expensive isn't the destination design.**
-   The rows differ by at most 4%, while the call costs about 160 instructions
+   The rows differ by at most 5%, while the call costs about 160 instructions
    more than a synchronous one. The largest part is P4223's argument
    handling: the parameter moved into the `function`, and two dead
    strings to destroy. The rest is the generated entry points, the strand,
