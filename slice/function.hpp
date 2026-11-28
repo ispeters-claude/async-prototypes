@@ -261,12 +261,11 @@ struct fn_gen {
 
     static erased_handle submit(const void* obj, args_t* args, fn_record<n>* k SLICE_OUT_PARAM,
                                 strand* sp) noexcept {
-        return std::apply(
-            [&](Args&... as) {
-                return settle(th::submit(Factory{}(*static_cast<const Obj*>(obj), as...),
-                                         rcvr_t{k SLICE_OUT_ARG, sp}));
-            },
-            *args);
+        // Expanded in place, not through std::apply: see body_sender::submit.
+        return [&]<std::size_t... I>(std::index_sequence<I...>) __attribute__((always_inline)) {
+            return settle(th::submit(Factory{}(*static_cast<const Obj*>(obj), std::get<I>(*args)...),
+                                     rcvr_t{k SLICE_OUT_ARG, sp}));
+        }(std::index_sequence_for<Args...>());
     }
 
     static constexpr fn_entry<n, Args...> entry{&submit};

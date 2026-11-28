@@ -14,7 +14,8 @@
 // environment, and with it every string, frame and strand on the machine
 // stack. Some of glibc's string functions take a slower path near a page
 // boundary, so the same binary's counts moved by up to 18 instructions per
-// call depending only on how it was invoked.
+// call depending only on how it was invoked. SLICE_STACK_OFFSET moves the
+// pinned offset, to check whether a result depends on it.
 #include "scenarios.hpp"
 
 #include <alloca.h>
@@ -58,7 +59,10 @@ static const entry entries[] = {SLICE_SCENARIOS(X)};
 [[gnu::noinline]] int run(int argc, char** argv);
 
 int main(int argc, char** argv) {
-    constexpr std::uintptr_t page = 4096, offset = 2048;
+#ifndef SLICE_STACK_OFFSET
+    #define SLICE_STACK_OFFSET 2048
+#endif
+    constexpr std::uintptr_t page = 4096, offset = SLICE_STACK_OFFSET;
     auto        at  = reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0));
     std::size_t pad = (at - offset) % page;
     auto*       gap = static_cast<volatile char*>(alloca(pad + 1));

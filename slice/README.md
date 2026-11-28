@@ -246,7 +246,7 @@ with both compilers.
    a `function`: a leaf completes into the erased record, and a body's
    branch joins a typed completion with an erased start. The choice between
    the two modes shows only in statically composed code (as `typed-handle/`
-   measured) and in build time (17 below).
+   measured) and in build time (19 below).
 
 ### Destinations: W-163
 
@@ -254,43 +254,43 @@ VARIANT:
 
 | Scenario | Sync | CHAIN | ONCE | RECORD | OUT |
 |---|---|---|---|---|---|
-| `get_hit` | 225/4 (205/4) | 384/7 (396/9) | 386/7 (397/9) | 383/6 (390/8) | 380/6 (393/8) |
-| `get_miss` | 352/6 (296/6) | 668/13 (724/16) | 671/13 (726/16) | 655/10 (685/13) | 654/10 (690/13) |
-| `get_or_value` | 308/5 (295/7) | 634/11 (713/17) | 645/11 (721/17) | 645/9 (710/15) | 636/9 (715/15) |
-| `get_or_error` | 234/3 (225/5) | 589/9 (674/16) | 604/10 (685/17) | 598/7 (670/14) | 589/7 (675/14) |
-| `or_else_error` | – | 331/5 (456/10) | 335/5 (458/10) | 328/4 (452/9) | 330/4 (457/9) |
-| `tier_secondary` | 455/9 (438/10) | 834/18 (982/23) | 863/20 (1006/25) | 828/15 (979/20) | 836/15 (989/20) |
-| `tier_get_secondary` | 456/9 (442/10) | 869/20 (1010/25) | 877/20 (1018/25) | 856/16 (945/21) | 854/16 (957/21) |
-| `pass1_value` | 265/5 (259/6) | 541/11 (634/15) | 557/12 (648/16) | 537/9 (632/13) | 544/9 (639/13) |
-| `pass2_value` | 324/6 (320/8) | 709/15 (855/21) | 738/17 (881/23) | 705/12 (855/18) | 717/12 (864/18) |
-| `pass4_value` | 442/8 (442/12) | 1045/23 (1297/33) | 1100/27 (1347/37) | 1041/18 (1301/28) | 1063/18 (1314/28) |
-| `pass8_value` | 678/12 (686/20) | 1717/39 (2181/57) | 1824/47 (2279/65) | 1713/30 (2193/48) | 1755/30 (2214/48) |
-| `pass8_error` | 595/10 (608/18) | 1633/37 (2101/55) | 1740/45 (2199/63) | 1629/28 (2113/46) | 1671/28 (2134/46) |
-| `five_value` | – | 713/15 (829/21) | 777/21 (885/27) | 723/12 (839/18) | 732/12 (846/18) |
-| `five_timeout` | – | 714/14 (773/20) | 778/20 (829/26) | 732/11 (784/17) | 735/11 (791/17) |
-| `pinned_error` | – | 388/7 (445/12) | 403/8 (457/13) | 377/5 (429/10) | 376/5 (433/10) |
-| `generic_then` | – | 280/4 (264/8) | 283/4 (264/8) | 277/3 (259/7) | 281/3 (264/7) |
+| `get_hit` | 225/4 (205/4) | 384/7 (382/9) | 386/7 (383/9) | 383/6 (375/8) | 380/6 (377/8) |
+| `get_miss` | 352/6 (296/6) | 668/13 (692/16) | 671/13 (694/16) | 655/10 (657/13) | 654/10 (662/13) |
+| `get_or_value` | 308/5 (295/7) | 634/11 (676/17) | 645/11 (684/17) | 645/9 (673/15) | 636/9 (683/15) |
+| `get_or_error` | 234/3 (225/5) | 589/9 (637/16) | 604/10 (648/17) | 598/7 (633/14) | 589/7 (643/14) |
+| `or_else_error` | – | 331/5 (438/10) | 335/5 (440/10) | 328/4 (434/9) | 330/4 (437/9) |
+| `tier_secondary` | 455/9 (438/10) | 834/18 (933/23) | 863/20 (957/25) | 828/15 (930/20) | 836/15 (941/20) |
+| `tier_get_secondary` | 456/9 (442/10) | 869/20 (961/25) | 877/20 (969/25) | 856/16 (906/21) | 854/16 (915/21) |
+| `pass1_value` | 265/5 (259/6) | 541/11 (603/15) | 557/12 (617/16) | 537/9 (601/13) | 544/9 (611/13) |
+| `pass2_value` | 324/6 (320/8) | 709/15 (811/21) | 738/17 (837/23) | 705/12 (811/18) | 717/12 (828/18) |
+| `pass4_value` | 442/8 (442/12) | 1045/23 (1227/33) | 1100/27 (1277/37) | 1041/18 (1231/28) | 1063/18 (1262/28) |
+| `pass8_value` | 678/12 (686/20) | 1717/39 (2059/57) | 1824/47 (2157/65) | 1713/30 (2071/48) | 1755/30 (2130/48) |
+| `pass8_error` | 595/10 (608/18) | 1633/37 (1979/55) | 1740/45 (2077/63) | 1629/28 (1991/46) | 1671/28 (2050/46) |
+| `five_value` | – | 713/15 (789/21) | 777/21 (845/27) | 723/12 (799/18) | 732/12 (815/18) |
+| `five_timeout` | – | 714/14 (733/20) | 778/20 (789/26) | 732/11 (744/17) | 735/11 (760/17) |
+| `pinned_error` | – | 388/7 (432/12) | 403/8 (444/13) | 377/5 (416/10) | 376/5 (425/10) |
+| `generic_then` | – | 280/4 (263/8) | 283/4 (263/8) | 277/3 (258/7) | 281/3 (263/7) |
 
 Nanoseconds per call (GCC / Clang), the best of seven runs of 500,000, on
 a shared two-core VM, so differences under about 10% aren't findings.
-Clang's column is the better of two runs:
+Each column is the better of two runs:
 
 | Scenario | Sync | CHAIN | ONCE | RECORD | OUT |
 |---|---|---|---|---|---|
-| `get_hit` | 15 / 14 | 28 / 29 | 29 / 28 | 31 / 30 | 38 / 32 |
-| `get_miss` | 25 / 19 | 49 / 52 | 47 / 50 | 49 / 49 | 50 / 61 |
-| `get_or_error` | 19 / 24 | 48 / 50 | 48 / 52 | 54 / 50 | 48 / 56 |
-| `tier_secondary` | 35 / 49 | 73 / 83 | 73 / 84 | 78 / 83 | 70 / 92 |
-| `pass1_value` | 18 / 27 | 42 / 41 | 42 / 42 | 40 / 42 | 42 / 51 |
-| `pass8_value` | 41 / 46 | 150 / 149 | 149 / 159 | 138 / 154 | 147 / 189 |
-| `five_value` | – / – | 57 / 55 | 56 / 60 | 57 / 55 | 56 / 63 |
+| `get_hit` | 15 / 14 | 28 / 28 | 29 / 28 | 31 / 28 | 29 / 28 |
+| `get_miss` | 25 / 18 | 48 / 50 | 47 / 49 | 49 / 47 | 50 / 52 |
+| `get_or_error` | 18 / 23 | 48 / 49 | 48 / 50 | 46 / 48 | 48 / 50 |
+| `tier_secondary` | 34 / 49 | 69 / 81 | 70 / 82 | 69 / 81 | 70 / 82 |
+| `pass1_value` | 18 / 20 | 41 / 40 | 41 / 40 | 40 / 40 | 42 / 41 |
+| `pass8_value` | 41 / 46 | 147 / 141 | 149 / 132 | 138 / 138 | 146 / 145 |
+| `five_value` | – / – | 57 / 53 | 56 / 56 | 56 / 52 | 56 / 55 |
 
 6. **4A as `kv-dest` built it (CHAIN) is within noise of the pointer
    tables.** Its instructions are between 5% fewer and 3% more than
-   `RECORD`'s and `OUT`'s in every scenario with GCC, and between 4% fewer
-   and 7% more with Clang (the 7% is `tier_get_secondary`, 1,010 against
-   `RECORD`'s 945). In `pass8_value` it costs 1,717 against 1,713 and 1,755
-   with GCC, and 2,181 against 2,193 and 2,214 with Clang. It costs one
+   `RECORD`'s and `OUT`'s in every scenario with GCC, and between 5% fewer
+   and 6% more with Clang (the 6% is `get_miss_absent`, 610 against
+   `RECORD`'s 575). In `pass8_value` it costs 1,717 against 1,713 and 1,755
+   with GCC, and 2,059 against 2,071 and 2,130 with Clang. It costs one
    more indirect branch per erased layer a payload crosses: 39 against 30
    at depth 8. No timing separates it from `RECORD`.
 7. **Resolving once, up front, is worse than chaining, not better.**
@@ -303,32 +303,30 @@ Clang's column is the better of two runs:
    one.
 8. **The pointer tables pay at `start` too, but only loads and stores.**
    `RECORD` and `OUT` fill a pointer per payload signature at every call.
-   With five completions they cost 10 to 19 instructions more than `CHAIN`
+   With five completions they cost 10 to 26 instructions more than `CHAIN`
    (`five_value`), and they save one indirect branch per call. In
    instructions, `OUT` and `RECORD` are indistinguishable.
-9. **Clang's `OUT` is slower than its instruction count says.** In both
-   timing runs it took about 25% longer than the other designs at depth 8
-   (189 to 192 ns against about 150), and longer on `get_miss` and
-   `tier_secondary` too, though its instructions are within 2% of
-   `CHAIN`'s. GCC's `OUT` shows nothing similar. Not investigated:
-   Callgrind counts nothing that would explain it.
+9. **No timing separates the four designs.** Clang's `OUT` build used to
+   take about 25% longer than the others at depth 8, with nearly the
+   same instruction count. The cause was in the prototype, not the
+   design (14 and 15 below).
 
 ### How the frames got here, and W-161
 
 The slice started with the caller pushing the callee's whole operation, at
-`connect` or at `start` (`SLICE_ALLOC`, for W-161). It then went through two
-changes, measured one at a time. VARIANT, `CHAIN`:
+`connect` or at `start` (`SLICE_ALLOC`, for W-161). It then went through
+three changes, measured one at a time. VARIANT, `CHAIN`:
 
-| Scenario | Whole operation, pushed at `connect` | … at `start` | … without `destroy` (b) | Callee pushes what it keeps (c) |
-|---|---|---|---|---|
-| `get_hit` | 436/9 (445/11) | 431/8 (422/10) | 416/7 (408/9) | 384/7 (396/9) |
-| `get_miss` | 729/16 (757/19) | 719/14 (731/17) | 704/13 (717/16) | 668/13 (724/16) |
-| `get_or_error` | 671/12 (733/19) | 663/10 (686/17) | 648/9 (672/16) | 589/9 (674/16) |
-| `tier_secondary` | 966/22 (1092/27) | 953/19 (1021/24) | 934/18 (1002/23) | 834/18 (982/23) |
-| `pass1_value` | 633/14 (702/18) | 623/12 (657/16) | 608/11 (643/15) | 541/11 (634/15) |
-| `pass8_value` | 2173/56 (2564/74) | 2121/47 (2379/65) | 2001/39 (2267/57) | 1717/39 (2181/57) |
-| `five_value` | 849/20 (957/26) | 838/17 (894/23) | 808/15 (866/21) | 713/15 (829/21) |
-| `pinned_error` | 474/10 (542/15) | 467/8 (497/13) | 452/7 (483/12) | 388/7 (445/12) |
+| Scenario | Whole operation, pushed at `connect` | … at `start` | … without `destroy` (b) | Callee pushes what it keeps (c) | … with its lambdas inlined (d) |
+|---|---|---|---|---|---|
+| `get_hit` | 436/9 (445/11) | 431/8 (422/10) | 416/7 (408/9) | 384/7 (396/9) | 384/7 (382/9) |
+| `get_miss` | 729/16 (757/19) | 719/14 (731/17) | 704/13 (717/16) | 668/13 (724/16) | 668/13 (692/16) |
+| `get_or_error` | 671/12 (733/19) | 663/10 (686/17) | 648/9 (672/16) | 589/9 (674/16) | 589/9 (637/16) |
+| `tier_secondary` | 966/22 (1092/27) | 953/19 (1021/24) | 934/18 (1002/23) | 834/18 (982/23) | 834/18 (933/23) |
+| `pass1_value` | 633/14 (702/18) | 623/12 (657/16) | 608/11 (643/15) | 541/11 (634/15) | 541/11 (603/15) |
+| `pass8_value` | 2173/56 (2564/74) | 2121/47 (2379/65) | 2001/39 (2267/57) | 1717/39 (2181/57) | 1717/39 (2059/57) |
+| `five_value` | 849/20 (957/26) | 838/17 (894/23) | 808/15 (866/21) | 713/15 (829/21) | 713/15 (789/21) |
+| `pinned_error` | 474/10 (542/15) | 467/8 (497/13) | 452/7 (483/12) | 388/7 (445/12) | 388/7 (432/12) |
 
 10. **Allocating at `start` saved one indirect call per erased call,**
     while the caller still pushed the whole operation. `connect` and
@@ -339,68 +337,79 @@ changes, measured one at a time. VARIANT, `CHAIN`:
     instructions and one indirect branch per call into a body.** A body's
     type has a non-trivial destructor, but at completion nothing in it is
     alive.
-12. **Callee-pushed frames (c) saved GCC another 14% at depth 8 and Clang
-    4%.** The push and pop vanish for paths that keep nothing, and so does
-    the size the caller read from the descriptor. The indirect branches
-    didn't change, since b already made one entry call and no `destroy`.
-    With Clang, `get_miss` and `get_or_error` got slightly dearer (7 and
-    2 instructions).
+12. **Callee-pushed frames (c) saved GCC another 14% at depth 8.** The
+    push and pop vanish for paths that keep nothing, and so does the size
+    the caller read from the descriptor. The indirect branches didn't
+    change, since b already made one entry call and no `destroy`. With
+    Clang, c saved only 4%, and `get_miss` got 7 instructions dearer,
+    because of the artifact d removed.
 13. **Callee-pushed frames make W-161's answer structural.** The callee
     can push only what it keeps if `connect` does nothing and `start`
     makes the call. Allocating at `connect` would need the whole operation
     pushed by the caller, and a `destroy` for an operation never started.
     So `SLICE_ALLOC` is gone.
+14. **Clang hadn't inlined the lambdas that forward the curried arguments
+    (d).** `fn_gen::submit` and `body_sender::submit` spread the arguments
+    with `std::apply`. GCC inlined its lambdas, but Clang left them out of
+    line, so the receiver crossed a real call through memory. Expanding
+    them in place, forced inline, changes nothing with GCC (every count is
+    identical). With Clang it saves about 13 instructions per erased call
+    that forwards arguments: 122 on `pass8_value`, and 1 on `generic_then`,
+    whose factory has none. With it, c's saving with Clang is 9% at depth
+    8.
+15. **The same artifact made Clang's `OUT` slow, through a store-forwarding
+    stall.** `OUT`'s receiver is three pointers (`k`, `out`, `sp`), 24 bytes,
+    so it doesn't fit in two registers. Clang stored its fields with two
+    8-byte stores, called the out-of-line lambda, and the lambda reloaded
+    them with one 16-byte `movups`. A load that spans two earlier stores
+    can't be forwarded from the store buffer, so it waits for them to
+    reach the cache: roughly 10 to 15 cycles, once per erased call. Three
+    tests, at `pass8_value`:
+    - Padding `CHAIN`'s and `RECORD`'s receivers to three pointers made
+      them as slow as `OUT` (147 to 191 ns, and 148 to 189).
+    - Varying the pinned stack offset (six values) and the code's
+      alignment and link order left `OUT` slow every time.
+    - Inlining the lambdas (d) brought `OUT` to 146 ns, level with the
+      others.
+
+    The VM exposes no hardware counters, so the stall is inferred from the
+    instructions and these three tests, not counted.
 
 ### Against the synchronous call
 
-14. **The asynchronous calls cost 1.7 to 2.7 times the synchronous ones'
-    instructions with GCC (1.9 to 3.5 with Clang), and 1.9 to 3.7 times
+16. **The asynchronous calls cost 1.7 to 2.7 times the synchronous ones'
+    instructions with GCC (1.9 to 3.3 with Clang), and 1.7 to 3.6 times
     their time.** Per erased pass-through layer (`pass8_value` less
     `pass1_value`, over 7), GCC spends 168 instructions and 4 indirect
-    branches against the synchronous 59 and 1. Clang spends 221 and 6
+    branches against the synchronous 59 and 1. Clang spends 208 and 6
     against 61 and 2.
-15. **GCC's four indirect branches per layer are the protocol's.** They are
-    the virtual call (which the synchronous call makes too), `submit`,
-    `CHAIN`'s destination lookup, and the resume function. Clang makes two
-    more per layer. Not investigated.
-16. **The argument's extra cost is real but smaller than first reported.**
+17. **The protocol makes four indirect branches per layer, with either
+    compiler.** They are the virtual call (which the synchronous call makes
+    too), `submit`, `CHAIN`'s destination lookup, and the resume function.
+    Clang's two more are string moves. For a short string, Clang compiles
+    `std::string`'s move constructor into a call to `memcpy`, while GCC
+    copies the 16-byte inline buffer directly. In a statically linked
+    glibc, `memcpy` is an IFUNC reached through a PLT stub, `jmp *GOT`,
+    which is an indirect branch. A layer moves the key twice, hence two.
+    The synchronous version shows the same difference: Clang 2 indirect
+    branches per layer, GCC 1.
+18. **The argument's extra cost is real but smaller than first reported.**
     Each erased call moves its key one more time than the synchronous call
     (3 above). Attributing Callgrind's counts to source lines, which is
     only approximate under inlining, puts about 63 instructions per layer
     in `std::string` against 32 synchronously, so about 30 of the 109
-    extra. The first version of this README put "about half" of each
-    layer in the argument. That came from a per-function breakdown of the
-    first design, which counted every string operation, the one the
-    synchronous call also makes included.
+    extra (GCC). The first version of this README put "about half" of
+    each layer in the argument. That came from a per-function breakdown
+    of the first design, which counted every string operation, the one
+    the synchronous call also makes included.
 
-### Build time and `erase_handles`
-
-`build_time.cpp`: a chain of `then`s whose functions may throw, so every
-level is a place where two outcomes meet, with an `erase_handles` every 8
-or 4 levels. Seconds to compile and link at `-O2` (one run each),
-instructions and indirect branches per run:
-
-| Mode | Depth | No firewall | Every 8 | Every 4 |
-|---|---|---|---|---|
-| TYPED, GCC | 32 | 2.1 s; 958/31 | 1.8 s; 1021/36 | 1.9 s; 1065/40 |
-| TYPED, GCC | 64 | 5.7 s; 1903/63 | 3.1 s; 2012/72 | 3.4 s; 2100/80 |
-| VARIANT, GCC | 16 | 1.7 s; 176/0 | 1.5 s; 249/2 | 1.2 s; 301/4 |
-| VARIANT, GCC | 32 | 6.1 s; 329/0 | 1.9 s; 456/4 | 1.8 s; 560/8 |
-| VARIANT, GCC | 64 | 73.9 s; 672/0 | 4.7 s; 867/8 | 3.9 s; 1077/16 |
-| TYPED, Clang | 64 | 6.8 s; 1347/64 | 5.0 s; 1430/72 | 5.5 s; 1504/80 |
-| VARIANT, Clang | 32 | 5.9 s; 623/0 | 2.5 s; 648/4 | 2.5 s; 664/8 |
-| VARIANT, Clang | 64 | 41.7 s; 1263/0 | 6.6 s; 1300/8 | 6.6 s; 1326/16 |
-
-At depth 8 every point takes about 1 s. The full table is
-`build_time.sh`'s output.
-
-17. **VARIANT's build time grows much faster than its depth. A firewall
+19. **VARIANT's build time grows much faster than its depth. A firewall
     every 8 levels brings it back to TYPED's or below.** Without one, a
     VARIANT chain takes 1.0, 1.7, 6.1 and 74 s at depths 8, 16, 32 and 64
     with GCC (1.1, 1.8, 5.9, 42 with Clang). TYPED takes 1.1 to 5.7 s
     (1.0 to 6.8). With `erase_handles` every 8 levels, VARIANT at depth
     64 takes 4.7 s with GCC and 6.6 s with Clang.
-18. **The firewall costs one indirect branch per crossing.** It also
+20. **The firewall costs one indirect branch per crossing.** It also
     costs some instructions: 29% with GCC (672 to 867 at depth 64), 3%
     with Clang (1,263 to 1,300). Even so, it stays well below TYPED,
     which makes an indirect call at every level (1,903/63 and
@@ -409,7 +418,7 @@ At depth 8 every point takes about 1 s. The full table is
 
 ### The workload that doesn't apply
 
-19. **The entry's signature is fixed, whatever the function's arity.**
+21. **The entry's signature is fixed, whatever the function's arity.**
     The hand-off's "one more parameter than `get_or`" workload tested
     register pressure in an entry that took the arguments themselves.
     Here the curried arguments reach the callee through the `function`,
@@ -437,13 +446,19 @@ At depth 8 every point takes about 1 s. The full table is
    P4223 §9) is semantic, and the slice doesn't test it.
 3. **What makes an erased call expensive isn't the destination design.**
    The rows differ by a few percent, while a layer costs about 110
-   instructions more than a synchronous call with GCC (160 with Clang).
+   instructions more than a synchronous call with GCC (150 with Clang).
    About 30 of those are the argument's second move and dead strings
    (W-145, arguments in place across the interface, is the question
    there). The rest is the protocol itself: the entry call, the
    destination lookup, the resume function, and the handle passing
    between them.
-4. **VARIANT against TYPED is a question about composed code, and the
+4. **A receiver that crosses `function`'s erasure should fit in two
+   registers.** That's an inference from 15: on x86-64 a larger one
+   travels through memory, where a compiler's copy pattern can cost a
+   stall per call. The prototype avoids the crossing by inlining. A real
+   ABI could also choose a two-word callee receiver, the record and the
+   strand. `OUT` needs a third word.
+5. **VARIANT against TYPED is a question about composed code, and the
    firewall answers its build-time objection.** Behind `function`s the
    modes are the same. In composed code, VARIANT's build time is the
    cost, and `erase_handles` contains it for one indirect call per

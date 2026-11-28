@@ -228,17 +228,19 @@ struct body_sender {
     }
     template <class R>
     TH_INLINE auto submit(R rcvr) && noexcept {
-        return std::apply(
-            [&](Args... as) {
-                if constexpr (requires { Body<R>::submit(std::move(rcvr), as...); }) {
-                    return Body<R>::submit(std::move(rcvr), as...);
-                } else if constexpr (requires { Body<R>::completes_inline; }) {
-                    return run_here<Body<R>>(std::move(rcvr), as...);
-                } else {
-                    return push_and_start<Body<R>>(std::move(rcvr), as...);
-                }
-            },
-            args);
+        // Expanded in place rather than through std::apply, whose lambda Clang
+        // left out of line: the receiver then crossed a call in memory, and a
+        // three-pointer receiver (OUT's) was reloaded with a 16-byte load
+        // spanning two 8-byte stores, which stalls store forwarding.
+        return [&]<std::size_t... I>(std::index_sequence<I...>) __attribute__((always_inline)) {
+            if constexpr (requires { Body<R>::submit(std::move(rcvr), std::get<I>(args)...); }) {
+                return Body<R>::submit(std::move(rcvr), std::get<I>(args)...);
+            } else if constexpr (requires { Body<R>::completes_inline; }) {
+                return run_here<Body<R>>(std::move(rcvr), std::get<I>(args)...);
+            } else {
+                return push_and_start<Body<R>>(std::move(rcvr), std::get<I>(args)...);
+            }
+        }(std::index_sequence_for<Args...>());
     }
 };
 
