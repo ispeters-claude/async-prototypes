@@ -166,6 +166,21 @@ struct fn_receiver {
     }
 };
 
+// An operation whose state is dead whenever it can be destroyed: by the time
+// it completes it has destroyed everything it owns, and before it starts it
+// owns nothing that needs destroying. A compiler-lowered body is like this,
+// though its type's destructor may not be trivial; it says so with
+//   static constexpr bool dead_at_completion = true;
+// and the caller then skips the call to destroy it.
+template <class Op>
+inline constexpr bool dead_at_completion = [] {
+    if constexpr (requires { Op::dead_at_completion; }) {
+        return bool(Op::dead_at_completion);
+    } else {
+        return false;
+    }
+}();
+
 template <class Sigs, class Sub>
 inline constexpr bool sigs_within = [] {
     using big = as_list_t<Sigs>;
@@ -215,7 +230,7 @@ struct fn_gen {
         &connect,
         &start,
         &enter,
-        std::is_trivially_destructible_v<op_t> ? nullptr : &destroy,
+        std::is_trivially_destructible_v<op_t> || dead_at_completion<op_t> ? nullptr : &destroy,
     };
 };
 

@@ -315,6 +315,8 @@ class cache final : public kv_store {
 
 template <class R>
 struct cache_get_op {
+    static constexpr bool dead_at_completion = true;
+
     using vsig = set_value_t(value_t);
     using ar   = await_rcvr<cache_get_op, 0>;
 
@@ -356,6 +358,8 @@ struct cache_get_op {
 // A layer that passes everything through: `co_return co_await inner(...)`.
 template <class Fn, class Iface, auto Member, class R>
 struct pass_op {
+    static constexpr bool dead_at_completion = true;
+
     using ar = await_rcvr<pass_op, 0>;
 
     R                  rcvr;
@@ -419,6 +423,8 @@ class two_tier final : public kv_store {
 
 template <class R>
 struct tier_fetch_op {
+    static constexpr bool dead_at_completion = true;
+
     using a1 = await_rcvr<tier_fetch_op, 0>;
     using a2 = await_rcvr<tier_fetch_op, 1>;
 
@@ -463,6 +469,8 @@ struct tier_fetch_op {
 
 template <class R>
 struct tier_get_op {
+    static constexpr bool dead_at_completion = true;
+
     using vsig = set_value_t(value_t);
     using a1   = await_rcvr<tier_get_op, 0>;
     using a2   = await_rcvr<tier_get_op, 1>;
@@ -526,6 +534,8 @@ class with_default final : public defaulting {
 
 template <class R>
 struct get_or_op {
+    static constexpr bool dead_at_completion = true;
+
     using vsig = set_value_t(str);
     using ar   = await_rcvr<get_or_op, 0>;
 
@@ -668,6 +678,8 @@ struct pinned_fetch_op {
 
 template <class R>
 struct pinned_get_or_op {
+    static constexpr bool dead_at_completion = true;
+
     using vsig = set_value_t(pinned);
     using ar   = await_rcvr<pinned_get_or_op, 0>;
     R                         rcvr;
