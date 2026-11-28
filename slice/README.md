@@ -414,7 +414,16 @@ three changes, measured one at a time. VARIANT, `CHAIN`:
     with Clang (1,263 to 1,300). Even so, it stays well below TYPED,
     which makes an indirect call at every level (1,903/63 and
     1,347/64). A firewall every 4 levels saves little more build time
-    than one every 8, and costs more instructions.
+    than one every 8, and costs more instructions. Each crossing costs
+    about 32 instructions with GCC and 6 with Clang (depth 32, every 8
+    levels: 329 to 456, against 623 to 648). The levels themselves don't
+    get dearer: each costs about 9.5 instructions with GCC whether or not
+    it's behind a firewall, and the chain between two firewalls becomes
+    one out-of-line function. GCC's extra cost is in running the erased
+    handle and entering that function. Why it's larger than Clang's isn't
+    established: both save the same three registers on entry, and GCC's
+    segment functions are bigger (319 instructions against 57) mostly
+    because GCC inlines each level's throwing path.
 
 ### The workload that doesn't apply
 
