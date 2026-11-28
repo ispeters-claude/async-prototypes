@@ -12,20 +12,25 @@
 // factory must be stateless and noexcept, and borrows the curried arguments:
 // they stay in the `function`, which the caller keeps until the call has
 // completed, so they are constructed once, in the caller (arguments in
-// place). The constructor generates the callee's entry points from the
+// place). The constructor generates the callee's entry point from the
 // factory's type (the hidden entry):
 //
-//   connect(frame, obj, args, k, sp)   construct the callee's operation in a
-//                                      frame the caller pushed on the strand
-//   start(frame)                       start it
-//   enter(frame, obj, args, k, sp)     both, in one call
-//   destroy(frame)                     destroy it, or null if there's nothing
-//                                      to destroy
+//   submit(obj, args, k, sp)   invoke the factory, then connect and start
+//                              the sender it returns, in one call
 //
-// with the frame's size and alignment. k is the caller's continuation
-// record and sp the strand. The caller pushes the frame at connect or at
-// start (W-161: SLICE_ALLOC), and destroys and pops it when the callee
-// completes, before the caller's code runs (release at completion).
+// k is the caller's continuation record and sp the strand. The name is
+// stdexec's: `submit` there is the algorithm that combines connect and start,
+// and that a sender customizes when it can do both at once more cheaply.
+// Here it is also where the callee decides what of its state outlives the
+// call. The callee runs on the machine stack and pushes on the strand only
+// what it keeps: a body that completes before it has to wait pushes nothing,
+// and one that waits pushes what must survive the wait ("whatever the
+// operation keeps, start pushes on the async stack"). The caller notes the
+// strand's top before the call and pops back to it when the callee completes,
+// before its own code runs (release at completion), without knowing what was
+// pushed. So the callee's state must be dead by the time it completes: a
+// hand-lowered body says that it is (dead_at_completion), and any other
+// sender's operation is destroyed on its way to completing.
 //
 // The continuation record is one pointer to a static table with one resume
 // function per declared signature, in Sigs' order; the stop token is
@@ -67,12 +72,6 @@
     #define SLICE_DEST SLICE_DEST_CHAIN
 #endif
 
-#define SLICE_ALLOC_CONNECT 0
-#define SLICE_ALLOC_START 1
-#ifndef SLICE_ALLOC
-    #define SLICE_ALLOC SLICE_ALLOC_CONNECT
-#endif
-
 namespace th {
 
 inline constexpr bool dest_by_function =
@@ -92,6 +91,9 @@ struct fn_table : fn_table_base {
 
 template <std::size_t N>
 struct fn_record {
+    // RECORD's pointers are filled at start, so they're left uninitialized.
+    explicit fn_record(const fn_table_base* t) noexcept : table(t) {}
+
     const fn_table_base* table;
 #if SLICE_DEST == SLICE_DEST_RECORD
     void* dests[N];
@@ -112,13 +114,8 @@ struct fn_record {
 template <std::size_t N, class... Args>
 struct fn_entry {
     using args_t = std::tuple<Args...>;
-    std::size_t size, align;
-    void (*connect)(void* frame, const void* obj, args_t* args, fn_record<N>* k SLICE_OUT_PARAM,
-                    strand* sp) noexcept;
-    erased_handle (*start)(void* frame) noexcept;
-    erased_handle (*enter)(void* frame, const void* obj, args_t* args,
-                           fn_record<N>* k SLICE_OUT_PARAM, strand* sp) noexcept;
-    void (*destroy)(void* frame) noexcept;
+    erased_handle (*submit)(const void* obj, args_t* args, fn_record<N>* k SLICE_OUT_PARAM,
+                            strand* sp) noexcept;
 };
 
 // ---- The callee's side ------------------------------------------------------
@@ -171,7 +168,7 @@ struct fn_receiver {
 // owns nothing that needs destroying. A compiler-lowered body is like this,
 // though its type's destructor may not be trivial; it says so with
 //   static constexpr bool dead_at_completion = true;
-// and the caller then skips the call to destroy it.
+// and the strand is then popped past it without destroying it.
 template <class Op>
 inline constexpr bool dead_at_completion = [] {
     if constexpr (requires { Op::dead_at_completion; }) {
@@ -189,7 +186,66 @@ inline constexpr bool sigs_within = [] {
     }(as_list_t<Sub>());
 }();
 
-// The entry points for one factory, generated from its type.
+// ---- submit: connect and start, keeping only what outlives the call --------
+// A sender may do both itself, with a member submit(rcvr), running on the
+// machine stack and pushing what it keeps on the receiver's strand.
+// Otherwise its operation is pushed whole and started. If that operation
+// isn't dead at completion, it's pushed inside a wrapper that destroys it
+// on its way to completing, so that popping the strand is enough.
+template <class Child, class R>
+struct owned_op {
+    struct rcvr_t : operation_handle<rcvr_t, owned_op> {
+        using base_t = operation_handle<rcvr_t, owned_op>;
+        using base_t::base_t;
+
+        template <class Sig>
+        TH_INLINE void* destination() noexcept {
+            return destination_of<R, Sig>(this->op()->rcvr);
+        }
+        TH_INLINE env_of_t<R> get_env() const noexcept {
+            return th::get_env(this->op()->rcvr);
+        }
+
+      private:
+        friend base_t;
+        // The child's code has returned by the time this runs.
+        template <class Sig>
+        TH_INLINE static auto resume(owned_op& self) noexcept {
+            R r = std::move(self.rcvr);
+            std::destroy_at(&self);
+            return later<Sig>(r);
+        }
+    };
+
+    R                               rcvr;
+    connect_result_t<Child, rcvr_t> child;
+
+    owned_op(Child&& c, R r) noexcept
+        : rcvr(std::move(r)), child(th::connect(std::move(c), rcvr_t(this))) {}
+    owned_op(owned_op&&) = delete;
+};
+
+template <class S, class R>
+TH_INLINE auto submit(S&& sndr, R rcvr) noexcept {
+    if constexpr (requires { std::forward<S>(sndr).submit(std::move(rcvr)); }) {
+        return std::forward<S>(sndr).submit(std::move(rcvr));
+    } else {
+        strand* sp = frame_allocator_of(rcvr);
+        using op_t = connect_result_t<S, R>;
+        if constexpr (std::is_trivially_destructible_v<op_t> || dead_at_completion<op_t>) {
+            auto* op = ::new (sp->push(sizeof(op_t), alignof(op_t)))
+                op_t(th::connect(std::forward<S>(sndr), std::move(rcvr)));
+            return th::start(*op);
+        } else {
+            using own_t = owned_op<std::decay_t<S>, R>;
+            auto* own   = ::new (sp->push(sizeof(own_t), alignof(own_t)))
+                own_t(std::forward<S>(sndr), std::move(rcvr));
+            return th::start(own->child);
+        }
+    }
+}
+
+// The entry point for one factory, generated from its type.
 template <class Sigs, class Obj, class Factory, class... Args>
 struct fn_gen {
     static_assert(std::is_empty_v<Factory> && std::is_default_constructible_v<Factory>,
@@ -199,39 +255,21 @@ struct fn_gen {
     using rcvr_t                   = fn_receiver<Sigs>;
     static constexpr std::size_t n = rcvr_t::n;
     using sndr_t                   = std::invoke_result_t<Factory, const Obj&, Args&...>;
-    using op_t                     = connect_result_t<sndr_t, rcvr_t>;
     using args_t                   = std::tuple<Args...>;
     static_assert(sigs_within<Sigs, completions_of_t<sndr_t, fn_env>>,
                   "the factory's sender completes in a way the function doesn't declare");
-    static_assert(noexcept(th::connect(std::declval<sndr_t>(), std::declval<rcvr_t>())));
 
-    static void connect(void* frame, const void* obj, args_t* args, fn_record<n>* k SLICE_OUT_PARAM,
-                        strand* sp) noexcept {
-        std::apply(
+    static erased_handle submit(const void* obj, args_t* args, fn_record<n>* k SLICE_OUT_PARAM,
+                                strand* sp) noexcept {
+        return std::apply(
             [&](Args&... as) {
-                ::new (frame) op_t(th::connect(Factory{}(*static_cast<const Obj*>(obj), as...),
-                                               rcvr_t{k SLICE_OUT_ARG, sp}));
+                return settle(th::submit(Factory{}(*static_cast<const Obj*>(obj), as...),
+                                         rcvr_t{k SLICE_OUT_ARG, sp}));
             },
             *args);
     }
-    static erased_handle start(void* frame) noexcept {
-        return settle(th::start(*static_cast<op_t*>(frame)));
-    }
-    static erased_handle enter(void* frame, const void* obj, args_t* args,
-                               fn_record<n>* k SLICE_OUT_PARAM, strand* sp) noexcept {
-        connect(frame, obj, args, k SLICE_OUT_ARG, sp);
-        return start(frame);
-    }
-    static void destroy(void* frame) noexcept { std::destroy_at(static_cast<op_t*>(frame)); }
 
-    static constexpr fn_entry<n, Args...> entry{
-        sizeof(op_t),
-        alignof(op_t),
-        &connect,
-        &start,
-        &enter,
-        std::is_trivially_destructible_v<op_t> || dead_at_completion<op_t> ? nullptr : &destroy,
-    };
+    static constexpr fn_entry<n, Args...> entry{&submit};
 };
 
 // ---- The caller's side -----------------------------------------------------
@@ -292,7 +330,7 @@ struct fn_op : fn_record<Fn::n> {
     using held_t = std::conditional_t<Owns, Fn, Fn*>;
     held_t fn;
     R      rcvr;
-    void*  frame = nullptr;
+    void*  mark = nullptr; // the strand's top before the call
 #if SLICE_DEST == SLICE_DEST_ONCE
     void* saved[n];
 #elif SLICE_DEST == SLICE_DEST_OUT
@@ -309,29 +347,14 @@ struct fn_op : fn_record<Fn::n> {
     strand* sp() noexcept { return frame_allocator_of(rcvr); }
 
     template <class F>
-    fn_op(F&& f_, R r) noexcept : record_t{&table}, fn(hold(f_)), rcvr(std::move(r)) {
-#if SLICE_ALLOC == SLICE_ALLOC_CONNECT
-        auto* e = f().entry_;
-        frame   = sp()->push(e->size, e->align);
-        e->connect(frame, f().obj_, &f().args_, this SLICE_OUT_ARG_OP, sp());
-#endif
-    }
+    fn_op(F&& f_, R r) noexcept : record_t(&table), fn(hold(f_)), rcvr(std::move(r)) {}
     fn_op(fn_op&&) = delete;
-    ~fn_op() {
-        if (frame) { // connected but not started, or not completed
-            release();
-        }
-    }
 
     TH_INLINE erased_handle start() & noexcept {
         resolve();
-        auto* e = f().entry_;
-#if SLICE_ALLOC == SLICE_ALLOC_CONNECT
-        return e->start(frame);
-#else
-        frame = sp()->push(e->size, e->align);
-        return e->enter(frame, f().obj_, &f().args_, this SLICE_OUT_ARG_OP, sp());
-#endif
+        strand* s = sp();
+        mark      = s->top();
+        return f().entry_->submit(f().obj_, &f().args_, this SLICE_OUT_ARG_OP, s);
     }
 
   private:
@@ -363,24 +386,13 @@ struct fn_op : fn_record<Fn::n> {
 #endif
     }
 
-    // Release at completion: the callee's operation is destroyed and its
-    // frame popped before the caller's code runs.
-    TH_INLINE void release() noexcept {
-        auto* e = f().entry_;
-        if (e->destroy) {
-            e->destroy(frame);
-        }
-        sp()->pop(frame, e->size);
-        frame = nullptr;
-    }
-
     static fn_op* self_of(void* k) noexcept {
         return static_cast<fn_op*>(static_cast<record_t*>(k));
     }
     template <class Sig>
     static erased_handle resume(void* k) noexcept {
         fn_op* self = self_of(k);
-        self->release();
+        self->sp()->pop_to(self->mark); // release at completion
         return settle(self->rcvr.template complete<Sig>());
     }
     template <class Sig>

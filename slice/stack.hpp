@@ -49,27 +49,30 @@ class strand {
             push_slab(size + align);
             at = align_up(top_, align);
         }
-        top_ = at + size;
 #ifdef SLICE_COUNT
-        g_frame_bytes += size;
+        g_frame_bytes += std::size_t(at + size - top_);
         if (g_frame_bytes > g_frame_high) {
             g_frame_high = g_frame_bytes;
         }
 #endif
+        top_ = at + size;
         return at;
     }
 
-    // Pop the most recently pushed frame, which starts at p and is `size`
-    // bytes long. (The size is used only for counting.)
-    void pop(void* p, [[maybe_unused]] std::size_t size) noexcept {
-        auto* at = static_cast<std::byte*>(p);
-        if (at < cur_->base || at > cur_->base + cur_->size) [[unlikely]] {
+    // A mark to pop back to: everything pushed after it goes at once.
+    void* top() const noexcept { return top_; }
+    void  pop_to(void* mark) noexcept {
+        auto* m = static_cast<std::byte*>(mark);
+        while (m < cur_->base || m > cur_->base + cur_->size) [[unlikely]] {
+#ifdef SLICE_COUNT
+            g_frame_bytes -= std::size_t(top_ - cur_->base);
+#endif
             pop_slab();
         }
-        top_ = at;
 #ifdef SLICE_COUNT
-        g_frame_bytes -= size;
+        g_frame_bytes -= std::size_t(top_ - m);
 #endif
+        top_ = m;
     }
 
     // Whether every frame has been popped.

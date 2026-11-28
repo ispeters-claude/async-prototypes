@@ -15,6 +15,9 @@
 //   frame's own: the callee's error is filtered there.
 // - Parameters are the callee's: a body may move from them. They live in the
 //   caller's `function` (the factory borrows them).
+// - A body runs on the machine stack until it has to wait, and only then
+//   pushes a frame on the strand: itself, holding what survives the wait.
+//   A body that completes first pushes nothing.
 #pragma once
 #include "function.hpp"
 #include "sched.hpp"
@@ -191,6 +194,26 @@ struct await_rcvr : operation_handle<await_rcvr<Op, Which>, Op> {
 // A sender whose operation is Body<R>{rcvr, args...}: how each hand-lowered
 // body is returned by its factory. Args are pointers into the callee's object
 // and the caller's curried arguments.
+// A body that waits at once pushes itself whole on the strand and starts.
+// The caller pops it without destroying it, so it must be dead at completion.
+template <class Body, class R, class... As>
+TH_INLINE auto push_and_start(R rcvr, As... as) noexcept {
+    static_assert(std::is_trivially_destructible_v<Body> || dead_at_completion<Body>);
+    strand* sp = frame_allocator_of(rcvr);
+    auto*   b  = ::new (sp->push(sizeof(Body), alignof(Body))) Body(std::move(rcvr), as...);
+    return b->start();
+}
+// A body that always completes before it would have to wait runs on the
+// machine stack. The handle it returns points at its caller, not at it.
+template <class Body, class R, class... As>
+TH_INLINE auto run_here(R rcvr, As... as) noexcept {
+    Body b(std::move(rcvr), as...);
+    return b.start();
+}
+
+// submit runs the body's own submit if it has one (it completes on some
+// paths before waiting), runs it here if it always completes inline, and
+// otherwise pushes it and starts it. connect is for static composition.
 template <template <class> class Body, class Sigs, class... Args>
 struct body_sender {
     std::tuple<Args...> args;
@@ -202,6 +225,20 @@ struct body_sender {
     Body<R> connect(R rcvr) && noexcept {
         return std::apply(
             [&](Args... as) { return Body<R>(std::move(rcvr), as...); }, args);
+    }
+    template <class R>
+    TH_INLINE auto submit(R rcvr) && noexcept {
+        return std::apply(
+            [&](Args... as) {
+                if constexpr (requires { Body<R>::submit(std::move(rcvr), as...); }) {
+                    return Body<R>::submit(std::move(rcvr), as...);
+                } else if constexpr (requires { Body<R>::completes_inline; }) {
+                    return run_here<Body<R>>(std::move(rcvr), as...);
+                } else {
+                    return push_and_start<Body<R>>(std::move(rcvr), as...);
+                }
+            },
+            args);
     }
 };
 
@@ -262,6 +299,24 @@ struct mem_body {
             }
         }
         static erased_handle execute(void* p) noexcept { return settle(static_cast<op*>(p)->now()); }
+
+        // Inline, the leaf keeps nothing and runs here; deferred, it keeps
+        // its place in the queue, so it pushes itself.
+        TH_INLINE static auto submit(R rcvr, const mem_store* s, str* k) noexcept {
+            return either(
+                s->deferred,
+                [&] {
+                    strand* sp = frame_allocator_of(rcvr);
+                    auto*   o  = ::new (sp->push(sizeof(op), alignof(op))) op(std::move(rcvr), s, k);
+                    o->work    = erased_handle(&execute, static_cast<void*>(o));
+                    g_loop.push(o);
+                    return no_operation{};
+                },
+                [&] {
+                    op here(std::move(rcvr), s, k);
+                    return here.now();
+                });
+        }
 
         TH_INLINE auto start() & noexcept {
             return either(
@@ -336,9 +391,26 @@ struct cache_get_op {
             [&] { return later<vsig>(rcvr); },
             [&] {
                 std::destroy_at(hit); // `hit`'s scope ends
-                value = static_cast<value_t*>(destination_of<R, vsig>(rcvr));
-                return call.start([&] { return self->backing->get(*key); }, ar(this));
+                return miss();
             });
+    }
+    // A hit keeps nothing; a miss pushes the frame for its wait.
+    TH_INLINE static auto submit(R rcvr, const cache* s, str* k) noexcept {
+        auto* hit = ::new (destination_of<R, vsig>(rcvr)) value_t(s->find(*k));
+        return either(
+            hit->has_value(),
+            [&] { return later<vsig>(rcvr); },
+            [&] {
+                std::destroy_at(hit);
+                strand* sp = frame_allocator_of(rcvr);
+                auto*   b  = ::new (sp->push(sizeof(cache_get_op), alignof(cache_get_op)))
+                    cache_get_op(std::move(rcvr), s, k);
+                return b->miss();
+            });
+    }
+    TH_INLINE auto miss() noexcept {
+        value = static_cast<value_t*>(destination_of<R, vsig>(rcvr));
+        return call.start([&] { return self->backing->get(*key); }, ar(this));
     }
 
     template <int, class Sig>
@@ -584,6 +656,8 @@ class mem5_store final : public kv5_store {
 
 template <class R>
 struct mem5_op {
+    static constexpr bool completes_inline = true;
+
     R                 rcvr;
     const mem5_store* self;
     str*              key;
@@ -658,6 +732,8 @@ class pinned_default final : public pinned_defaulting {
 
 template <class R>
 struct pinned_fetch_op {
+    static constexpr bool completes_inline = true;
+
     R    rcvr;
     str* key;
     pinned_fetch_op(R r, const pinned_mem*, str* k) noexcept : rcvr(std::move(r)), key(k) {}
@@ -721,6 +797,19 @@ template <class R>
 using pass_get_op = pass_op<get_fn, kv_store, &kv_store::get, R>;
 template <class R>
 using pass5_op = pass_op<fetch5_fn, kv5_store, &kv5_store::fetch, R>;
+
+// ============================================================================
+// A function whose factory returns an ordinary composed sender rather than a
+// hand-lowered body: its operation owns a string, so it isn't dead at
+// completion, and submit pushes it inside a wrapper that destroys it.
+//
+//   str value() const { co_return co_await then(just(str("value-g")), id); }
+// ============================================================================
+using generic_fn = function<str_sigs>;
+class generic_src {
+  public:
+    generic_fn value() const;
+};
 
 // ============================================================================
 // The root: a strand on the machine stack, and the root's state.

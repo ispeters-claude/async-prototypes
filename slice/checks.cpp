@@ -56,10 +56,8 @@ static void measure_sync(T&&) {}
 static const char* mode_name() {
     static const char* modes[] = {"EAGER", "ERASED", "TYPED", "VARIANT"};
     static const char* dests[] = {"CHAIN", "ONCE", "RECORD", "OUT"};
-    static const char* allocs[] = {"connect", "start"};
     static char        buf[64];
-    std::snprintf(buf, sizeof buf, "%s %s alloc-at-%s", modes[TH_MODE], dests[SLICE_DEST],
-                  allocs[SLICE_ALLOC]);
+    std::snprintf(buf, sizeof buf, "%s %s", modes[TH_MODE], dests[SLICE_DEST]);
     return buf;
 }
 

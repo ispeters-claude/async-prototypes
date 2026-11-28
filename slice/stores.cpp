@@ -89,6 +89,12 @@ pinned_value_fn pinned_default::get_or(str key) const {
     });
 }
 
+generic_fn generic_src::value() const {
+    return generic_fn(*this, [](const generic_src&) noexcept {
+        return then(just(str("value-g")), [](str v) noexcept { return v; });
+    });
+}
+
 } // namespace kv
 
 // ---- the synchronous yardstick ---------------------------------------------

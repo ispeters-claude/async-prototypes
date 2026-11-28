@@ -78,7 +78,9 @@ struct world {
     pass5_store              five1{&five}, five2{&five1};
     pinned_mem               pins;
     pinned_default           pin_dflt{&pins};
+    generic_src              generic;
     std::vector<pass_store*> chain_deferred;
+    std::vector<pass_store*> chain_deep; // 40 layers: more than the root's 4 KiB of strand
 
     yard::mem_store  ymem, ymem_b;
     yard::cache      ywarm{&ymem}, ycold{&ymem, false};
@@ -106,6 +108,11 @@ struct world {
             ychain.push_back(new yard::pass_store(ybelow));
             ybelow = ychain.back();
         }
+        const kv_store* deep = &mem;
+        for (int i = 0; i < 40; ++i) {
+            chain_deep.push_back(new pass_store(deep));
+            deep = chain_deep.back();
+        }
         // warm the caches
         call(warm.get(str("k1")));
         ywarm.get(str("k1"));
@@ -119,6 +126,9 @@ struct world {
             delete p;
         }
         for (auto* p : ychain) {
+            delete p;
+        }
+        for (auto* p : chain_deep) {
             delete p;
         }
     }
@@ -161,6 +171,7 @@ inline auto or_else(world& w, const char* key) {
     X(pass8_error,        "error:not_found", A, w.chain[7]->fetch(str("k9"))) \
     X(pass8_get,          "value-one",       A, w.chain[7]->get(str("k1"))) \
     X(pass4_deferred,     "value-one",       A, w.chain_deferred[3]->fetch(str("k1"))) \
+    X(pass40_value,       "value-one",       A, w.chain_deep[39]->fetch(str("k1"))) \
     /* five completions, through two layers */ \
     X(five_value,         "value-five",      A, w.five2.fetch(str("k1"))) \
     X(five_not_found,     "error:not_found", A, w.five2.fetch(str("k9"))) \
@@ -170,6 +181,8 @@ inline auto or_else(world& w, const char* key) {
     /* an immovable value through a filtering middle */ \
     X(pinned_value,       "pinned:42",       A, w.pin_dflt.get_or(str("k1"))) \
     X(pinned_error,       "pinned:7",        A, w.pin_dflt.get_or(str("k9"))) \
+    /* a composed sender behind a function: its operation isn't dead at completion */ \
+    X(generic_then,       "value-g",         A, w.generic.value()) \
     /* the synchronous yardstick */ \
     X(sync_get_hit,       "value-one",       S, w.ywarm.get(str("k1"))) \
     X(sync_get_miss,      "value-one",       S, w.ycold.get(str("k1"))) \
