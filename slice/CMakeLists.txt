@@ -28,9 +28,42 @@ foreach(mode 0 1 2 3)
     endforeach()
 endforeach()
 
-# The C++26 baselines' checks, with frames from std::allocator (0) and from
-# the strand (1).
-foreach(alloc 0 1)
+# Where a push reports failure (SLICE_PUSH_THROWS): the checks again, and
+# checks_fail, which fails each of a call's pushes in turn.
+foreach(dest 0 1 2 3)
+    foreach(inl 0 1)
+        set(config ${dest}.${inl})
+        foreach(program checks checks_fail)
+            add_executable(async_prototypes.slice.${program}.throws.${config})
+            target_sources(
+                async_prototypes.slice.${program}.throws.${config}
+                PRIVATE ${program}.cpp stores.cpp
+            )
+            target_compile_definitions(
+                async_prototypes.slice.${program}.throws.${config}
+                PRIVATE
+                    TH_MODE=3
+                    SLICE_DEST=${dest}
+                    TH_INLINE_RECEIVERS=${inl}
+                    SLICE_COUNT
+                    SLICE_PUSH_THROWS
+            )
+            target_link_libraries(
+                async_prototypes.slice.${program}.throws.${config}
+                PRIVATE async_prototypes.stdexec.5afe072
+            )
+            add_test(
+                NAME slice.${program}.throws.${config}
+                COMMAND async_prototypes.slice.${program}.throws.${config}
+            )
+        endforeach()
+    endforeach()
+endforeach()
+
+# The C++26 baselines' checks, once per C26_ALLOC: frames from
+# std::allocator (0), or from the async stack with its allocator named and
+# noexcept (1), erased (2), or named and able to throw (3).
+foreach(alloc 0 1 2 3)
     add_executable(async_prototypes.slice.checks_c26.${alloc})
     target_sources(
         async_prototypes.slice.checks_c26.${alloc}

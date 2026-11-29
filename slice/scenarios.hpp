@@ -46,6 +46,14 @@ std::string outcome(State& st) {
             r = "error:timed_out:" + std::to_string(st.template get<Sig>().after_ms);
         } else if constexpr (same_as<Sig, set_error_t(corrupt)>) {
             r = "error:corrupt:" + std::to_string(st.template get<Sig>().code);
+        } else if constexpr (same_as<Sig, set_error_t(std::exception_ptr)>) {
+            try {
+                std::rethrow_exception(st.template get<Sig>());
+            } catch (const std::bad_alloc&) {
+                r = "error:bad_alloc";
+            } catch (...) {
+                r = "error:exception";
+            }
         } else if constexpr (same_as<Sig, set_stopped_t()>) {
             r = "stopped";
         } else {
@@ -136,7 +144,7 @@ struct world {
 
 // A static middle above an erased call: upon_error composed with the caller.
 inline auto or_else(world& w, const char* key) {
-#ifdef SLICE_OVERFLOW_SLOT
+#if defined(SLICE_OVERFLOW_SLOT) || defined(SLICE_PUSH_THROWS)
     // upon_error's function is offered every error the call declares.
     return upon_error(w.mem.fetch(str(key)), [](auto) noexcept { return str("fallback"); });
 #else

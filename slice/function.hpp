@@ -58,6 +58,7 @@
 #include "stack.hpp"
 
 #include <cstddef>
+#include <exception>
 #include <memory>
 #include <new>
 #include <tuple>
@@ -231,8 +232,9 @@ struct owned_op {
     owned_op(owned_op&&) = delete;
 };
 
+// Not noexcept where a push can fail: the failure goes to the entry point.
 template <class S, class R>
-TH_INLINE auto submit(S&& sndr, R rcvr) noexcept {
+TH_INLINE auto submit(S&& sndr, R rcvr) SLICE_PUSH_NOEXCEPT {
     if constexpr (requires { std::forward<S>(sndr).submit(std::move(rcvr)); }) {
         return std::forward<S>(sndr).submit(std::move(rcvr));
     } else {
@@ -251,6 +253,25 @@ TH_INLINE auto submit(S&& sndr, R rcvr) noexcept {
     }
 }
 
+// ---- A frame allocation that fails -----------------------------------------
+// Where the frame allocator's push can fail, every `function` also completes
+// with set_error(exception_ptr): the callee's entry point catches what a push
+// threw and completes the caller's record with it. So the completions on the
+// wire are the declared ones and, where needed, that one more.
+using push_failure_sig = set_error_t(std::exception_ptr);
+
+template <class Sigs, bool Add = push_can_fail>
+struct wire_sigs {
+    using type = Sigs;
+};
+template <class... S>
+    requires(!(std::same_as<S, push_failure_sig> || ...))
+struct wire_sigs<completion_signatures<S...>, true> {
+    using type = completion_signatures<S..., push_failure_sig>;
+};
+template <class Sigs>
+using wire_sigs_t = typename wire_sigs<Sigs>::type;
+
 // The entry point for one factory, generated from its type.
 template <class Sigs, class Obj, class Factory, class... Args>
 struct fn_gen {
@@ -268,10 +289,26 @@ struct fn_gen {
     static erased_handle submit(const void* obj, args_t* args, fn_record<n>* k SLICE_OUT_PARAM,
                                 strand* sp) noexcept {
         // Expanded in place, not through std::apply: see body_sender::submit.
-        return [&]<std::size_t... I>(std::index_sequence<I...>) __attribute__((always_inline)) {
+        auto run = [&]<std::size_t... I>(std::index_sequence<I...>) __attribute__((always_inline)) {
             return settle(th::submit(Factory{}(*static_cast<const Obj*>(obj), std::get<I>(*args)...),
                                      rcvr_t{k SLICE_OUT_ARG, sp}));
-        }(std::index_sequence_for<Args...>());
+        };
+        if constexpr (push_can_fail) {
+            // Only a push throws, and it throws before the frame it was for
+            // exists, so there's nothing of this call's to destroy: the
+            // arguments are still the caller's, and the caller pops the
+            // strand to its mark when it's resumed.
+            try {
+                return run(std::index_sequence_for<Args...>());
+            } catch (...) {
+                rcvr_t r{k SLICE_OUT_ARG, sp};
+                ::new (r.template destination<push_failure_sig>())
+                    std::exception_ptr(std::current_exception());
+                return r.template complete<push_failure_sig>();
+            }
+        } else {
+            return run(std::index_sequence_for<Args...>());
+        }
     }
 
     static constexpr fn_entry<n, Args...> entry{&submit};
@@ -287,22 +324,27 @@ struct fn_op;
 template <class Sigs, class... Args>
 class function {
   public:
-    using list                     = as_list_t<Sigs>;
+    // What crosses the erasure: the declared completions and, where a push
+    // can fail, the failure's.
+    using wire_t                   = wire_sigs_t<Sigs>;
+    using list                     = as_list_t<wire_t>;
     static constexpr std::size_t n = size_of<list>;
     using entry_t                  = fn_entry<n, Args...>;
 
     template <class Obj, class Factory>
     function(const Obj& obj, Args&&... args, Factory) noexcept(
         (std::is_nothrow_move_constructible_v<Args> && ...))
-        : entry_(&fn_gen<Sigs, Obj, Factory, Args...>::entry),
+        : entry_(&fn_gen<wire_t, Obj, Factory, Args...>::entry),
           obj_(&obj),
           args_(std::move(args)...) {}
 
     function(function&&) = default;
 
+    // Every environment has the one frame allocator type here, so the
+    // answer doesn't vary with Env; with more than one it would.
     template <class Env>
     static consteval auto get_completion_signatures() {
-        return Sigs();
+        return wire_t();
     }
 
     // Connecting an lvalue borrows the function, and with it the curried

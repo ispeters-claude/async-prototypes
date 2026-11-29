@@ -214,7 +214,7 @@ struct await_rcvr : operation_handle<await_rcvr<Op, Which>, Op> {
 // A body that waits at once pushes itself whole on the strand and starts.
 // The caller pops it without destroying it, so it must be dead at completion.
 template <class Body, class R, class... As>
-TH_INLINE auto push_and_start(R rcvr, As... as) noexcept {
+TH_INLINE auto push_and_start(R rcvr, As... as) SLICE_PUSH_NOEXCEPT {
     static_assert(std::is_trivially_destructible_v<Body> || dead_at_completion<Body>);
     strand* sp = frame_allocator_of(rcvr);
     auto*   b  = ::new (sp->push(sizeof(Body), alignof(Body))) Body(std::move(rcvr), as...);
@@ -234,9 +234,10 @@ TH_INLINE auto run_here(R rcvr, As... as) noexcept {
 template <template <class> class Body, class Sigs, class... Args>
 struct body_sender {
     std::tuple<Args...> args;
+    // A body that awaits a `function` forwards a failed frame allocation.
     template <class Env>
     static consteval auto get_completion_signatures() {
-        return Sigs();
+        return wire_sigs_t<Sigs>();
     }
     template <class R>
     Body<R> connect(R rcvr) && noexcept {
@@ -244,7 +245,7 @@ struct body_sender {
             [&](Args... as) { return Body<R>(std::move(rcvr), as...); }, args);
     }
     template <class R>
-    TH_INLINE auto submit(R rcvr) && noexcept {
+    TH_INLINE auto submit(R rcvr) && SLICE_PUSH_NOEXCEPT {
         // Expanded in place rather than through std::apply, whose lambda Clang
         // left out of line: the receiver then crossed a call in memory, and a
         // three-pointer receiver (OUT's) was reloaded with a 16-byte load
@@ -321,8 +322,8 @@ struct mem_body {
 
         // Inline, the leaf keeps nothing and runs here; deferred, it keeps
         // its place in the queue, so it pushes itself.
-        TH_INLINE static auto submit(R rcvr, const mem_store* s, str* k) noexcept {
-            return either(
+        TH_INLINE static auto submit(R rcvr, const mem_store* s, str* k) SLICE_PUSH_NOEXCEPT {
+            return either_pushing(
                 s->deferred,
                 [&] {
                     strand* sp = frame_allocator_of(rcvr);
@@ -419,9 +420,9 @@ struct cache_get_op {
             });
     }
     // A hit keeps nothing; a miss pushes the frame for its wait.
-    TH_INLINE static auto submit(R rcvr, const cache* s, str* k) noexcept {
+    TH_INLINE static auto submit(R rcvr, const cache* s, str* k) SLICE_PUSH_NOEXCEPT {
         auto* hit = ::new (destination_of<R, vsig>(rcvr)) value_t(s->find(*k));
-        return either(
+        return either_pushing(
             hit->has_value(),
             [&] { return later<vsig>(rcvr); },
             [&] {
@@ -437,17 +438,24 @@ struct cache_get_op {
         return call.start([&] { return self->backing->get(*key); }, ar(this));
     }
 
+    // Anything but the value passes through to the caller.
     template <int, class Sig>
     TH_INLINE void* dest() noexcept {
-        return value;
+        if constexpr (same_as<Sig, vsig>) {
+            return value;
+        } else {
+            return destination_of<R, Sig>(rcvr);
+        }
     }
     template <int, class Sig>
     TH_INLINE auto on() noexcept {
         call.reset();
-        if (*value) {
-            self->insert(*key, **value);
+        if constexpr (same_as<Sig, vsig>) {
+            if (*value) {
+                self->insert(*key, **value);
+            }
         }
-        return later<vsig>(rcvr);
+        return later<Sig>(rcvr);
     }
 };
 
@@ -610,7 +618,7 @@ struct tier_get_op {
     }
     template <int W, class Sig>
     TH_INLINE void* dest() noexcept {
-        if constexpr (W == 0) {
+        if constexpr (W == 0 && same_as<Sig, vsig>) {
             return v;
         } else {
             return destination_of<R, Sig>(rcvr);
@@ -618,7 +626,10 @@ struct tier_get_op {
     }
     template <int W, class Sig>
     TH_INLINE auto on() noexcept {
-        if constexpr (W == 0) {
+        if constexpr (W == 0 && !same_as<Sig, vsig>) {
+            first.reset();
+            return later<Sig>(rcvr);
+        } else if constexpr (W == 0) {
             first.reset();
             return either(
                 v->has_value(),
@@ -691,8 +702,10 @@ struct get_or_op {
         if constexpr (same_as<Sig, set_error_t(not_found)>) {
             std::destroy_at(&caught.value);
             ::new (destination_of<R, vsig>(rcvr)) str(std::move(*fallback));
+            return later<vsig>(rcvr);
+        } else {
+            return later<Sig>(rcvr);
         }
-        return later<vsig>(rcvr);
     }
 };
 
@@ -841,8 +854,10 @@ struct pinned_get_or_op {
         if constexpr (same_as<Sig, set_error_t(not_found)>) {
             std::destroy_at(&caught.value);
             ::new (destination_of<R, vsig>(rcvr)) pinned(7);
+            return later<vsig>(rcvr);
+        } else {
+            return later<Sig>(rcvr);
         }
-        return later<vsig>(rcvr);
     }
 };
 
