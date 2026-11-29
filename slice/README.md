@@ -823,6 +823,20 @@ reported as a completion.
     body in `kv.hpp` needed a change: they forward what they don't
     handle.
 
+40. **Being ready for a frame allocation to throw costs `function` almost
+    no instructions and a fifth to a quarter more code.** `C26_ALLOC=3`
+    names the async stack's allocator as build 1 does, but its `allocate`
+    isn't `noexcept`, so the functions aren't declared `noexcept` and
+    declare `exception_ptr`. Nothing throws. A layer costs 557/11
+    (469/22) against build 1's 538/11 (470/22): 19 instructions more with
+    GCC and one fewer with Clang. `get_hit` and `get_miss` change by 3 at
+    most, the scenarios with an error by 19 to 38. The baseline's object
+    code other than `task`'s grows from 72.4 KB to 89.6 KB with GCC (24%)
+    and from 44.3 KB to 53.6 KB with Clang (21%). So of the 207
+    instructions between builds 1 and 2 (28), nearly all is the
+    allocator crossing each `function` erased, and little is the
+    exception path.
+
 ## Reading
 
 1. **The decision tree's third step comes out "yes": 4A.** Chaining

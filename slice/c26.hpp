@@ -37,6 +37,10 @@
 //      its allocate isn't noexcept (it still never throws), and fn declares
 //      exception_ptr. Against 0 this changes only where frames come from;
 //      against 1, only how the allocator and its failure are carried.
+//   3  the strand, named in queries<> as in 1, but its allocate isn't
+//      noexcept (it still never throws), so fn isn't declared noexcept and
+//      declares exception_ptr. Against 1 this changes only that a frame
+//      allocation might throw.
 #ifndef C26_ALLOC
     #define C26_ALLOC 0
 #endif
@@ -60,7 +64,7 @@ struct strand_allocator {
     strand_allocator(const strand_allocator<U>& o) noexcept : sp(o.sp) {}
     // noexcept as the slice's own pushes are: a slab that can't be allocated
     // ends the program.
-    T* allocate(std::size_t n) noexcept(C26_ALLOC != 2) {
+    T* allocate(std::size_t n) noexcept(C26_ALLOC == 1) {
         return static_cast<T*>(sp->push(n * sizeof(T), alignof(std::max_align_t)));
     }
     void deallocate(T* p, std::size_t) noexcept { sp->pop_to(p); }
@@ -188,7 +192,12 @@ namespace fn {
 // let_value or let_error can fail with an exception_ptr, and has to declare
 // it. The strand's allocate is noexcept, and the declarations are then
 // exactly the slice's.
-#if C26_ALLOC == 1
+#if C26_ALLOC == 3
+    #define C26_FN_NOEXCEPT
+#else
+    #define C26_FN_NOEXCEPT noexcept
+#endif
+#if C26_ALLOC == 1 || C26_ALLOC == 3
     // The frame allocator the `function` forwards through its erasure.
     #define C26_FN_QUERIES , exec::queries<c26::alloc_t(exec::get_frame_allocator_t) noexcept>
 #else
@@ -201,14 +210,14 @@ namespace fn {
 #endif
 
 using get_fn =
-    exec::function<ex::sender_tag(str) const & noexcept,
+    exec::function<ex::sender_tag(str) const & C26_FN_NOEXCEPT,
                    ex::completion_signatures<ex::set_value_t(value_t) C26_FN_EPTR> C26_FN_QUERIES>;
 using fetch_fn =
-    exec::function<ex::sender_tag(str) const & noexcept,
+    exec::function<ex::sender_tag(str) const & C26_FN_NOEXCEPT,
                    ex::completion_signatures<ex::set_value_t(str),
                                              ex::set_error_t(not_found) C26_FN_EPTR> C26_FN_QUERIES>;
 using get_or_fn =
-    exec::function<ex::sender_tag(str, str) const & noexcept,
+    exec::function<ex::sender_tag(str, str) const & C26_FN_NOEXCEPT,
                    ex::completion_signatures<ex::set_value_t(str) C26_FN_EPTR> C26_FN_QUERIES>;
 
 // A let_error handler for not_found. Where an exception_ptr is declared, it
