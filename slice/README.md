@@ -40,7 +40,7 @@ citing a tagged commit of this one.
 |---|---|---|---|---|
 | 1 | Does the design work end to end? | Answered | Yes, on one strand, with hand-lowered bodies. Results never move across a `function`, an immovable value through a filtering middle included. No heap use while the frames fit the strand's first slab. | 1, 2, 4 |
 | 2 | Which destination design: 3A, 4A or 5A (W-163)? | Answered | 4A, chained (`CHAIN`). It's within noise of the pointer tables, for one more indirect branch per layer. Resolving once at `start` (`ONCE`) is worse everywhere. Not measured: platforms where indirect calls are dear (CFI, retpolines). | 6 to 9, 25; R1 |
-| 3 | Is the frame allocated in `connect` or in `start` (W-161)? | Half answered | `start`, on cost, and callee-pushed frames need it. Whether an allocation failure may become a completion isn't tested here. What today's `function` and `task` do with one is observed: it depends on how the callee is written. | 10, 13, 33; R2 |
+| 3 | Is the frame allocated in `connect` or in `start` (W-161)? | Half answered | `start`, on cost, and callee-pushed frames need it. Whether an allocation failure may become a completion isn't tested here. What today's `function` and `task` do with one is observed: it depends on how the callee is written. A completion slot that's never used costs no instructions and 8% of the code. | 10, 13, 33, 38; R2 |
 | 4 | TYPED or VARIANT as the merge? | Mostly answered | Behind `function`s they compile to the same code. VARIANT's build time grows much faster than a chain's depth. Binary size isn't measured. | 5, 19; R5 |
 | 5 | Does a firewall that erases only handles contain VARIANT's build time? | Answered | Yes, for one indirect branch per crossing. | 19, 20 |
 | 6 | What does a call cost against the synchronous call? | Answered: not parity | 1.7 to 2.7 times the instructions (GCC). Per erased layer, 164 to 168 instructions and 4 indirect branches against 59 and 1. | 16, 17, 24; R3 |
@@ -674,13 +674,18 @@ columns are the better of the two runs they were in:
     takes 12 to 16 ns, of `task` 28 to 47, of `function` 44 to 76, and of
     the synchronous call 3 to 4.
 28. **The strand saves `task` 60 to 110 instructions a layer, and
-    `function` 370 to 400.** For `task` that's `operator new` and
-    `operator delete` against a push and a pop. For `function` the two
-    builds differ in more than the allocator: with `std::allocator` its
-    frames come from the aligned `operator new`, and its declarations
-    carry `exception_ptr` (32 below). How the saving divides isn't
-    measured. With the strand, `task` and `function` cost about the same
-    per layer with GCC.
+    `function` 370 to 400, of which about half is the allocator.** For
+    `task` it's `operator new` and `operator delete` against a push and a
+    pop. For `function` the heap and strand builds differ in two things,
+    which a third build (`C26_ALLOC=2`) separates: it allocates from the
+    strand, but finds it as the heap build finds `std::allocator`, not
+    named in `queries<>`, so erased across each `function`, with
+    `exception_ptr` declared. A layer then costs 745/17 (652/22). So the
+    heap costs `function` about 190 instructions a layer, and carrying
+    the allocator erased with an exception path costs it another 207 and
+    6 indirect branches (182 and none with Clang), 83 B of frame, and 7%
+    to 9% of its code. With the strand named and `noexcept`, `task` and
+    `function` cost about the same per layer with GCC.
 29. **A typed error costs a `task` layer about 16,000 instructions (19,000
     with Clang) and 330 to 390 indirect branches,** because it reaches the
     awaiting coroutine as an exception: each layer catches it and yields
@@ -797,6 +802,26 @@ serves two purposes is counted where its source line puts it.
     and the 2 extra indirect branches of finding 17), the resume function
     (32), the virtual function (31), the destination function (4) and the
     root's loop (4). It has no stack protector by default.
+
+### A completion nothing sends
+
+`SLICE_OVERFLOW_SLOT` adds `set_error_t(overflow)` to the completions of
+the spine's functions (`get`, `fetch`, `get_or`). Nothing sends it. It
+stands for the slot a failed frame allocation would need if it were
+reported as a completion.
+
+38. **An unused completion costs a call no instructions.** All ten
+    scenarios counted have the same instructions and indirect branches
+    with it, with both compilers, but GCC's `get_miss`, which has 10
+    fewer. It costs code: `stores.o` grows by 2.9 KB with GCC and 2.2 KB
+    with Clang, 8% each, for the resume function every awaiting body
+    gets for it, and 128 B for 16 more table entries. It doesn't measure
+    sending one: the test of the push's result, and the path that
+    completes.
+39. **One handler had to change.** `or_else`'s `upon_error` function took
+    `not_found` alone, and is offered every error its callee declares. No
+    body in `kv.hpp` needed a change: they forward what they don't
+    handle.
 
 ## Reading
 

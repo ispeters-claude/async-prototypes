@@ -76,14 +76,23 @@ struct pinned {
 
 using value_t = std::optional<str>;
 
-using get_sigs    = completion_signatures<set_value_t(value_t)>;
-using fetch_sigs  = completion_signatures<set_value_t(str), set_error_t(not_found)>;
+// SLICE_OVERFLOW_SLOT adds a completion to the spine's functions that
+// nothing sends: what a slot for a failed frame allocation would cost a
+// call that doesn't fail.
+struct overflow {};
+#ifdef SLICE_OVERFLOW_SLOT
+    #define KV_OVERFLOW , set_error_t(overflow)
+#else
+    #define KV_OVERFLOW
+#endif
+using get_sigs    = completion_signatures<set_value_t(value_t) KV_OVERFLOW>;
+using fetch_sigs  = completion_signatures<set_value_t(str), set_error_t(not_found) KV_OVERFLOW>;
 using fetch5_sigs = completion_signatures<set_value_t(str),
                                           set_error_t(not_found),
                                           set_error_t(timed_out),
                                           set_error_t(corrupt),
                                           set_stopped_t()>;
-using str_sigs    = completion_signatures<set_value_t(str)>;
+using str_sigs    = completion_signatures<set_value_t(str) KV_OVERFLOW>;
 using pinned_sigs = completion_signatures<set_value_t(pinned), set_error_t(not_found)>;
 using pinned_value_sigs = completion_signatures<set_value_t(pinned)>;
 

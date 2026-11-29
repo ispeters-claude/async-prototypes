@@ -32,6 +32,11 @@
 #include <map>
 #include <memory>
 
+//   2  the strand again, but as the default build finds its allocator: fn
+//      doesn't name it in queries<>, so it crosses each `function` erased,
+//      its allocate isn't noexcept (it still never throws), and fn declares
+//      exception_ptr. Against 0 this changes only where frames come from;
+//      against 1, only how the allocator and its failure are carried.
 #ifndef C26_ALLOC
     #define C26_ALLOC 0
 #endif
@@ -55,7 +60,7 @@ struct strand_allocator {
     strand_allocator(const strand_allocator<U>& o) noexcept : sp(o.sp) {}
     // noexcept as the slice's own pushes are: a slab that can't be allocated
     // ends the program.
-    T* allocate(std::size_t n) noexcept {
+    T* allocate(std::size_t n) noexcept(C26_ALLOC != 2) {
         return static_cast<T*>(sp->push(n * sizeof(T), alignof(std::max_align_t)));
     }
     void deallocate(T* p, std::size_t) noexcept { sp->pop_to(p); }
@@ -183,12 +188,15 @@ namespace fn {
 // let_value or let_error can fail with an exception_ptr, and has to declare
 // it. The strand's allocate is noexcept, and the declarations are then
 // exactly the slice's.
-#if C26_ALLOC
+#if C26_ALLOC == 1
     // The frame allocator the `function` forwards through its erasure.
     #define C26_FN_QUERIES , exec::queries<c26::alloc_t(exec::get_frame_allocator_t) noexcept>
-    #define C26_FN_EPTR
 #else
     #define C26_FN_QUERIES
+#endif
+#if C26_ALLOC == 1
+    #define C26_FN_EPTR
+#else
     #define C26_FN_EPTR , ex::set_error_t(std::exception_ptr)
 #endif
 
@@ -209,7 +217,7 @@ template <class F>
 struct on_not_found {
     F    f;
     auto operator()(not_found e) noexcept { return f(e); }
-#if !C26_ALLOC
+#if C26_ALLOC != 1
     auto operator()(std::exception_ptr e) noexcept { return ex::just_error(std::move(e)); }
 #endif
 };

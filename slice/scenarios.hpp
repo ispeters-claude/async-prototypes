@@ -136,7 +136,12 @@ struct world {
 
 // A static middle above an erased call: upon_error composed with the caller.
 inline auto or_else(world& w, const char* key) {
+#ifdef SLICE_OVERFLOW_SLOT
+    // upon_error's function is offered every error the call declares.
+    return upon_error(w.mem.fetch(str(key)), [](auto) noexcept { return str("fallback"); });
+#else
     return upon_error(w.mem.fetch(str(key)), [](not_found) noexcept { return str("fallback"); });
+#endif
 }
 
 // The scenarios, as an X-macro: X(name, expected outcome, A or S, expr),
