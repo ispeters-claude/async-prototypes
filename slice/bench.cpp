@@ -5,6 +5,9 @@
 //   bench time N         nanoseconds per call of every scenario: the best of
 //                        seven runs of N calls
 //
+// The C++26 baselines' scenarios are bench_c26.cpp's, listed and run after
+// these.
+//
 // cg.sh runs each twice under Callgrind and reports the difference per run.
 // The scenarios are scenarios.hpp's; here each run keeps only which
 // completion arrived, so that the root's use of the result costs little.
@@ -16,6 +19,7 @@
 // boundary, so the same binary's counts moved by up to 18 instructions per
 // call depending only on how it was invoked. SLICE_STACK_OFFSET moves the
 // pinned offset, to check whether a result depends on it.
+#include "bench.hpp"
 #include "scenarios.hpp"
 
 #include <alloca.h>
@@ -77,6 +81,9 @@ int run(int argc, char** argv) {
         for (const entry& e : entries) {
             std::printf("%s\n", e.name);
         }
+        for (std::size_t i = 0; i < c26_entry_count; ++i) {
+            std::printf("%s\n", c26_entries[i].name);
+        }
         return 0;
     }
     if (argc == 3 && std::strcmp(argv[1], "time") == 0) {
@@ -95,6 +102,20 @@ int run(int argc, char** argv) {
             }
             std::printf("%-26s %7.2f\n", e.name, best);
         }
+        c26_setup();
+        for (std::size_t i = 0; i < c26_entry_count; ++i) {
+            double best = 1e30;
+            for (int r = 0; r < 7; ++r) {
+                auto t0 = std::chrono::steady_clock::now();
+                for (long j = 0; j < n; ++j) {
+                    c26_entries[i].run();
+                }
+                auto t1 = std::chrono::steady_clock::now();
+                double ns = std::chrono::duration<double, std::nano>(t1 - t0).count() / double(n);
+                best      = ns < best ? ns : best;
+            }
+            std::printf("%-26s %7.2f\n", c26_entries[i].name, best);
+        }
         return 0;
     }
     if (argc != 3) {
@@ -107,6 +128,15 @@ int run(int argc, char** argv) {
         if (std::strcmp(e.name, argv[1]) == 0) {
             for (long i = 0; i < n; ++i) {
                 e.run(w);
+            }
+            return 0;
+        }
+    }
+    for (std::size_t i = 0; i < c26_entry_count; ++i) {
+        if (std::strcmp(c26_entries[i].name, argv[1]) == 0) {
+            c26_setup();
+            for (long j = 0; j < n; ++j) {
+                c26_entries[i].run();
             }
             return 0;
         }

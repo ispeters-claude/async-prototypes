@@ -7,7 +7,7 @@
 set -eu
 CXX=${1:-g++}
 DIR=$(cd "$(dirname "$0")" && pwd)
-STDEXEC=${STDEXEC:-$(ls -d "$DIR"/../build/*/_deps/stdexec_30acdb0-src/include | head -1)}
+STDEXEC=${STDEXEC:-$(ls -d "$DIR"/../build/*/_deps/stdexec_5afe072-src/include | head -1)}
 OUT=$(mktemp -d)
 trap 'rm -rf "$OUT"' EXIT
 

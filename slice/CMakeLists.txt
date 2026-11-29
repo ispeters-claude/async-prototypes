@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: MIT
 
 # stdexec provides the completion_signatures machinery and stop tokens, as
-# for typed-handle.
-async_prototypes_stdexec(30acdb0)
+# for typed-handle, and the C++26 baselines: `task`, and P4223R2's
+# `function`. At 30acdb0, which the slice used before the baselines, a
+# `function` that names a query doesn't compile under let_value.
+async_prototypes_stdexec(5afe072)
 
 # The checks in every configuration: TH_MODE (EAGER 0, ERASED 1, TYPED 2,
 # VARIANT 3) by SLICE_DEST (CHAIN 0, ONCE 1, RECORD 2, OUT 3) by
@@ -19,19 +21,44 @@ foreach(mode 0 1 2 3)
             )
             target_link_libraries(
                 async_prototypes.slice.checks.${config}
-                PRIVATE async_prototypes.stdexec.30acdb0
+                PRIVATE async_prototypes.stdexec.5afe072
             )
             add_test(NAME slice.checks.${config} COMMAND async_prototypes.slice.checks.${config})
         endforeach()
     endforeach()
 endforeach()
 
+# The C++26 baselines' checks, with frames from std::allocator (0) and from
+# the strand (1).
+foreach(alloc 0 1)
+    add_executable(async_prototypes.slice.checks_c26.${alloc})
+    target_sources(
+        async_prototypes.slice.checks_c26.${alloc}
+        PRIVATE checks_c26.cpp stores.cpp c26_stores.cpp
+    )
+    target_compile_definitions(
+        async_prototypes.slice.checks_c26.${alloc}
+        PRIVATE TH_MODE=3 C26_ALLOC=${alloc} SLICE_COUNT
+    )
+    target_link_libraries(
+        async_prototypes.slice.checks_c26.${alloc}
+        PRIVATE async_prototypes.stdexec.5afe072
+    )
+    add_test(
+        NAME slice.checks_c26.${alloc}
+        COMMAND async_prototypes.slice.checks_c26.${alloc}
+    )
+endforeach()
+
 # The bench in the default configuration (VARIANT, CHAIN), with
 # a short run of every scenario; cg.sh builds the others.
 add_executable(async_prototypes.slice.bench)
-target_sources(async_prototypes.slice.bench PRIVATE bench.cpp stores.cpp)
+target_sources(
+    async_prototypes.slice.bench
+    PRIVATE bench.cpp stores.cpp bench_c26.cpp c26_stores.cpp
+)
 target_compile_definitions(async_prototypes.slice.bench PRIVATE TH_MODE=3)
-target_link_libraries(async_prototypes.slice.bench PRIVATE async_prototypes.stdexec.30acdb0)
+target_link_libraries(async_prototypes.slice.bench PRIVATE async_prototypes.stdexec.5afe072)
 add_test(NAME slice.bench COMMAND sh -c "for s in $(\"$<TARGET_FILE:async_prototypes.slice.bench>\" list); do \"$<TARGET_FILE:async_prototypes.slice.bench>\" $s 100 || exit 1; done")
 
 foreach(mode 2 3)
@@ -44,7 +71,7 @@ foreach(mode 2 3)
         )
         target_link_libraries(
             async_prototypes.slice.build_time.${mode}.${firewall}
-            PRIVATE async_prototypes.stdexec.30acdb0
+            PRIVATE async_prototypes.stdexec.5afe072
         )
         add_test(
             NAME slice.build_time.${mode}.${firewall}

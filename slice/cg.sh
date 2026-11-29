@@ -6,14 +6,16 @@
 #   CONFIGS="3:0 2:1:1" ./cg.sh  only these TH_MODE:SLICE_DEST[:TH_INLINE_RECEIVERS]
 #   SCENARIOS="get_hit get_miss" ./cg.sh    only these
 #
-# The synchronous scenarios don't depend on the configuration and run in
-# the first one only. STDEXEC is stdexec's include directory at 30acdb0;
+#   C26_ALLOC=1 ./cg.sh       the C++26 baselines allocate from the strand
+#
+# The synchronous scenarios and the C++26 baselines (c26_*, tk_*, fn_*, ctl_*) don't depend
+# on the configuration and run in the first one only. STDEXEC is stdexec's include directory at 5afe072;
 # by default, the copy a CMake preset fetched under build/.
 set -eu
 CXX=${1:-g++}
 N=${2:-1000}
 DIR=$(cd "$(dirname "$0")" && pwd)
-STDEXEC=${STDEXEC:-$(ls -d "$DIR"/../build/*/_deps/stdexec_30acdb0-src/include | head -1)}
+STDEXEC=${STDEXEC:-$(ls -d "$DIR"/../build/*/_deps/stdexec_5afe072-src/include | head -1)}
 OUT=$(mktemp -d)
 trap 'rm -rf "$OUT"' EXIT
 # VARIANT and TYPED in every destination design.
@@ -33,9 +35,10 @@ for c in $CONFIGS; do
   dest=$(echo CHAIN ONCE RECORD OUT | cut -d' ' -f$((d + 1)))
   # The callees in their own translation unit, without LTO.
   "$CXX" -std=c++23 -O2 -DNDEBUG -static -DTH_MODE=$m -DSLICE_DEST=$d \
-    -DTH_INLINE_RECEIVERS=$i -isystem "$STDEXEC" -I"$DIR" "$DIR/bench.cpp" "$DIR/stores.cpp" -o "$OUT/bench"
+    -DTH_INLINE_RECEIVERS=$i -DC26_ALLOC=${C26_ALLOC:-0} -isystem "$STDEXEC" -I"$DIR" "$DIR/bench.cpp" "$DIR/stores.cpp" \
+    "$DIR/bench_c26.cpp" "$DIR/c26_stores.cpp" -o "$OUT/bench"
   for s in ${SCENARIOS:-$("$OUT/bench" list)}; do
-    case $s in sync_*) [ $first = 1 ] || continue ;; esac
+    case $s in sync_*|c26_*|tk_*|fn_*|ctl_*) [ $first = 1 ] || continue ;; esac
     for k in 1 3; do
       valgrind --tool=callgrind --branch-sim=yes \
         --callgrind-out-file="$OUT/cg.$k" "$OUT/bench" "$s" $((k * N)) \
