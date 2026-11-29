@@ -402,6 +402,7 @@ class mem_store final : public kv_store {
     bool               deferred = false;
 
     const str* lookup(const str& key) const {
+        SLICE_NOTE_STACK(in);
         auto it = data.find(key);
         return it == data.end() ? nullptr : &it->second;
     }

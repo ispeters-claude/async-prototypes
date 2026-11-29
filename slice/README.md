@@ -40,8 +40,8 @@ Ian's rulings, 2026-11-28.
 
 | # | Question | Ruling | What the slice found | Evidence |
 |---|---|---|---|---|
-| 2 | Which destination design: 3A, 4A or 5A (W-163)? | 4A. | 4A, chained (`CHAIN`). It's within noise of the pointer tables, for one more indirect branch per layer. Resolving once at `start` (`ONCE`) is worse everywhere. Not measured: platforms where indirect calls are dear (CFI, retpolines). | 6 to 9, 25; R1 |
-| 4 | TYPED or VARIANT as the merge? | VARIANT, particularly because a firewall is an escape hatch to TYPED's erasure where it's needed. | Behind `function`s they compile to the same code. VARIANT's build time grows much faster than a chain's depth. Binary size isn't measured. | 5, 19; R5 |
+| 2 | Which destination design: 3A, 4A or 5A (W-163)? | 4A. | 4A, chained (`CHAIN`). It's within noise of the pointer tables, for one more indirect branch per layer. Resolving once at `start` (`ONCE`) is worse everywhere. Measured since the ruling: with retpolines it takes 25% to 38% longer than the pointer tables, and with kCFI nothing measurable (59 to 61; R13). | 6 to 9, 25, 49, 59 to 61; R1, R13 |
+| 4 | TYPED or VARIANT as the merge? | VARIANT, particularly because a firewall is an escape hatch to TYPED's erasure where it's needed. | Behind `function`s they compile to the same code. VARIANT's build time grows much faster than a chain's depth. Its object code is smaller than TYPED's in composed chains (63). | 5, 19, 63; R5 |
 
 ### Asked of the slice from the start
 
@@ -55,7 +55,7 @@ Ian's rulings, 2026-11-28.
 | 8 | Should `just` call a defaulted `set_value`, or construct and then complete? | Open | Not built. | |
 | 9 | What does adapting a C++26 sender cost? | Open | Not built. | |
 | 10 | What do arguments in place save (W-145)? | Answered, by a stand-in | 34 instructions a layer with GCC and 64 with Clang, and one of the key's two moves, with the interfaces' parameters taken by rvalue reference. A `function` constructed in place isn't built. | 3, 18, 46, 47 |
-| 11 | How deep does the machine stack get under inline completion? | Open | Not reported. | |
+| 11 | How deep does the machine stack get under inline completion? | Answered | It doesn't deepen on the way out. On the way in it deepens by 112 bytes a layer with GCC (48 reduced), against a synchronous call's 80, and not at all with Clang, which makes each layer's call of the next a tail call. | 62 |
 | 12 | Do P4014R2's examples work as bodies (W-151)? | Open | Not built. | |
 | 13 | Are the boundary extensions one paper (D4481) or several? | Open | Deferred until the slice existed, and not revisited since. | |
 
@@ -69,6 +69,7 @@ Ian's rulings, 2026-11-28.
 | 17 | What does a typed receiver hold, and must its child store it? | One pointer to its parent's operation, and no. | 22 to 24; R6 |
 | 18 | Does the receiver's shape change the answer to 2? | No. All four designs gain alike. | 25 |
 | 19 | Does the erased receiver need a destination table (`out`)? | Not with 4A. The record and the async stack are left. | R6 |
+| 25 | What do inlined receivers do for long statically composed chains, and to build time? | They save 12% to 26% of a chain's instructions, more with depth, and cost GCC 9% to 14% of VARIANT's build time (one run each). | 64 |
 
 ### Found while building it, and open
 
@@ -81,8 +82,7 @@ Most important first.
 | 22 | How should a failed push be reported, and who chooses? | Built, all passing the same probe: `set_error(exception_ptr)` from a throwing `push`; `set_error(stack_exhaustion)` from a throwing `push` (saves nothing); the same from a `push` that returns null (least code, 2 more instructions a layer); `abandon`, a fixed entry in every record that no algorithm sees, which is the mechanism a `set_fatal` would need (no code saved as built). The caller's choice is built: completions computed from the environment's frame allocator (51 to 54, 58). Not built: an `abandon` function shared by frames with trivial clean-up; `abandon` through `when_all`; a `function` that names its allocator; `write_env`. Open: which of these to propose. |
 | 23 | Must a receiver that crosses the erasure fit in two registers? | An inference from one stall in Clang's code, which wasn't counted directly (15; R4). |
 | 24 | How would an implementation inline receivers without undefined behaviour? | `container_of` here is formally undefined ("Receivers"). If it can't be resolved, inlining stays as it is in C++26: permitted, not required (Ian). |
-| 25 | What do inlined receivers do for long statically composed chains, and to build time? | The bench's only such chain has two levels (25). |
-| 26 | Why does crossing a firewall cost GCC about 32 instructions and Clang about 6? | Not established (20). |
+| 26 | Why does crossing a firewall cost GCC about 32 instructions and Clang about 6? | Not established (20). With receivers inlined it's 43 for GCC, and for Clang the chain with firewalls is cheaper than the chain without. Part of GCC's is a load per level of the segment, which inlining removes without making the crossing cheaper (65). |
 | 27 | Is CRTP the right form for the receiver base? | Its static hooks can't take the members' names ("Receivers"). No generated code depends on it. Ian leans to policies over a CRTP base, with the reservation that a policy-driven `return_handle` is a large change to something called senders and receivers. |
 
 ### About the bench, not the design
@@ -942,6 +942,109 @@ instructions/indirect branches:
     destination designs with receivers stored and inlined, and `checks_fail`
     with all three where a push reports failure.
 
+### Where indirect calls are dear
+
+Retpolines replace every indirect branch in the slice's own code with a
+thunk the processor can't predict (GCC `-mindirect-branch=thunk`, Clang
+`-mretpoline`, both with `-fcf-protection=none`, which GCC requires; the
+standard library is as distributed). kCFI checks a hash before each
+indirect call (Clang `-fsanitize=kcfi`). Nanoseconds per call, the best of
+five runs of 3,000,000, GCC / Clang:
+
+| Scenario | Sync | `CHAIN` | `RECORD` | Sync, retpolines | `CHAIN`, retpolines | `RECORD`, retpolines |
+|---|---|---|---|---|---|---|
+| `pass8_value` | 51 / 52 | 172 / 171 | 160 / 161 | 176 / 183 | 616 / 676 | 480 / 530 |
+| `five_value` | – | 65 / 60 | 64 / 61 | – | 217 / 230 | 173 / 184 |
+| `get_miss` | – | 54 / 58 | 56 / 56 | – | 178 / 182 | 133 / 136 |
+| `pass8_value`, reduced (46), GCC | | 131 | 109 | | 505 | 366 |
+
+59. **With retpolines, time follows the count of indirect branches, and
+    4A is no longer within noise of the pointer tables.** Each indirect
+    branch costs about 10 to 11 ns here, in every column: 444 ns more for
+    `CHAIN`'s 39 at depth 8, 320 for `RECORD`'s 30, 125 for the
+    synchronous call's 12. So `CHAIN` takes 28% longer than `RECORD` at
+    depth 8 with either compiler, 25% with five completions and 34% on a
+    cache miss, where without retpolines no timing separated them (9). In
+    the reduced build it's 38%.
+60. **The asynchronous call's ratio to the synchronous one is about the
+    same with retpolines as without,** 3.5 against 3.4 at depth 8 with
+    GCC, because its indirect branches outnumber the synchronous call's
+    about as its instructions do. The direct entry is worth more there: it
+    removes one of a layer's four.
+61. **kCFI costs 2 to 3 instructions per indirect call and no measurable
+    time.** A Clang layer goes from 208 to 218 instructions with `CHAIN`
+    and from 210 to 216 with `RECORD`. Clang's CFI proper (`cfi-icall`)
+    needs LTO, which would remove the separate compilation the bench
+    depends on, so it isn't measured.
+
+### Smaller gaps
+
+62. **The machine stack doesn't deepen on the way out of a call, and on
+    the way in it deepens less than a synchronous call's, or not at all**
+    (`stack_depth.cpp`, bytes of machine stack per pass-through layer,
+    between depths 1, 8 and 40):
+
+    | | GCC | Clang |
+    |---|---|---|
+    | The slice, on the way in | 112 | 0 |
+    | … reduced (46) | 48 | 0 |
+    | The synchronous call | 80 | 96 |
+    | The slice, on the way out | 0 | 0 |
+
+    A completion returns a handle to the root's loop, so nothing nests on
+    the way out, whether the leaf completed inline or from the event loop,
+    and in EAGER too, since a `function`'s completion is an erased handle.
+    On the way in each layer's entry point calls the next. Clang makes
+    that a tail call, so 40 layers use the machine stack of one. GCC
+    doesn't, with or without the stack protector. The root's 4 KiB of
+    async stack is on the machine stack besides.
+63. **VARIANT's object code is smaller than TYPED's in statically composed
+    chains, and the same behind `function`s.** `build_time.cpp`'s chain
+    compiled alone, text and data: 2.4 KB against 3.4 KB at depth 8 and
+    11.6 KB against 15.7 KB at depth 32 with GCC, 2.5 KB against 2.8 KB
+    and 13.2 KB against 13.7 KB with Clang. The stores are byte for byte
+    the same size in both modes.
+64. **In a long statically composed chain, inlined receivers save a
+    fifth to a quarter of the instructions with GCC and an eighth to a
+    fifth with Clang, and cost GCC build time.** `build_time.cpp`'s chain
+    of `then`s, VARIANT, no firewall, instructions per run stored →
+    inlined: 103 → 85, 176 → 136, 329 → 243 and 672 → 528 at depths 8,
+    16, 32 and 64 with GCC, and 151 → 120, 303 → 256, 607 → 528 and
+    1,215 → 1,072 with Clang. That's the folding 25 expected and couldn't
+    show. Build time, one run each: GCC 7.3 → 8.3 s at depth 32 and 87 →
+    95 s at 64, and TYPED 6.8 → 12.7 s at 64; Clang unchanged (6.4 → 6.5
+    s, 48.7 → 48.2 s).
+65. **A firewall crossing still costs GCC more with receivers inlined, and
+    Clang less than nothing.** At depth 32 with a firewall every 8 levels
+    GCC runs 456 → 415 instructions (so a crossing is 32 stored and 43
+    inlined, over 329 and 243 without firewalls), and Clang 633 → 416,
+    which is fewer than its 528 without firewalls. One thing GCC does at
+    each crossing is visible in the disassembly: with receivers stored, a
+    segment's function begins by loading one pointer per level of the
+    segment, receiver to parent, to reach where its completion goes.
+    That isn't the whole of the 32, and inlining removes those loads
+    without making the crossing cheaper, so the question stays open.
+66. **Clang's layer by source file.** An erased layer's instructions
+    attributed to the file of the line each was compiled from (Callgrind
+    with debug information, `pass8_value` less `pass1_value`, over 7),
+    which is approximate under inlining:
+
+    | File | GCC | Clang |
+    |---|---|---|
+    | `function.hpp`: the entry point, the record, the resume and destination functions | 55 | 41 |
+    | `std::string` (`basic_string.h`, `char_traits.h`) and, for Clang, `memmove` in the C library | 63 | 75 |
+    | `handle.hpp`: the awaited call's slots and the handles | 15 | 38 |
+    | `stack.hpp`: push and pop | 19 | 21 |
+    | `kv.hpp`: the body | 11 | 15 |
+    | `stores.cpp`: the virtual function and the factory | 5 | 18 |
+    | | 168 | 208 |
+
+    GCC's column agrees with 34's table where they overlap (the argument
+    63, the async stack 23 there and 19 here). Clang's extra 40 are in the
+    slots (23, the constructor it leaves out of line, 37), the key's moves
+    (12, through `memmove`) and the virtual function (13), less 14 in
+    `function.hpp`. The first two are what 47's reductions remove.
+
 ### A frame allocation that fails
 
 The slice allocates a callee's frame when the callee starts, so a failure
@@ -1288,6 +1391,21 @@ builds (`eager_pass`), so the base isn't 38's and 44's:
     wrong when it appeared (39); `abandon` is seen by none, and needs an
     answer for `when_all` that doesn't exist (51).
 
+13. **4A's price is real on a platform with retpolines, and the ruling for
+    4A was made without that number.** 1 said 4A stays cheap only while
+    indirect calls are cheap. 59 puts a figure on it: a quarter to a third
+    more time than 3A, at every depth and shape measured. Three things
+    bear on what to do with it. Retpolines are a mitigation that current
+    processors mostly replace with hardware (eIBRS, which leaves indirect
+    branches predicted), so the platforms that pay this are older or
+    deliberately conservative ones; that's general knowledge, not
+    something measured here. The constraint on the designs was one ABI
+    per platform, and a platform that pays for indirect calls could
+    choose 3A. And 4A's lookup happens once per payload per layer, so a
+    caller that knows where its result goes (a returned local) could pass
+    the address instead of a function, behind the same table: that mixed
+    form isn't built.
+
 ## What it doesn't show
 
 - A `task` whose awaits avoid exceptions for typed errors, by adapting
@@ -1312,8 +1430,6 @@ builds (`eager_pass`), so the base isn't 38's and 44's:
   `five_stopped` only produces stopped).
 - An async stack that keeps a slab rather than
   allocating one per deep call.
-- Code size of the bodies, MSVC, other architectures, CFI or retpolines,
+- Code size of the bodies, MSVC, other architectures, Clang's CFI with LTO,
   and a machine that isn't a shared VM.
 - The P4014 acceptance suite (W-151).
-- Inlined receivers in long statically composed chains, and their effect
-  on build time.

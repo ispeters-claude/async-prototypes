@@ -180,3 +180,10 @@ foreach(inl 0 1)
         SLICE_PUSH_POLICY
     )
 endforeach()
+
+# Machine stack depth on the way into and out of a call.
+add_executable(async_prototypes.slice.stack_depth)
+target_sources(async_prototypes.slice.stack_depth PRIVATE stack_depth.cpp stores.cpp)
+target_compile_definitions(async_prototypes.slice.stack_depth PRIVATE TH_MODE=3 SLICE_STACK_DEPTH)
+target_link_libraries(async_prototypes.slice.stack_depth PRIVATE async_prototypes.stdexec.5afe072)
+add_test(NAME slice.stack_depth COMMAND async_prototypes.slice.stack_depth)

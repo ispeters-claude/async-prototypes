@@ -84,6 +84,22 @@ inline long g_pushes = 0, g_fail_push_at = 0;
     #define SLICE_PUSH_FAIL fail()
 #endif
 
+// SLICE_STACK_DEPTH: the lowest machine stack address seen at a leaf (on the
+// way into a call) and in a caller's resume function (on the way out), for
+// stack_depth.cpp.
+#ifdef SLICE_STACK_DEPTH
+inline std::uintptr_t g_sp_low_in = ~std::uintptr_t(0), g_sp_low_out = ~std::uintptr_t(0);
+    #define SLICE_NOTE_STACK(which)                                                \
+        do {                                                                       \
+            auto at_ = reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0)); \
+            if (at_ < th::g_sp_low_##which) {                                      \
+                th::g_sp_low_##which = at_;                                        \
+            }                                                                      \
+        } while (false)
+#else
+    #define SLICE_NOTE_STACK(which) ((void)0)
+#endif
+
 class strand {
   public:
     // A strand over storage of n bytes that the owner provides and keeps

@@ -4,6 +4,7 @@
 #
 #   ./build_time.sh [CXX]
 #   DEPTHS="16 32" FIREWALLS="0 4" MODES="2 3" ./build_time.sh g++
+#   DEFS="-DTH_INLINE_RECEIVERS=1" ./build_time.sh    more definitions for the build
 set -eu
 CXX=${1:-g++}
 DIR=$(cd "$(dirname "$0")" && pwd)
@@ -23,7 +24,7 @@ for m in ${MODES:-2 3}; do
     for fw in ${FIREWALLS:-0 8 4}; do
       start=$(date +%s.%N)
       if ! "$CXX" -std=c++23 -O2 -DNDEBUG -static -ftemplate-depth=4096 -DTH_MODE=$m \
-        -DDEPTH=$depth -DFIREWALL=$fw -isystem "$STDEXEC" -I"$DIR" "$DIR/build_time.cpp" \
+        -DDEPTH=$depth -DFIREWALL=$fw ${DEFS:-} -isystem "$STDEXEC" -I"$DIR" "$DIR/build_time.cpp" \
         -o "$OUT/bt" >"$OUT/log" 2>&1; then
         printf '%-8s %5d %8d %8s\n' "$mode" "$depth" "$fw" "fails: $(grep -m1 -o 'error: .*' "$OUT/log" | cut -c1-60)"
         continue

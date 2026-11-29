@@ -10,6 +10,9 @@ value_t mem_store::get(str key) const YARD_NOEXCEPT {
     return std::nullopt;
 }
 result mem_store::fetch(str key) const YARD_NOEXCEPT {
+#ifdef SLICE_STACK_DEPTH
+    SLICE_NOTE_STACK(in);
+#endif
     if (auto it = data.find(key); it != data.end()) {
         return it->second;
     }

@@ -697,6 +697,7 @@ struct fn_op : fn_record<Fn::n> {
     }
     template <class Sig>
     static erased_handle resume(void* k) noexcept {
+        SLICE_NOTE_STACK(out);
         fn_op* self = self_of(k);
         self->sp()->pop_to(self->mark); // release at completion
         return settle(self->rcvr.template complete<Sig>());
