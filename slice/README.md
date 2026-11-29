@@ -47,7 +47,7 @@ Ian's rulings, 2026-11-28.
 
 | # | Question | Status | Answer | Evidence |
 |---|---|---|---|---|
-| 1 | Does the design work end to end? | Answered | Yes, on one strand, with hand-lowered bodies. Results never move across a `function`, an immovable value through a filtering middle included. No heap use while the frames fit the strand's first slab. | 1, 2, 4 |
+| 1 | Does the design work end to end? | Answered | Yes, with hand-lowered bodies: on one strand, and with forks on strands of their own, a completion on another thread and a stop request crossing `function`s. Results never move across a `function`, an immovable value through a filtering middle included. No heap use while the frames fit the strand's first slab. | 1, 2, 4, 73 to 75 |
 | 3 | Is the frame allocated in `connect` or in `start` (W-161)? | Evidence in hand; Ian: allocating in `start` seems important, but the argument isn't ready while 22 is open | `start`, on cost, and callee-pushed frames need it. All three cells are built: allocated at `start` and reported as a completion, in `connect` and thrown, in `connect` and kept for `start`. For a direct-style body they differ only in how the outermost call's own frame fails, because a body connects its callee while it runs. They differ at every depth only for a chain of functions that return their callee's `function`. Allocating in `connect` costs 30 to 34 instructions and an indirect branch more a layer, and about twice the code. | 10, 13, 33, 38 to 44, 55 to 57; R2, R9, R11 |
 | 5 | Does a firewall that erases only handles contain VARIANT's build time? | Answered | Yes, for one indirect branch per crossing. | 19, 20 |
 | 6 | What does a call cost against the synchronous call? | Answered: not parity | 1.7 to 2.7 times the instructions (GCC). Per erased layer, 164 to 168 instructions and 4 indirect branches against 59 and 1. | 16, 17, 24; R3 |
@@ -84,6 +84,9 @@ Most important first.
 | 24 | How would an implementation inline receivers without undefined behaviour? | `container_of` here is formally undefined ("Receivers"). If it can't be resolved, inlining stays as it is in C++26: permitted, not required (Ian). |
 | 26 | Why does crossing a firewall cost GCC about 32 instructions and Clang about 6? | Not established (20). With receivers inlined it's 43 for GCC, and for Clang the chain with firewalls is cheaper than the chain without. Part of GCC's is a load per level of the segment, which inlining removes without making the crossing cheaper (65). |
 | 27 | Is CRTP the right form for the receiver base? | Its static hooks can't take the members' names ("Receivers"). No generated code depends on it. Ian leans to policies over a CRTP base, with the reservation that a policy-driven `return_handle` is a large change to something called senders and receivers. |
+| 28 | Does the retpoline measurement change the choice of 4A? | With retpolines 4A takes 25% to 38% longer than 3A, which the ruling for 4A predates. A platform that pays for indirect calls could choose 3A under one ABI per platform, and a mixed form isn't built (59; R13). |
+| 29 | Where does a fork's strand come from (W-141)? | `own_strand`, applied by hand at each `when_all` child with a slab size chosen by hand, works across three threads. Whether `when_all` does it, what a detached child gets and how big a first slab is aren't designed (74, 76). |
+| 30 | What does `abandon` do at a `when_all`? | Nothing built: the other children would have to finish or be stopped first (51, 54). |
 
 ### About the bench, not the design
 
