@@ -7,6 +7,7 @@
 #   SCENARIOS="get_hit get_miss" ./cg.sh    only these
 #
 #   C26_ALLOC=1 ./cg.sh       the C++26 baselines allocate from the strand
+#   DEFS="-DSLICE_NO_LIVE_FLAGS" ./cg.sh   more definitions or flags for the build
 #
 # The synchronous scenarios and the C++26 baselines (c26_*, tk_*, fn_*, ctl_*) don't depend
 # on the configuration and run in the first one only. STDEXEC is stdexec's include directory at 5afe072;
@@ -35,7 +36,7 @@ for c in $CONFIGS; do
   dest=$(echo CHAIN ONCE RECORD OUT | cut -d' ' -f$((d + 1)))
   # The callees in their own translation unit, without LTO.
   "$CXX" -std=c++23 -O2 -DNDEBUG -static -DTH_MODE=$m -DSLICE_DEST=$d \
-    -DTH_INLINE_RECEIVERS=$i -DC26_ALLOC=${C26_ALLOC:-0} -isystem "$STDEXEC" -I"$DIR" "$DIR/bench.cpp" "$DIR/stores.cpp" \
+    -DTH_INLINE_RECEIVERS=$i -DC26_ALLOC=${C26_ALLOC:-0} ${DEFS:-} -isystem "$STDEXEC" -I"$DIR" "$DIR/bench.cpp" "$DIR/stores.cpp" \
     "$DIR/bench_c26.cpp" "$DIR/c26_stores.cpp" -o "$OUT/bench"
   for s in ${SCENARIOS:-$("$OUT/bench" list)}; do
     case $s in sync_*|c26_*|tk_*|fn_*|ctl_*) [ $first = 1 ] || continue ;; esac

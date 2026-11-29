@@ -12,82 +12,68 @@ TH_INLINE body_sender<Body, Sigs, Args...> body(Args... args) noexcept {
     return {{args...}};
 }
 
-get_fn mem_store::get(str key) const {
-    return get_fn(*this, std::move(key), [](const mem_store& self, str& key) noexcept {
+// One interface function's definition: KV_ENTRY(class, name, its function
+// type, (parameters), (the parameters, forwarded), factory). With the direct
+// entry it defines the virtual entry point, whose code is what the
+// descriptor's submit would have been.
+#ifdef SLICE_DIRECT_ENTRY
+    #define KV_ENTRY(Class, name, Fn, params, fwd, ...)                                      \
+        KV_ENTRY_DECL(Class::name, Fn) {                                                     \
+            return Fn::gen_t<Class, decltype(__VA_ARGS__)>::run_entry(this, args,            \
+                                                                      k SLICE_OUT_ARG, sp);  \
+        }
+#else
+    #define KV_ENTRY(Class, name, Fn, params, fwd, ...)                                      \
+        Fn Class::name(KV_STRIP params) const { return Fn(*this, KV_STRIP fwd, __VA_ARGS__); }
+#endif
+
+KV_ENTRY(mem_store, get, get_fn, (KV_PARAM(str) key), (std::move(key)), [](const mem_store& self, str& key) noexcept {
         return body<mem_get_op, get_sigs>(&self, &key);
-    });
-}
-fetch_fn mem_store::fetch(str key) const {
-    return fetch_fn(*this, std::move(key), [](const mem_store& self, str& key) noexcept {
+    })
+KV_ENTRY(mem_store, fetch, fetch_fn, (KV_PARAM(str) key), (std::move(key)), [](const mem_store& self, str& key) noexcept {
         return body<mem_fetch_op, fetch_sigs>(&self, &key);
-    });
-}
+    })
 
-get_fn cache::get(str key) const {
-    return get_fn(*this, std::move(key), [](const cache& self, str& key) noexcept {
+KV_ENTRY(cache, get, get_fn, (KV_PARAM(str) key), (std::move(key)), [](const cache& self, str& key) noexcept {
         return body<cache_get_op, get_sigs>(&self, &key);
-    });
-}
-fetch_fn cache::fetch(str key) const {
-    return fetch_fn(*this, std::move(key), [](const cache& self, str& key) noexcept {
+    })
+KV_ENTRY(cache, fetch, fetch_fn, (KV_PARAM(str) key), (std::move(key)), [](const cache& self, str& key) noexcept {
         return body<cache_fetch_op, fetch_sigs>(self.backing, &key);
-    });
-}
+    })
 
-get_fn pass_store::get(str key) const {
-    return get_fn(*this, std::move(key), [](const pass_store& self, str& key) noexcept {
+KV_ENTRY(pass_store, get, get_fn, (KV_PARAM(str) key), (std::move(key)), [](const pass_store& self, str& key) noexcept {
         ++self.calls;
         return body<pass_get_op, get_sigs>(self.inner, &key);
-    });
-}
-fetch_fn pass_store::fetch(str key) const {
-    return fetch_fn(*this, std::move(key), [](const pass_store& self, str& key) noexcept {
+    })
+KV_ENTRY(pass_store, fetch, fetch_fn, (KV_PARAM(str) key), (std::move(key)), [](const pass_store& self, str& key) noexcept {
         ++self.calls;
         return body<pass_fetch_op, fetch_sigs>(self.inner, &key);
-    });
-}
+    })
 
-get_fn two_tier::get(str key) const {
-    return get_fn(*this, std::move(key), [](const two_tier& self, str& key) noexcept {
+KV_ENTRY(two_tier, get, get_fn, (KV_PARAM(str) key), (std::move(key)), [](const two_tier& self, str& key) noexcept {
         return body<tier_get_op, get_sigs>(&self, &key);
-    });
-}
-fetch_fn two_tier::fetch(str key) const {
-    return fetch_fn(*this, std::move(key), [](const two_tier& self, str& key) noexcept {
+    })
+KV_ENTRY(two_tier, fetch, fetch_fn, (KV_PARAM(str) key), (std::move(key)), [](const two_tier& self, str& key) noexcept {
         return body<tier_fetch_op, fetch_sigs>(&self, &key);
-    });
-}
+    })
 
-get_or_fn with_default::get_or(str key, str fallback) const {
-    return get_or_fn(*this,
-                     std::move(key),
-                     std::move(fallback),
-                     [](const with_default& self, str& key, str& fallback) noexcept {
-                         return body<get_or_op, str_sigs>(&self, &key, &fallback);
-                     });
-}
+KV_ENTRY(with_default, get_or, get_or_fn, (KV_PARAM(str) key, KV_PARAM(str) fallback), (std::move(key), std::move(fallback)), [](const with_default& self, str& key, str& fallback) noexcept {
+        return body<get_or_op, str_sigs>(&self, &key, &fallback);
+    })
 
-fetch5_fn mem5_store::fetch(str key) const {
-    return fetch5_fn(*this, std::move(key), [](const mem5_store& self, str& key) noexcept {
+KV_ENTRY(mem5_store, fetch, fetch5_fn, (KV_PARAM(str) key), (std::move(key)), [](const mem5_store& self, str& key) noexcept {
         return body<mem5_op, fetch5_sigs>(&self, &key);
-    });
-}
-fetch5_fn pass5_store::fetch(str key) const {
-    return fetch5_fn(*this, std::move(key), [](const pass5_store& self, str& key) noexcept {
+    })
+KV_ENTRY(pass5_store, fetch, fetch5_fn, (KV_PARAM(str) key), (std::move(key)), [](const pass5_store& self, str& key) noexcept {
         return body<pass5_op, fetch5_sigs>(self.inner, &key);
-    });
-}
+    })
 
-pinned_fn pinned_mem::fetch(str key) const {
-    return pinned_fn(*this, std::move(key), [](const pinned_mem& self, str& key) noexcept {
+KV_ENTRY(pinned_mem, fetch, pinned_fn, (KV_PARAM(str) key), (std::move(key)), [](const pinned_mem& self, str& key) noexcept {
         return body<pinned_fetch_op, pinned_sigs>(&self, &key);
-    });
-}
-pinned_value_fn pinned_default::get_or(str key) const {
-    return pinned_value_fn(*this, std::move(key), [](const pinned_default& self, str& key) noexcept {
+    })
+KV_ENTRY(pinned_default, get_or, pinned_value_fn, (KV_PARAM(str) key), (std::move(key)), [](const pinned_default& self, str& key) noexcept {
         return body<pinned_get_or_op, pinned_value_sigs>(&self, &key);
-    });
-}
+    })
 
 generic_fn generic_src::value() const {
     return generic_fn(*this, [](const generic_src&) noexcept {

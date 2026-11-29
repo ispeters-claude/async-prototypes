@@ -96,33 +96,82 @@ using str_sigs    = completion_signatures<set_value_t(str) KV_OVERFLOW>;
 using pinned_sigs = completion_signatures<set_value_t(pinned), set_error_t(not_found)>;
 using pinned_value_sigs = completion_signatures<set_value_t(pinned)>;
 
+// SLICE_DIRECT_ENTRY (W-150): an interface function's virtual function is its
+// entry point, name_submit(args, k, sp), and name(args...) is an inline
+// function that only gathers the arguments. Otherwise the virtual function
+// returns a `function`, whose descriptor has the entry point.
+#define KV_STRIP(...) __VA_ARGS__
+#ifdef SLICE_DIRECT_ENTRY
+    #define KV_TAG(tag, Iface, name)                                                          \
+        struct Iface;                                                                         \
+        struct tag {                                                                          \
+            using iface = Iface;                                                              \
+            template <class I, class A, class K> /* I is Iface, complete by then */           \
+            TH_INLINE static erased_handle call(const I* o, A* a, K* k SLICE_OUT_PARAM,       \
+                                                strand* sp) noexcept {                        \
+                return o->name##_submit(a, k SLICE_OUT_ARG, sp);                              \
+            }                                                                                 \
+        }
+KV_TAG(get_tag, kv_store, get);
+KV_TAG(fetch_tag, kv_store, fetch);
+KV_TAG(fetch5_tag, kv5_store, fetch);
+KV_TAG(get_or_tag, defaulting, get_or);
+KV_TAG(pinned_tag, pinned_store, fetch);
+KV_TAG(pinned_value_tag, pinned_defaulting, get_or);
+using get_fn          = direct_function<get_sigs, get_tag, str>;
+using fetch_fn        = direct_function<fetch_sigs, fetch_tag, str>;
+using fetch5_fn       = direct_function<fetch5_sigs, fetch5_tag, str>;
+using get_or_fn       = direct_function<str_sigs, get_or_tag, str, str>;
+using pinned_fn       = direct_function<pinned_sigs, pinned_tag, str>;
+using pinned_value_fn = direct_function<pinned_value_sigs, pinned_value_tag, str>;
+    #define KV_ENTRY_DECL(name, Fn)                                                           \
+        erased_handle name##_submit(Fn::args_t* args, fn_record<Fn::n>* k SLICE_OUT_PARAM,    \
+                                    strand* sp) const noexcept
+    #define KV_IFACE(name, Fn, params, fwd)                                                   \
+        virtual KV_ENTRY_DECL(name, Fn) = 0;                                                  \
+        TH_INLINE Fn name(KV_STRIP params) const { return Fn(this, KV_STRIP fwd); }
+    #define KV_OVERRIDE(name, Fn, params) KV_ENTRY_DECL(name, Fn) override
+#else
 using get_fn          = function<get_sigs, str>;
 using fetch_fn        = function<fetch_sigs, str>;
 using fetch5_fn       = function<fetch5_sigs, str>;
 using get_or_fn       = function<str_sigs, str, str>;
 using pinned_fn       = function<pinned_sigs, str>;
 using pinned_value_fn = function<pinned_value_sigs, str>;
+    #define KV_IFACE(name, Fn, params, fwd) virtual Fn name(KV_STRIP params) const = 0;
+    #define KV_OVERRIDE(name, Fn, params) Fn name(KV_STRIP params) const override
+#endif
 
 // ---- the interfaces ---------------------------------------------------------
+// SLICE_ARGS_BY_REF: an interface's parameters are rvalue references, so the
+// `function` an implementation returns is the first object the argument is
+// moved into. It stands in for arguments in place, a `function` whose curried
+// arguments are initialized by the call's own argument expressions: a by-value
+// parameter costs a move into the parameter and another into the `function`.
+#ifdef SLICE_ARGS_BY_REF
+    #define KV_PARAM(T) T&&
+#else
+    #define KV_PARAM(T) T
+#endif
 struct kv_store {
-    virtual get_fn   get(str key) const   = 0;
-    virtual fetch_fn fetch(str key) const = 0;
+    KV_IFACE(get, get_fn, (KV_PARAM(str) key), (std::move(key)))
+    KV_IFACE(fetch, fetch_fn, (KV_PARAM(str) key), (std::move(key)))
     virtual ~kv_store()                   = default;
 };
 struct kv5_store {
-    virtual fetch5_fn fetch(str key) const = 0;
+    KV_IFACE(fetch, fetch5_fn, (KV_PARAM(str) key), (std::move(key)))
     virtual ~kv5_store()                   = default;
 };
 struct defaulting {
-    virtual get_or_fn get_or(str key, str fallback) const = 0;
+    KV_IFACE(get_or, get_or_fn, (KV_PARAM(str) key, KV_PARAM(str) fallback), (std::move(key), std::move(fallback)))
     virtual ~defaulting()                                 = default;
 };
 struct pinned_store {
-    virtual pinned_fn fetch(str key) const = 0;
+    KV_IFACE(fetch, pinned_fn, (KV_PARAM(str) key), (std::move(key)))
     virtual ~pinned_store()                = default;
 };
 struct pinned_defaulting {
-    virtual pinned_value_fn get_or(str key) const = 0;
+    KV_IFACE(get_or, pinned_value_fn, (KV_PARAM(str) key), (std::move(key)))
     virtual ~pinned_defaulting()                  = default;
 };
 
@@ -152,10 +201,42 @@ inline local_queue g_loop;
 // ---- an awaited call ---------------------------------------------------------
 // The temporary `function` and the operation connected to it. Both end when
 // the call completes (reset()), before the body carries on.
+//
+// SLICE_NO_LIVE_FLAGS: a slot<T> records whether it holds a T, and tests that
+// when it's filled, reset and destroyed. A lowered body needs no such record:
+// it knows which of its awaited calls is alive as it knows its suspension
+// point, and each on<>() resets exactly the call that completed. With the
+// switch an awaited call's storage is bare.
+template <class T>
+class bare_slot {
+  public:
+    bare_slot() noexcept {}
+    ~bare_slot() {}
+    bare_slot(bare_slot&&) = delete;
+    T& operator*() noexcept { return value_; }
+    template <class F>
+    TH_INLINE T& emplace_from(F f) {
+        return *::new (&value_) T(f());
+    }
+    TH_INLINE void reset() noexcept { value_.~T(); }
+
+  private:
+    union {
+        T value_;
+    };
+};
+#ifdef SLICE_NO_LIVE_FLAGS
+template <class T>
+using await_storage = bare_slot<T>;
+#else
+template <class T>
+using await_storage = slot<T>;
+#endif
+
 template <class Fn, class Rcvr>
 struct await_slot {
-    slot<Fn>                                call;
-    slot<connect_result_t<Fn&, Rcvr>>       op;
+    await_storage<Fn>                          call;
+    await_storage<connect_result_t<Fn&, Rcvr>> op;
 
     template <class Make>
     TH_INLINE auto& connect(Make make, Rcvr r) noexcept {
@@ -275,8 +356,8 @@ class mem_store final : public kv_store {
         auto it = data.find(key);
         return it == data.end() ? nullptr : &it->second;
     }
-    get_fn   get(str key) const override;
-    fetch_fn fetch(str key) const override;
+    KV_OVERRIDE(get, get_fn, (KV_PARAM(str) key));
+    KV_OVERRIDE(fetch, fetch_fn, (KV_PARAM(str) key));
 };
 
 template <bool Fetch>
@@ -381,8 +462,8 @@ class cache final : public kv_store {
             entries.insert_or_assign(key, value);
         }
     }
-    get_fn   get(str key) const override;
-    fetch_fn fetch(str key) const override;
+    KV_OVERRIDE(get, get_fn, (KV_PARAM(str) key));
+    KV_OVERRIDE(fetch, fetch_fn, (KV_PARAM(str) key));
 
   private:
     bool retain_;
@@ -435,7 +516,7 @@ struct cache_get_op {
     }
     TH_INLINE auto miss() noexcept {
         value = static_cast<value_t*>(destination_of<R, vsig>(rcvr));
-        return call.start([&] { return self->backing->get(*key); }, ar(this));
+        return call.start([&] { return self->backing->get(str(*key)); }, ar(this));
     }
 
     // Anything but the value passes through to the caller.
@@ -504,8 +585,8 @@ class pass_store final : public kv_store {
     explicit pass_store(const kv_store* i) : inner(i) {}
     const kv_store* inner;
     mutable long    calls = 0;
-    get_fn          get(str key) const override;
-    fetch_fn        fetch(str key) const override;
+    KV_OVERRIDE(get, get_fn, (KV_PARAM(str) key));
+    KV_OVERRIDE(fetch, fetch_fn, (KV_PARAM(str) key));
 };
 
 // ============================================================================
@@ -526,8 +607,8 @@ class two_tier final : public kv_store {
     two_tier(const kv_store* p, const kv_store* s) : primary(p), secondary(s) {}
     const kv_store* primary;
     const kv_store* secondary;
-    get_fn          get(str key) const override;
-    fetch_fn        fetch(str key) const override;
+    KV_OVERRIDE(get, get_fn, (KV_PARAM(str) key));
+    KV_OVERRIDE(fetch, fetch_fn, (KV_PARAM(str) key));
 };
 
 template <class R>
@@ -557,7 +638,7 @@ struct tier_fetch_op {
     tier_fetch_op(tier_fetch_op&&) = delete;
 
     TH_INLINE auto start() & noexcept {
-        return first.start([&] { return self->primary->fetch(*key); }, a1(this));
+        return first.start([&] { return self->primary->fetch(str(*key)); }, a1(this));
     }
     template <int W, class Sig>
     TH_INLINE void* dest() noexcept {
@@ -614,7 +695,7 @@ struct tier_get_op {
 
     TH_INLINE auto start() & noexcept {
         v = static_cast<value_t*>(destination_of<R, vsig>(rcvr));
-        return first.start([&] { return self->primary->get(*key); }, a1(this));
+        return first.start([&] { return self->primary->get(str(*key)); }, a1(this));
     }
     template <int W, class Sig>
     TH_INLINE void* dest() noexcept {
@@ -659,7 +740,7 @@ class with_default final : public defaulting {
   public:
     explicit with_default(const kv_store* b) : backing(b) {}
     const kv_store* backing;
-    get_or_fn       get_or(str key, str fallback) const override;
+    KV_OVERRIDE(get_or, get_or_fn, (KV_PARAM(str) key, KV_PARAM(str) fallback));
 };
 
 template <class R>
@@ -716,7 +797,7 @@ struct get_or_op {
 class mem5_store final : public kv5_store {
   public:
     std::map<str, str> data;
-    fetch5_fn          fetch(str key) const override;
+    KV_OVERRIDE(fetch, fetch5_fn, (KV_PARAM(str) key));
 };
 
 template <class R>
@@ -772,7 +853,7 @@ class pass5_store final : public kv5_store {
   public:
     explicit pass5_store(const kv5_store* i) : inner(i) {}
     const kv5_store* inner;
-    fetch5_fn        fetch(str key) const override;
+    KV_OVERRIDE(fetch, fetch5_fn, (KV_PARAM(str) key));
 };
 
 // ============================================================================
@@ -786,13 +867,13 @@ class pass5_store final : public kv5_store {
 // ============================================================================
 class pinned_mem final : public pinned_store {
   public:
-    pinned_fn fetch(str key) const override;
+    KV_OVERRIDE(fetch, pinned_fn, (KV_PARAM(str) key));
 };
 class pinned_default final : public pinned_defaulting {
   public:
     explicit pinned_default(const pinned_store* b) : backing(b) {}
     const pinned_store* backing;
-    pinned_value_fn     get_or(str key) const override;
+    KV_OVERRIDE(get_or, pinned_value_fn, (KV_PARAM(str) key));
 };
 
 template <class R>

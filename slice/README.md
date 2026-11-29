@@ -54,7 +54,7 @@ Ian's rulings, 2026-11-28.
 | 7 | What does a call cost against C++26 (P4223R2's `function`, `task`)? | Answered | Per erased layer, a third to a sixth of the instructions with GCC (168 against `task`'s 526 to 586 and `function`'s 538 to 940, of which the heap is 195 and the allocator's erasure 188), and between a quarter and somewhat over a half with Clang (208 against 364 to 474 and 470 to 841). A typed error costs a `task` layer about 16,000. Results move twice per layer there and never here. The baselines' bodies are compiled, the slice's lowered by hand. | 27 to 32; R7 |
 | 8 | Should `just` call a defaulted `set_value`, or construct and then complete? | Open | Not built. | |
 | 9 | What does adapting a C++26 sender cost? | Open | Not built. | |
-| 10 | What do arguments in place save (W-145)? | Open | Not built. Without them each erased call moves its arguments once more than the synchronous call, about 30 of a layer's 109 extra instructions (GCC). | 3, 18 |
+| 10 | What do arguments in place save (W-145)? | Answered, by a stand-in | 34 instructions a layer with GCC and 64 with Clang, and one of the key's two moves, with the interfaces' parameters taken by rvalue reference. A `function` constructed in place isn't built. | 3, 18, 46, 47 |
 | 11 | How deep does the machine stack get under inline completion? | Open | Not reported. | |
 | 12 | Do P4014R2's examples work as bodies (W-151)? | Open | Not built. | |
 | 13 | Are the boundary extensions one paper (D4481) or several? | Open | Deferred until the slice existed, and not revisited since. | |
@@ -76,7 +76,7 @@ Most important first.
 
 | # | Question | What's known |
 |---|---|---|
-| 20 | Where do the other ~80 instructions and 3 indirect branches per erased layer go, and which can be removed? | Broken down (GCC): of a layer's 109 extra instructions, 31 are the argument, 24 the protocol's own steps, 23 the async stack's push and pop, 13 the entries of three more functions, 10 liveness flags and 8 construction. The indirect branches are `submit`, the destination lookup and the resume. Which can be removed isn't tried: R8 is an estimate (34 to 37; R8). |
+| 20 | Where do the other ~80 instructions and 3 indirect branches per erased layer go, and which can be removed? | Broken down (GCC): of a layer's 109 extra instructions, 31 are the argument, 24 the protocol's own steps, 23 the async stack's push and pop, 13 the entries of three more functions, 10 liveness flags and 8 construction (34 to 37). Removed, by three switches: the flags, the argument's second move and the descriptor's `submit`, which leave 111 instructions and 3 indirect branches a layer with GCC, 103 with receivers inlined, against the synchronous 59 and 1 (46 to 50). Not tried: the async stack's 23 and the protocol's 24, and whether the last two extra indirect branches can go (R8, R10). |
 | 21 | Does the async stack belong in the erased receiver, or behind the record? | R6. Ian leans to behind the record, so that every receiver is exactly one pointer. |
 | 22 | How should a failed push be reported? | Built: `push` throws `bad_alloc`, reported as `set_error(exception_ptr)` (41 to 44). Not built: one fixed "abandon" entry in every record, with a resume function shared by frames whose cleanup is trivial; a known error type such as `stack_exhaustion` (perhaps derived from `bad_alloc`) reported as `set_error(stack_exhaustion)`; a `push` that reports other than by throwing; a new kind of completion (`set_fatal(reason)`) that `upon_error` and the like don't see. |
 | 23 | Must a receiver that crosses the erasure fit in two registers? | An inference from one stall in Clang's code, which wasn't counted directly (15; R4). |
@@ -861,6 +861,87 @@ serves two purposes is counted where its source line puts it.
     (32), the virtual function (31), the destination function (4) and the
     root's loop (4). It has no stack protector by default.
 
+### Reducing a layer
+
+Three build switches, each removing one of the costs in 34's table, counted
+alone and together. VARIANT, `CHAIN`, receivers stored unless it says
+otherwise:
+
+- `SLICE_NO_LIVE_FLAGS`: an awaited call's two slots don't record whether
+  they're occupied. A lowered body knows, as it knows its suspension point.
+- `SLICE_ARGS_BY_REF`: the interfaces take their parameters by rvalue
+  reference, so the key is moved once, into the `function`. It stands in for
+  arguments in place (W-145), a `function` whose curried arguments the
+  call's own argument expressions initialize. The synchronous yardstick
+  keeps its by-value parameters, and its one move.
+- `SLICE_DIRECT_ENTRY`: an interface's virtual function is the entry point,
+  `name_submit(args, k, sp)`, and `name(args...)` is an inline function
+  that only gathers the arguments (W-150). The caller holds a
+  `direct_function`, which names the entry statically.
+
+Per erased pass-through layer (`pass8_value` less `pass1_value`, over 7),
+instructions/indirect branches:
+
+| Build | GCC | Clang |
+|---|---|---|
+| The slice as it was | 168/4 | 208/6 |
+| No liveness flags | 158/4 | 177/6 |
+| Arguments by reference | 134/4 | 144/5 |
+| Direct entry | 143/3 | 156/5 |
+| No flags, by reference | 124/4 | 134/5 |
+| Direct entry, by reference | 117/3 | 127/4 |
+| Direct entry, no flags | 133/3 | 147/5 |
+| All three | 111/3 | 117/4 |
+| All three, receivers inlined | 103/3 | 114/4 |
+| … without the stack protector and CET | 100/3 | 114/4 |
+| All three, `RECORD` in place of `CHAIN` | 107/2 | 119/3 |
+| The synchronous layer | 59/1 | 61/2 |
+
+46. **The three reductions bring a layer from 168 instructions and 4
+    indirect branches to 111 and 3 with GCC, and from 208 and 6 to 117 and
+    4 with Clang.** With receivers inlined it's 103 (114). R8 estimated 110
+    to 120 and 3. The extra over a synchronous layer falls from 109 to 52
+    with GCC (44 inlined), and from 147 to 56 with Clang.
+47. **Each alone: the flags are 10 (31 with Clang), the argument's second
+    move 34 (64), the direct entry 25 (52).** GCC's 10 and 34 are what 34's
+    table gave the flags and the argument (10 and 31). The direct entry
+    saves more than R8's 10 to 14, because the function that only built
+    the `function` is now inline in its caller. The three overlap: together
+    they save 57 with GCC, not 69. Clang gains more from each because each
+    also lets it inline something it had left out of line (37): with the
+    flags gone, the awaited call's slot constructor.
+48. **One of the layer's four indirect branches goes, the descriptor's
+    `submit`.** The three left with `CHAIN` are the virtual call, the
+    destination lookup and the resume. With `RECORD` it's two: the virtual
+    call and the resume. Clang's others are `memcpy` for the key (17), one
+    fewer with the argument moved once.
+49. **4A's place among the destination designs doesn't change.** In the
+    reduced build `CHAIN` costs 111 instructions a layer against `RECORD`'s
+    107 with GCC, and 117 against 119 with Clang, still for one more
+    indirect branch.
+50. **With receivers inlined, a reduced layer's frame is 96 bytes, from
+    120,** or 112 with the direct entry alone: the `function` in the frame
+    no longer holds a descriptor pointer, and the slots no flags. At depth 8 the key moves 10 times, the
+    synchronous call's 8 and the root's two, where it moved 18 times.
+
+    Per call, all three, receivers stored, GCC (Clang):
+
+    | Scenario | Sync | As it was | Reduced, `CHAIN` | Reduced, `RECORD` |
+    |---|---|---|---|---|
+    | `get_hit` | 225/4 (205/4) | 384/7 (384/9) | 356/7 (339/8) | 349/6 (332/7) |
+    | `get_miss` | 352/6 (296/6) | 668/13 (694/16) | 564/12 (595/14) | 542/9 (562/11) |
+    | `get_or_value` | 308/5 (295/7) | 635/11 (678/17) | 519/10 (522/13) | 501/8 (519/11) |
+    | `get_or_error` | 234/3 (225/5) | 590/9 (639/16) | 473/8 (483/12) | 454/6 (479/10) |
+    | `tier_secondary` | 455/9 (438/10) | 834/18 (935/23) | 709/16 (751/19) | 703/13 (749/16) |
+    | `pass1_value` | 265/5 (259/6) | 541/11 (605/15) | 452/10 (470/12) | 445/8 (468/10) |
+    | `pass8_value` | 678/12 (686/20) | 1717/39 (2061/57) | 1229/31 (1289/40) | 1194/22 (1301/31) |
+    | `pass8_error` | 595/10 (608/18) | 1633/37 (1981/55) | 1145/29 (1209/38) | 1110/20 (1221/29) |
+    | `five_value` | – | 713/15 (791/21) | 568/13 (565/16) | 561/10 (575/13) |
+
+    The checks pass with each switch alone and with all three, in all four
+    destination designs with receivers stored and inlined, and `checks_fail`
+    with all three where a push reports failure.
+
 ### A frame allocation that fails
 
 The slice allocates a callee's frame when the callee starts, so a failure
@@ -1023,8 +1104,8 @@ ends the program.
    either are structural: results move twice a layer there and never
    here, a typed error is an exception to a coroutine, and a `task` frame
    is nearly three times the size.
-8. **About half of a layer's 109 extra instructions look removable, none
-   of it tried.** The liveness flags (10) are the prototype's: a lowered
+8. **About half of a layer's 109 extra instructions look removable.** (Since
+   tried: 46 to 50 bear the estimate out.) The liveness flags (10) are the prototype's: a lowered
    body knows which of its awaited calls is alive, as it knows its
    suspension point. Arguments in place (question 10) would remove one of
    the key's two moves and a destruction, about 30. An entry that takes
@@ -1055,6 +1136,22 @@ ends the program.
    `let_value` already reports the failure after it has started. Whether
    losing it for eager chains is acceptable is a judgment the slice
    doesn't make.
+
+10. **What's left of a layer is the async stack and the protocol, and the
+    indirect branch that can't be removed by trimming is the resume.**
+    Reduced, a layer is 103 to 111 instructions with GCC against 59. The
+    remainder is about what 34 gave the async stack (23) and the
+    protocol's own steps (24). Of the indirect branches, the direct entry
+    removes `submit` and 3A would remove the destination lookup, so the
+    floor of this protocol is two a layer: the call in and the resume out.
+    The synchronous layer's count of one has no entry for its way out,
+    because Callgrind doesn't count a return as an indirect branch, though
+    it's an indirect jump that the processor predicts with a stack of its
+    own. So problem statements §3.2's "one dispatch" is met on the way in
+    and not on the way out: a completion returns its caller's resume
+    function to a loop, which jumps to it through a register. Whether that
+    jump predicts as well as a return isn't something instruction counts
+    show, and the VM has no counters (inference throughout).
 
 ## What it doesn't show
 

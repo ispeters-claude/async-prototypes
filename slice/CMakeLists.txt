@@ -112,3 +112,44 @@ foreach(mode 2 3)
         )
     endforeach()
 endforeach()
+
+# One more build of a checks program, with further definitions: VARIANT, and
+# CHAIN unless the definitions say otherwise.
+function(slice_variant name program)
+    set(target async_prototypes.slice.${name})
+    add_executable(${target})
+    target_sources(${target} PRIVATE ${program}.cpp stores.cpp)
+    target_compile_definitions(${target} PRIVATE TH_MODE=3 SLICE_COUNT ${ARGN})
+    target_link_libraries(${target} PRIVATE async_prototypes.stdexec.5afe072)
+    add_test(NAME slice.${name} COMMAND ${target})
+endfunction()
+
+# The reductions of a layer's cost, each alone and all together: no liveness
+# flags, arguments by reference, the direct entry.
+slice_variant(checks.no_flags checks SLICE_NO_LIVE_FLAGS TH_INLINE_RECEIVERS=1)
+slice_variant(checks.args_by_ref checks SLICE_ARGS_BY_REF TH_INLINE_RECEIVERS=1)
+slice_variant(checks.direct checks SLICE_DIRECT_ENTRY TH_INLINE_RECEIVERS=1)
+foreach(dest 0 1 2 3)
+    foreach(inl 0 1)
+        slice_variant(
+            checks.reduced.${dest}.${inl}
+            checks
+            SLICE_DEST=${dest}
+            TH_INLINE_RECEIVERS=${inl}
+            SLICE_NO_LIVE_FLAGS
+            SLICE_ARGS_BY_REF
+            SLICE_DIRECT_ENTRY
+        )
+    endforeach()
+endforeach()
+foreach(program checks checks_fail)
+    slice_variant(
+        ${program}.reduced.throws
+        ${program}
+        TH_INLINE_RECEIVERS=1
+        SLICE_NO_LIVE_FLAGS
+        SLICE_ARGS_BY_REF
+        SLICE_DIRECT_ENTRY
+        SLICE_PUSH_THROWS
+    )
+endforeach()

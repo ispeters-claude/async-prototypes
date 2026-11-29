@@ -288,6 +288,12 @@ struct fn_gen {
 
     static erased_handle submit(const void* obj, args_t* args, fn_record<n>* k SLICE_OUT_PARAM,
                                 strand* sp) noexcept {
+        return run_entry(obj, args, k SLICE_OUT_ARG, sp);
+    }
+    // The entry point's code, for a caller that is itself the entry point
+    // (the direct entry's virtual function).
+    TH_INLINE static erased_handle run_entry(const void* obj, args_t* args,
+                                             fn_record<n>* k SLICE_OUT_PARAM, strand* sp) noexcept {
         // Expanded in place, not through std::apply: see body_sender::submit.
         auto run = [&]<std::size_t... I>(std::index_sequence<I...>) __attribute__((always_inline)) {
             return settle(th::submit(Factory{}(*static_cast<const Obj*>(obj), std::get<I>(*args)...),
@@ -330,6 +336,9 @@ class function {
     using list                     = as_list_t<wire_t>;
     static constexpr std::size_t n = size_of<list>;
     using entry_t                  = fn_entry<n, Args...>;
+    using args_t                   = std::tuple<Args...>;
+    template <class Obj, class Factory>
+    using gen_t = fn_gen<wire_t, Obj, Factory, Args...>;
 
     template <class Obj, class Factory>
     function(const Obj& obj, Args&&... args, Factory) noexcept(
@@ -363,8 +372,61 @@ class function {
     template <class, class, bool>
     friend struct fn_op;
 
+    TH_INLINE erased_handle submit_to(fn_record<n>* k SLICE_OUT_PARAM, strand* sp) noexcept {
+        return entry_->submit(obj_, &args_, k SLICE_OUT_ARG, sp);
+    }
+
     const entry_t*      entry_;
     const void*         obj_;
+    std::tuple<Args...> args_;
+};
+
+// ---- The direct entry (W-150) -----------------------------------------------
+// `function` hides its entry behind a descriptor, so a call through an
+// interface is two indirect calls: the virtual function, which only builds
+// the `function`, and then the descriptor's submit. Here the interface's
+// virtual function is the entry point itself, and what the caller holds
+// names it statically: Tag::call(obj, args, k, sp) makes the virtual call.
+// The curried arguments are still the caller's, and everything after the
+// call is `function`'s.
+template <class Sigs, class Tag, class... Args>
+class direct_function {
+  public:
+    using wire_t                   = wire_sigs_t<Sigs>;
+    using list                     = as_list_t<wire_t>;
+    static constexpr std::size_t n = size_of<list>;
+    using args_t                   = std::tuple<Args...>;
+    using iface_t                  = typename Tag::iface;
+    template <class Obj, class Factory>
+    using gen_t = fn_gen<wire_t, Obj, Factory, Args...>;
+
+    TH_INLINE direct_function(const iface_t* obj, Args&&... args) noexcept(
+        (std::is_nothrow_move_constructible_v<Args> && ...))
+        : obj_(obj), args_(std::move(args)...) {}
+    direct_function(direct_function&&) = default;
+
+    template <class Env>
+    static consteval auto get_completion_signatures() {
+        return wire_t();
+    }
+    template <class R>
+    fn_op<direct_function, R, false> connect(R rcvr) & noexcept {
+        return {*this, std::move(rcvr)};
+    }
+    template <class R>
+    fn_op<direct_function, R, true> connect(R rcvr) && noexcept {
+        return {std::move(*this), std::move(rcvr)};
+    }
+
+  private:
+    template <class, class, bool>
+    friend struct fn_op;
+
+    TH_INLINE erased_handle submit_to(fn_record<n>* k SLICE_OUT_PARAM, strand* sp) noexcept {
+        return Tag::call(obj_, &args_, k SLICE_OUT_ARG, sp);
+    }
+
+    const iface_t*      obj_;
     std::tuple<Args...> args_;
 };
 
@@ -401,7 +463,7 @@ struct fn_op : fn_record<Fn::n> {
         resolve();
         strand* s = sp();
         mark      = s->top();
-        return f().entry_->submit(f().obj_, &f().args_, this SLICE_OUT_ARG_OP, s);
+        return f().submit_to(this SLICE_OUT_ARG_OP, s);
     }
 
   private:
