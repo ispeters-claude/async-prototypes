@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 414" width="720" height="414" role="img" font-family="system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif">
+<title>Object code added by being ready for a failure that never happens</title>
+<desc>Growth in object code, GCC and Clang. Synchronous code whose calls may throw against noexcept calls: 9.9% and 3.2%. Synchronous code with exceptions on against off: 15.7% and 16.3%. Slice with a completion nothing sends: 7.9% and 7.7%. Slice with a failed push reported as a completion: 17.2% and 13.6%. Today's function where allocation may throw: 24% and 21%.</desc>
+<rect x="0.5" y="0.5" width="719" height="413" rx="8" fill="#ffffff" stroke="#e1e0d9"/>
+<text x="24" y="26" font-size="14" fill="#0b0b0b" text-anchor="start" font-weight="600" dominant-baseline="central">Object code added by being ready for a failure that never happens</text>
+<rect x="24" y="46" width="12" height="12" rx="2" fill="#2a78d6"/>
+<text x="42" y="52" font-size="12" fill="#52514e" text-anchor="start" font-weight="400" dominant-baseline="central">GCC</text>
+<rect x="73.8" y="46" width="12" height="12" rx="2" fill="#eb6834"/>
+<text x="91.8" y="52" font-size="12" fill="#52514e" text-anchor="start" font-weight="400" dominant-baseline="central">Clang</text>
+<text x="24" y="82" font-size="13" fill="#0b0b0b" text-anchor="start" font-weight="400" dominant-baseline="central">Synchronous: calls may throw, against noexcept</text>
+<rect x="24.0" y="96" width="136.6" height="14" rx="3" fill="#2a78d6"/>
+<text x="168.6" y="103" font-size="12" fill="#52514e" text-anchor="start" font-weight="400" dominant-baseline="central">9.9%</text>
+<rect x="24.0" y="114" width="42.8" height="14" rx="3" fill="#eb6834"/>
+<text x="74.80000000000001" y="121" font-size="12" fill="#52514e" text-anchor="start" font-weight="400" dominant-baseline="central">3.2%</text>
+<text x="24" y="150" font-size="13" fill="#0b0b0b" text-anchor="start" font-weight="400" dominant-baseline="central">Synchronous: exceptions on, against off</text>
+<rect x="24.0" y="164" width="217.8" height="14" rx="3" fill="#2a78d6"/>
+<text x="249.79999999999998" y="171" font-size="12" fill="#52514e" text-anchor="start" font-weight="400" dominant-baseline="central">15.7%</text>
+<rect x="24.0" y="182" width="226.2" height="14" rx="3" fill="#eb6834"/>
+<text x="258.20000000000005" y="189" font-size="12" fill="#52514e" text-anchor="start" font-weight="400" dominant-baseline="central">16.3%</text>
+<text x="24" y="218" font-size="13" fill="#0b0b0b" text-anchor="start" font-weight="400" dominant-baseline="central">Slice: a completion nothing sends</text>
+<rect x="24.0" y="232" width="108.6" height="14" rx="3" fill="#2a78d6"/>
+<text x="140.60000000000002" y="239" font-size="12" fill="#52514e" text-anchor="start" font-weight="400" dominant-baseline="central">7.9%</text>
+<rect x="24.0" y="250" width="105.8" height="14" rx="3" fill="#eb6834"/>
+<text x="137.8" y="257" font-size="12" fill="#52514e" text-anchor="start" font-weight="400" dominant-baseline="central">7.7%</text>
+<text x="24" y="286" font-size="13" fill="#0b0b0b" text-anchor="start" font-weight="400" dominant-baseline="central">Slice: a failed push reported as a completion</text>
+<rect x="24.0" y="300" width="238.8" height="14" rx="3" fill="#2a78d6"/>
+<text x="270.79999999999995" y="307" font-size="12" fill="#52514e" text-anchor="start" font-weight="400" dominant-baseline="central">17.2%</text>
+<rect x="24.0" y="318" width="188.4" height="14" rx="3" fill="#eb6834"/>
+<text x="220.4" y="325" font-size="12" fill="#52514e" text-anchor="start" font-weight="400" dominant-baseline="central">13.6%</text>
+<text x="24" y="354" font-size="13" fill="#0b0b0b" text-anchor="start" font-weight="400" dominant-baseline="central">Today's function: allocation may throw</text>
+<rect x="24.0" y="368" width="334.0" height="14" rx="3" fill="#2a78d6"/>
+<text x="366" y="375" font-size="12" fill="#52514e" text-anchor="start" font-weight="400" dominant-baseline="central">24%</text>
+<rect x="24.0" y="386" width="292.0" height="14" rx="3" fill="#eb6834"/>
+<text x="324" y="393" font-size="12" fill="#52514e" text-anchor="start" font-weight="400" dominant-baseline="central">21%</text>
+</svg>

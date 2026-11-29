@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 252" width="720" height="252" role="img" font-family="system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif">
+<title>Instructions per erased pass-through layer, GCC</title>
+<desc>Synchronous call 59. Slice 168. task 526 on the async stack plus 60 for the heap, 586. function 538 with its allocator named and noexcept, plus 19 where allocation might throw, plus 188 where the allocator is erased, plus 195 for the heap, 940.</desc>
+<rect x="0.5" y="0.5" width="719" height="251" rx="8" fill="#ffffff" stroke="#e1e0d9"/>
+<text x="24" y="26" font-size="14" fill="#0b0b0b" text-anchor="start" font-weight="600" dominant-baseline="central">Instructions per erased pass-through layer, GCC</text>
+<rect x="24" y="46" width="12" height="12" rx="2" fill="#898781"/>
+<text x="42" y="52" font-size="12" fill="#52514e" text-anchor="start" font-weight="400" dominant-baseline="central">The call itself</text>
+<rect x="153.0" y="46" width="12" height="12" rx="2" fill="#eda100"/>
+<text x="171.0" y="52" font-size="12" fill="#52514e" text-anchor="start" font-weight="400" dominant-baseline="central">Allocation might throw</text>
+<rect x="328.2" y="46" width="12" height="12" rx="2" fill="#eb6834"/>
+<text x="346.2" y="52" font-size="12" fill="#52514e" text-anchor="start" font-weight="400" dominant-baseline="central">Allocator erased</text>
+<rect x="463.79999999999995" y="46" width="12" height="12" rx="2" fill="#6250d6"/>
+<text x="481.79999999999995" y="52" font-size="12" fill="#52514e" text-anchor="start" font-weight="400" dominant-baseline="central">Heap, not the async stack</text>
+<text x="120" y="89.0" font-size="13" fill="#0b0b0b" text-anchor="end" font-weight="600" dominant-baseline="central">Synchronous</text>
+<rect x="130.0" y="76" width="28.7" height="26" rx="3" fill="#898781"/>
+<text x="144.34" y="89.0" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="600" dominant-baseline="central">59</text>
+<text x="120" y="131.0" font-size="13" fill="#0b0b0b" text-anchor="end" font-weight="600" dominant-baseline="central">Slice</text>
+<rect x="130.0" y="118" width="85.4" height="26" rx="3" fill="#898781"/>
+<text x="172.68" y="131.0" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="600" dominant-baseline="central">168</text>
+<text x="120" y="173.0" font-size="13" fill="#0b0b0b" text-anchor="end" font-weight="600" dominant-baseline="central">task</text>
+<rect x="130.0" y="160" width="271.5" height="26" rx="3" fill="#898781"/>
+<text x="265.76" y="173.0" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="600" dominant-baseline="central">526</text>
+<rect x="403.5" y="160" width="29.2" height="26" rx="3" fill="#6250d6"/>
+<text x="418.12" y="173.0" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="600" dominant-baseline="central">60</text>
+<text x="440.71999999999997" y="173.0" font-size="12" fill="#52514e" text-anchor="start" font-weight="400" dominant-baseline="central">586</text>
+<text x="120" y="215.0" font-size="13" fill="#0b0b0b" text-anchor="end" font-weight="600" dominant-baseline="central">function</text>
+<rect x="130.0" y="202" width="277.8" height="26" rx="3" fill="#898781"/>
+<text x="268.88" y="215.0" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="600" dominant-baseline="central">538</text>
+<rect x="409.8" y="202" width="7.9" height="26" rx="3" fill="#eda100"/>
+<rect x="419.6" y="202" width="95.8" height="26" rx="3" fill="#eb6834"/>
+<text x="467.52" y="215.0" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="600" dominant-baseline="central">188</text>
+<rect x="517.4" y="202" width="99.4" height="26" rx="3" fill="#6250d6"/>
+<text x="567.1" y="215.0" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="600" dominant-baseline="central">195</text>
+<text x="624.8" y="215.0" font-size="12" fill="#52514e" text-anchor="start" font-weight="400" dominant-baseline="central">940</text>
+</svg>

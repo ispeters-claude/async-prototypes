@@ -24,7 +24,7 @@ Everything under "Observed" was run or measured. "Reading" is inference.
 ## Questions
 
 What the slice is for, and where each question stands. The numbers in
-"Evidence" are the findings under "Observed"; R1 to R8 are the readings.
+"Evidence" are the findings under "Observed"; R1 to R9 are the readings.
 "Answered" means the slice has measured something and a reading says what
 it means. None of the readings has been ruled on, except where it says so.
 A question leaves this list when it has a ruling.
@@ -40,11 +40,11 @@ citing a tagged commit of this one.
 |---|---|---|---|---|
 | 1 | Does the design work end to end? | Answered | Yes, on one strand, with hand-lowered bodies. Results never move across a `function`, an immovable value through a filtering middle included. No heap use while the frames fit the strand's first slab. | 1, 2, 4 |
 | 2 | Which destination design: 3A, 4A or 5A (W-163)? | Answered | 4A, chained (`CHAIN`). It's within noise of the pointer tables, for one more indirect branch per layer. Resolving once at `start` (`ONCE`) is worse everywhere. Not measured: platforms where indirect calls are dear (CFI, retpolines). | 6 to 9, 25; R1 |
-| 3 | Is the frame allocated in `connect` or in `start` (W-161)? | Half answered | `start`, on cost, and callee-pushed frames need it. Whether an allocation failure may become a completion isn't tested here. What today's `function` and `task` do with one is observed: it depends on how the callee is written. A completion slot that's never used costs no instructions and 8% of the code. | 10, 13, 33, 38; R2 |
+| 3 | Is the frame allocated in `connect` or in `start` (W-161)? | Half answered | `start`, on cost, and callee-pushed frames need it. Whether an allocation failure may become a completion isn't tested here. What today's `function` and `task` do with one is observed: it depends on how the callee is written. Built: a failed push reported as `set_error(exception_ptr)`, which costs a call that doesn't fail 0 to 4 instructions a layer and 14% to 17% of the stores' code, about what exceptions cost synchronous code. The layers above the failure have run by then. | 10, 13, 33, 38 to 44; R2, R9 |
 | 4 | TYPED or VARIANT as the merge? | Mostly answered | Behind `function`s they compile to the same code. VARIANT's build time grows much faster than a chain's depth. Binary size isn't measured. | 5, 19; R5 |
 | 5 | Does a firewall that erases only handles contain VARIANT's build time? | Answered | Yes, for one indirect branch per crossing. | 19, 20 |
 | 6 | What does a call cost against the synchronous call? | Answered: not parity | 1.7 to 2.7 times the instructions (GCC). Per erased layer, 164 to 168 instructions and 4 indirect branches against 59 and 1. | 16, 17, 24; R3 |
-| 7 | What does a call cost against C++26 (P4223R2's `function`, `task`)? | Answered | Per erased layer, a third to a sixth of the instructions with GCC (168 against `task`'s 526 to 586 and `function`'s 538 to 940), and between a quarter and somewhat over a half with Clang (208 against 364 to 474 and 470 to 841). A typed error costs a `task` layer about 16,000. Results move twice per layer there and never here. The baselines' bodies are compiled, the slice's lowered by hand. | 27 to 32; R7 |
+| 7 | What does a call cost against C++26 (P4223R2's `function`, `task`)? | Answered | Per erased layer, a third to a sixth of the instructions with GCC (168 against `task`'s 526 to 586 and `function`'s 538 to 940, of which the heap is 195 and the allocator's erasure 188), and between a quarter and somewhat over a half with Clang (208 against 364 to 474 and 470 to 841). A typed error costs a `task` layer about 16,000. Results move twice per layer there and never here. The baselines' bodies are compiled, the slice's lowered by hand. | 27 to 32; R7 |
 | 8 | Should `just` call a defaulted `set_value`, or construct and then complete? | Open | Not built. | |
 | 9 | What does adapting a C++26 sender cost? | Open | Not built. | |
 | 10 | What do arguments in place save (W-145)? | Open | Not built. Without them each erased call moves its arguments once more than the synchronous call, about 30 of a layer's 109 extra instructions (GCC). | 3, 18 |
@@ -61,7 +61,7 @@ citing a tagged commit of this one.
 | 16 | Must the caller call `destroy`? | Not for a body that's dead at completion. | 11 |
 | 17 | What does a typed receiver hold, and must its child store it? | One pointer to its parent's operation, and no. | 22 to 24; R6 |
 | 18 | Does the receiver's shape change the answer to 2? | No. All four designs gain alike. | 25 |
-| 19 | Does the erased receiver need a destination table (`out`)? | Not with 4A. The record and the strand are left. | R6 |
+| 19 | Does the erased receiver need a destination table (`out`)? | Not with 4A. The record and the async stack are left. | R6 |
 
 ### Found while building it, and open
 
@@ -69,8 +69,9 @@ Most important first.
 
 | # | Question | What's known |
 |---|---|---|
-| 20 | Where do the other ~80 instructions and 3 indirect branches per erased layer go, and which can be removed? | Broken down (GCC): of a layer's 109 extra instructions, 31 are the argument, 24 the protocol's own steps, 23 the strand's push and pop, 13 the entries of three more functions, 10 liveness flags and 8 construction. The indirect branches are `submit`, the destination lookup and the resume. Which can be removed isn't tried: R8 is an estimate (34 to 37; R8). |
-| 21 | Does the strand belong in the erased receiver, or behind the record? | R6. |
+| 20 | Where do the other ~80 instructions and 3 indirect branches per erased layer go, and which can be removed? | Broken down (GCC): of a layer's 109 extra instructions, 31 are the argument, 24 the protocol's own steps, 23 the async stack's push and pop, 13 the entries of three more functions, 10 liveness flags and 8 construction. The indirect branches are `submit`, the destination lookup and the resume. Which can be removed isn't tried: R8 is an estimate (34 to 37; R8). |
+| 21 | Does the async stack belong in the erased receiver, or behind the record? | R6. |
+| 22 | How should a failed push be reported? | Built: `push` throws `bad_alloc`, reported as `set_error(exception_ptr)` (41 to 44). Not built: one fixed "abandon" entry in every record, with a resume function shared by frames whose cleanup is trivial; a known error type such as `stack_exhaustion` (perhaps derived from `bad_alloc`) reported as `set_error(stack_exhaustion)`; a `push` that reports other than by throwing; a new kind of completion (`set_fatal(reason)`) that `upon_error` and the like don't see. |
 | 22 | Must a receiver that crosses the erasure fit in two registers? | An inference from one stall in Clang's code, which wasn't counted directly (15; R4). |
 | 23 | How would an implementation inline receivers without undefined behaviour? | `container_of` here is formally undefined ("Receivers"). |
 | 24 | What do inlined receivers do for long statically composed chains, and to build time? | The bench's only such chain has two levels (25). |
@@ -88,7 +89,7 @@ because the numbers above depend on them.
 | File | What |
 |---|---|
 | `handle.hpp`, `payload.hpp`, `env.hpp`, `algos.hpp`, `sched.hpp` | `typed-handle/`'s protocol and algorithms, with receivers reduced to one pointer that a child needn't store ("Receivers", below) |
-| `stack.hpp` | The async stack: a strand of slabs with `push`, `top` and `pop_to`, and `get_frame_allocator` |
+| `stack.hpp` | The async stack: `th::strand`, slabs with `push`, `top` and `pop_to`, and `get_frame_allocator` |
 | `function.hpp` | The stand-in `function`, its generated entry point, `submit`, the continuation record and the four destination designs; `erase_handles` |
 | `kv.hpp` | The bodies, the interfaces they're behind, the root |
 | `stores.cpp` | The definitions behind the interfaces (the factories), compiled on their own |
@@ -96,9 +97,12 @@ because the numbers above depend on them.
 | `scenarios.hpp` | The workloads, as one X-macro shared by the checks and the bench |
 | `checks.cpp` | Every scenario's outcome, copies and moves, frame storage and heap allocations |
 | `bench.cpp`, `cg.sh`, `time.sh` | Instructions and indirect branches under Callgrind; nanoseconds per call |
-| `c26.hpp`, `c26_stores.cpp` | The C++26 baselines: the spine as coroutines returning `task` (`tk`), and behind P4223R2's `function` over composed senders (`fn`), with frames from `std::allocator` or from the strand (`C26_ALLOC`) |
+| `c26.hpp`, `c26_stores.cpp` | The C++26 baselines: the spine as coroutines returning `task` (`tk`), and behind P4223R2's `function` over composed senders (`fn`), with frames from `std::allocator` or from the async stack (`C26_ALLOC`, four builds: see 28) |
 | `c26_scenarios.hpp`, `bench_c26.cpp`, `bench.hpp` | The baselines' workloads, and their scenarios for the bench, in a translation unit of their own |
 | `checks_c26.cpp` | The baselines' outcomes, copies and moves, frame storage and heap allocations; `checks_c26 fail` shows what a failed frame allocation does |
+| `checks_fail.cpp` | With `SLICE_PUSH_THROWS`: each of a call's pushes made to fail in turn, and what the caller sees |
+| `sync_stores.inc`, `sync_size.cpp`, `sync_size.sh` | The yardstick's definitions, and their object size with calls that may throw, `noexcept` calls and exceptions off |
+| `figures/` | The README's figures |
 | `build_time.cpp`, `build_time.sh` | What `erase_handles` does to build time |
 
 ## The design
@@ -117,7 +121,7 @@ fetch_fn pass_store::fetch(str key) const {
 arguments and a pointer to a static descriptor generated from the
 factory's type. The descriptor has one entry point,
 `submit(obj, args, k, sp)`, where `k` is the caller's continuation record
-and `sp` the strand. It invokes the factory, then connects and starts the
+and `sp` the async stack. It invokes the factory, then connects and starts the
 sender it returns, in one call. The factory must be stateless and
 `noexcept`, and it borrows the curried arguments, which stay in the
 caller's `function` until the call has completed.
@@ -129,7 +133,7 @@ root and the statically composed algorithms do this. Connecting does
 nothing else: the call happens at `start`.
 
 **The callee decides what outlives the call.** It runs on the machine
-stack and pushes on the strand only what it keeps:
+stack and pushes on the async stack only what it keeps:
 
 - A body that completes before it has to wait pushes nothing: a cache
   hit, a leaf that answers inline.
@@ -140,7 +144,7 @@ stack and pushes on the strand only what it keeps:
 
 This is the settled rule that a handle-aware operation needn't outlive
 `start`, and that whatever it keeps, `start` pushes on the async stack.
-The caller notes the strand's top before the call and pops back to it
+The caller notes the async stack's top before the call and pops back to it
 when the callee completes, before its own code runs (release at
 completion). It never learns what was pushed. So the callee's state must
 be dead by then. A hand-lowered body says that it is
@@ -162,7 +166,7 @@ does in this protocol.
 
 The record is one pointer to a static table, with one resume function per
 declared completion signature, in `Sigs`' order, and the stop token's query.
-The strand isn't in the table: it is passed to the callee, which keeps it
+The async stack isn't in the table: it is passed to the callee, which keeps it
 in its receiver. Where each completion's payload goes is what `SLICE_DEST`
 varies:
 
@@ -186,7 +190,7 @@ and `get_env()`. `R` writes private static functions of `Op&`:
 `resume<Sig>`, `destination_for<Sig>` and `env_for`. The static hooks can't
 take the members' names, because a static `destination<Sig>` in `R` would
 hide the base's member. The root's receiver was the only one holding more
-(the strand), which is now in the root's state.
+(the async stack), which is now in the root's state.
 
 Where the child's place in `Op` is fixed, `R` also writes
 `parent_of(child)`, which finds `Op` from the child's address, and the base
@@ -235,7 +239,7 @@ direct-style source, given in `kv.hpp` beside it. The rules:
 | `or_else` | The same, as `upon_error` composed statically above an erased `fetch` |
 | `two_tier::fetch` | Falls back to a second backend on `not_found`: the first call's error is filtered, everything else passes through |
 | `two_tier::get` | Falls back on an empty answer: a middle that filters a value |
-| `pass_store` | `co_return co_await inner->fetch(std::move(key))`, in chains of 1, 2, 4, 8 and 40 (deeper than the root's 4 KiB of strand) |
+| `pass_store` | `co_return co_await inner->fetch(std::move(key))`, in chains of 1, 2, 4, 8 and 40 (deeper than the root's 4 KiB of async stack) |
 | `mem5_store`, `pass5_store` | A leaf with five completions (a value, three typed errors, stopped), under two pass-through layers |
 | `pinned_default` | `get_or` for a type whose move constructor is deleted |
 | `generic_src` | A `function` whose factory returns a composed sender, `then(just(str), id)`, not a hand-lowered body: its operation owns a string, so it goes through the destroying wrapper |
@@ -245,9 +249,10 @@ direct-style source, given in `kv.hpp` beside it. The rules:
 `cmake --workflow --preset gcc-debug` builds and runs everything with the
 rest of the repository. `ctest -R '^slice\.'` runs just these: the checks
 in all 32 configurations (four modes by four destination designs, with
-receivers stored or inlined), the C++26 baselines' checks with each
-allocator, a short run of every bench scenario, and the build-time chain
-at depth 16.
+receivers stored or inlined), the checks and `checks_fail` where a push
+reports failure (four destination designs, receivers stored or inlined),
+the C++26 baselines' checks in each of their four builds, a short run of
+every bench scenario, and the build-time chain at depth 16.
 
 By hand, with `$STDEXEC` stdexec's `include` directory at
 [5afe072](https://github.com/NVIDIA/stdexec/commit/5afe072bc89627cf5e0b960ee588ee28259fca33):
@@ -261,14 +266,18 @@ CONFIGS="3:0:0 3:0:1" ./cg.sh g++ 1000       # TH_MODE:SLICE_DEST:TH_INLINE_RECE
 C26_ALLOC=1 SCENARIOS="tk_pass8_value fn_pass8_value" CONFIGS=3:0 ./cg.sh g++ 1000
 g++ -std=c++23 -O1 -DSLICE_COUNT -DTH_MODE=3 -DC26_ALLOC=0 -isystem "$STDEXEC" \
   checks_c26.cpp stores.cpp c26_stores.cpp -o checks_c26 && ./checks_c26 && ./checks_c26 fail
+g++ -std=c++23 -O1 -DSLICE_COUNT -DTH_MODE=3 -DSLICE_PUSH_THROWS -isystem "$STDEXEC" \
+  checks_fail.cpp stores.cpp -o checks_fail && ./checks_fail
+./sync_size.sh g++; ./sync_size.sh clang++
 ```
 
 Measured with GCC 13.3 and Clang 18.1, libstdc++, at `-O2 -DNDEBUG`,
 statically linked, on x86-64. The callees are in their own translation
 unit, built without LTO. In the `gcc-debug` preset the checks run under
-ASan and UBSan, and all 39 tests pass. Clang ran the checks in TYPED and
-VARIANT, receivers stored and inlined, and the baselines' checks, without
-sanitizers, because the sandbox lacks their runtimes. Both compilers build
+ASan and UBSan, and all 57 tests pass. Clang ran the checks in TYPED and
+VARIANT, receivers stored and inlined, the baselines' checks, and the
+checks and `checks_fail` where a push reports failure, without sanitizers,
+because the sandbox lacks their runtimes. Both compilers build
 everything with `-Wall -Wextra -Wpedantic` and no warnings.
 
 The slice moved from stdexec 30acdb0 to 5afe072, an ancestor of it, when
@@ -290,7 +299,7 @@ jumps through a register or memory, executed rather than mispredicted.
 Returns aren't counted. Each cell is GCC (Clang), written
 instructions/indirect branches.
 
-Each asynchronous call includes its root. `run_slice` puts a strand on the
+Each asynchronous call includes its root. `run_slice` puts an async stack on the
 machine stack, connects and starts the sender, drains the event loop and
 records the completion. Over `just(7)` that costs 44 instructions (23 with
 Clang) and one indirect branch. The indirect branch is the bench's own call
@@ -311,7 +320,7 @@ with both compilers.
    including an immovable value through a filtering middle (`pinned_*`)
    in all four destination designs. A two-tier miss, a deferred leaf, a
    five-way completion, a composed sender and a 40-layer chain all leave
-   the strand empty.
+   the async stack empty.
 2. **Results never move across a `function`.** A value is copied once,
    at the leaf, from the store into the caller's destination, then
    reaches the root through any number of layers without a move. That
@@ -330,10 +339,10 @@ with both compilers.
    parameters are the virtual function's, and the `function` it returns
    must keep them.
 4. **No heap allocation, except past the first slab.** Every frame is on
-   the root's 4 KiB strand: 0 `operator new` calls and 0 slabs, except in
+   the root's 4 KiB of async stack: 0 `operator new` calls and 0 slabs, except in
    `pass40_value`, which needs 5,120 B and allocates one slab per call.
    Slabs are freed when they empty, and not cached. Frame storage, the
-   strand's high-water mark:
+   async stack's high-water mark:
 
    | | CHAIN | ONCE | RECORD | OUT |
    |---|---|---|---|---|
@@ -558,7 +567,7 @@ in the same run, VARIANT.
     with both compilers and in all four designs, and every indirect-branch
     count is identical. The difference is the same at depth 1 and depth
     40 (Clang: +2 in both), so it isn't in the layers. The root changed
-    (its strand moved into its state), which is the likely source; that
+    (its async stack moved into its state), which is the likely source; that
     isn't confirmed.
 23. **Inlining takes 8 bytes per stored receiver out of the frames.** Each
     waiting body stops storing its awaited call's `await_rcvr`, 8 B of a
@@ -613,27 +622,37 @@ in the same run, VARIANT.
 ### Against C++26
 
 The same spine twice more, with what C++26 and P4223R2 offer today
-(`c26.hpp`), in the same binary:
+(`c26.hpp`), in the same binary. Each baseline answers a different
+question:
 
-- **`task`**: every function is a coroutine returning stdexec's
-  `std::execution::task`, written as the direct-style source the slice's
-  bodies are lowered from, with an inline start scheduler. A typed error
-  leaves with `co_yield with_error(not_found{})`.
-- **`function`**: every function returns stdexec's `exec::function`,
-  P4223R2's, declared `noexcept` with the slice's completions, and its body
-  is composed from sender algorithms as the paper's examples are. A
-  pass-through layer's factory returns the inner `function`.
+- **`task`** is the only way to compile the slice's source today. Every
+  function is a coroutine returning stdexec's `std::execution::task`,
+  written as the direct-style code the slice's bodies are lowered from,
+  with an inline start scheduler. A typed error leaves with
+  `co_yield with_error(not_found{})`. It says what that source costs now.
+- **`function`** is the erased interface as P4223R2 has it. Every function
+  returns stdexec's `exec::function`, and its body is composed from sender
+  algorithms as the paper's examples are. A pass-through layer's factory
+  returns the inner `function`. It says what the interface costs now, over
+  a different kind of body.
 
 Each is built with frames from `std::allocator` ("heap": one `operator new`
-per call) and from the slice's strand as an allocator ("strand"). Their
-root is a C++26 receiver that records which completion arrived. It costs 7
-instructions with GCC and 53 with Clang over `just(7)`, against the
-slice's 44 and 23, and it doesn't keep the value.
+per call) and from the slice's async stack as an allocator ("stack").
+`task` on the async stack is an idealized case, not one a program could
+rely on: a coroutine's frames nest only because every await in the bench
+completes inline. It's there to separate what `malloc` costs, which
+another allocator would change, from what `task` costs.
+
+Their root is a C++26 receiver that records which completion arrived. It
+costs 7 instructions with GCC and 53 with Clang over `just(7)`, against
+the slice's 44 and 23, and it doesn't keep the value.
+
+![Instructions per erased pass-through layer](figures/layer-instructions.svg)
 
 Instructions/indirect branches per call, GCC (Clang). The slice's columns
 are VARIANT, `CHAIN`, receivers stored:
 
-| Scenario | Sync | Slice | `task`, heap | `task`, strand | `function`, heap | `function`, strand |
+| Scenario | Sync | Slice | `task`, heap | `task`, stack | `function`, heap | `function`, stack |
 |---|---|---|---|---|---|---|
 | `get_hit` | 225/4 (205/4) | 384/7 (384/9) | 857/10 (583/12) | 814/10 (505/13) | 1412/15 (1132/24) | 1188/14 (899/24) |
 | `get_miss` | 352/6 (296/6) | 668/13 (694/16) | 1442/15 (1022/22) | 1378/15 (865/24) | 2491/25 (1972/41) | 2004/22 (1448/41) |
@@ -645,9 +664,11 @@ are VARIANT, `CHAIN`, receivers stored:
 | `pass8_value` | 678/12 (686/20) | 1717/39 (2061/57) | 5407/50 (4326/91) | 4945/50 (3381/100) | 8432/142 (7414/186) | 5096/97 (4348/186) |
 | `pass8_error` | 595/10 (608/18) | 1633/37 (1981/55) | 130,316/2648 (149,929/3048) | 132,478/2728 (150,819/3105) | 7341/140 (6568/164) | 4091/95 (3501/164) |
 
-Per erased pass-through layer (`pass8` less `pass1`, over 7):
+Per erased pass-through layer (`pass8` less `pass1`, over 7). `function`'s
+"stack" column is the build that names the allocator (the last row of 28's
+table):
 
-| Per layer | Sync | Slice | `task`, heap | `task`, strand | `function`, heap | `function`, strand |
+| Per layer | Sync | Slice | `task`, heap | `task`, stack | `function`, heap | `function`, stack |
 |---|---|---|---|---|---|---|
 | a value | 59/1 (61/2) | 168/4 (208/6) | 586/5 (474/10) | 526/5 (364/11) | 940/17 (841/22) | 538/11 (470/22) |
 | `not_found` | – | 168/4 (208/6) | 16,218/330 (18,692/380) | 16,489/340 (18,810/387) | 844/17 (765/20) | 452/11 (394/20) |
@@ -656,7 +677,7 @@ Nanoseconds per call (GCC / Clang), the best of seven runs of 200,000, on
 the same shared VM, so read the ratios. The synchronous and the slice's
 columns are the better of the two runs they were in:
 
-| Scenario | Sync | Slice | `task`, heap | `task`, strand | `function`, heap | `function`, strand |
+| Scenario | Sync | Slice | `task`, heap | `task`, stack | `function`, heap | `function`, stack |
 |---|---|---|---|---|---|---|
 | `get_hit` | 13 / 13 | 28 / 25 | 59 / 41 | 58 / 40 | 94 / 86 | 96 / 72 |
 | `get_miss` | 23 / 18 | 45 / 45 | 115 / 75 | 95 / 72 | 180 / 149 | 167 / 125 |
@@ -668,24 +689,47 @@ columns are the better of the two runs they were in:
 
 27. **A layer of the slice costs a third to a sixth of a C++26 layer's
     instructions with GCC.** 168 against `task`'s 586 (526 from the
-    strand) and `function`'s 940 (538). With Clang it's 208 against 474
+    async stack) and `function`'s 940 (538). With Clang it's 208 against 474
     (364) and 841 (470), so between a quarter and somewhat over a half.
     The synchronous layer costs 59 (61). In time, a layer of the slice
     takes 12 to 16 ns, of `task` 28 to 47, of `function` 44 to 76, and of
     the synchronous call 3 to 4.
-28. **The strand saves `task` 60 to 110 instructions a layer, and
-    `function` 370 to 400, of which about half is the allocator.** For
-    `task` it's `operator new` and `operator delete` against a push and a
-    pop. For `function` the heap and strand builds differ in two things,
-    which a third build (`C26_ALLOC=2`) separates: it allocates from the
-    strand, but finds it as the heap build finds `std::allocator`, not
-    named in `queries<>`, so erased across each `function`, with
-    `exception_ptr` declared. A layer then costs 745/17 (652/22). So the
-    heap costs `function` about 190 instructions a layer, and carrying
-    the allocator erased with an exception path costs it another 207 and
-    6 indirect branches (182 and none with Clang), 83 B of frame, and 7%
-    to 9% of its code. With the strand named and `noexcept`, `task` and
-    `function` cost about the same per layer with GCC.
+28. **Of a `function` layer's 940 instructions, the heap is 195, the
+    allocator's erasure 188 and readiness for an exception 19.** Four
+    builds of the `function` baseline (`C26_ALLOC`) change one thing at a
+    time:
+
+    | `C26_ALLOC` | Frames from | The allocator reaches the callee | Allocation might throw | GCC | Clang |
+    |---|---|---|---|---|---|
+    | 0 | the heap | erased | yes | 940/17 | 841/22 |
+    | 2 | the async stack | erased | yes | 745/17 | 652/22 |
+    | 3 | the async stack | named in `queries<>` | yes | 557/11 | 469/22 |
+    | 1 | the async stack | named in `queries<>` | no | 538/11 | 470/22 |
+
+    In builds 0 and 2 the `function` types don't mention an allocator.
+    Each takes what its caller's environment offers and hands it to its
+    callee type-erased: stdexec presents it as a memory resource, whose
+    `do_allocate` and `do_deallocate` cost 310 instructions a layer with
+    GCC, where the named allocator's query and push cost 147. Erasure also
+    adds 83 B to each layer's frame. In builds 1 and 3 the types name the
+    allocator, so its concrete type crosses the erasure.
+
+    Where allocation might throw, a `function` lists
+    `set_error_t(std::exception_ptr)` among its completions (see 32), and
+    in build 3 it can't be `noexcept`: P4223's argument that a `noexcept`
+    outer `connect` makes the inner ones safe doesn't hold through an
+    allocator the function names, which could be an adaptor that throws
+    whatever it wraps. Nothing throws in any of these runs. The 19
+    instructions with GCC are a type-erased box's constructor that it
+    stops inlining; Clang's count doesn't change. An error path costs 19
+    to 38 more per call, because `let_error` then visits a variant of two
+    errors. The baseline's object code other than `task`'s is 21% to 24%
+    larger in build 3 than in build 1 (GCC 72.4 KB to 89.6 KB, Clang
+    44.3 KB to 53.6 KB).
+
+    `task`'s two builds differ only in the allocator: 60 instructions a
+    layer with GCC and 110 with Clang, which is `operator new` and
+    `operator delete` against a push and a pop.
 29. **A typed error costs a `task` layer about 16,000 instructions (19,000
     with Clang) and 330 to 390 indirect branches,** because it reaches the
     awaiting coroutine as an exception: each layer catches it and yields
@@ -701,7 +745,7 @@ columns are the better of the two runs they were in:
     4 times through `task` and twice in the slice.
 31. **A `task` layer's frame is 352 bytes, a `function` layer's 128, and
     the slice's 128, or 120 with its receiver inlined.** Frame storage on
-    the strand at depth 8: 3,024 B, 1,104 B and 1,024 B (960 B). A cache
+    the async stack at depth 8: 3,024 B, 1,104 B and 1,024 B (960 B). A cache
     hit keeps 352 B and 240 B, where the slice pushes nothing.
 32. **What the baselines needed, each of which the comparison includes:**
     - A typed error can't pass through `co_return co_await f()`. It
@@ -710,16 +754,21 @@ columns are the better of the two runs they were in:
       yields it again after the handler, since C++ allows no await inside
       one. `two_tier::fetch` awaits its second backend after its handler
       for the same reason.
-    - With `std::allocator`, connecting a `function` can throw. A body
-      that connects one inside `let_value` or `let_error` therefore
-      completes with `exception_ptr`, and the `function` around it
-      wouldn't compile until it declared that. With the strand, whose
-      `allocate` is `noexcept`, the declarations are exactly the slice's.
-    - stdexec's `task` takes a coroutine's allocator only from
-      `allocator_arg` as the coroutine's first parameter, which a member
-      function's object occupies. In the strand build each member
-      function forwards to a static coroutine, for a call and one more
-      move of the key per layer (26 key moves at depth 8, not 17).
+    - `function` allocates in `connect`, and an allocation that fails
+      throws from it. That reaches the caller as an exception only for a
+      `function` connected before anything starts. The cache's body is
+      `just(key) | let_value(...)`, and the `function` its second sender
+      returns is connected inside `let_value`, while the outer operation
+      runs. `let_value` catches what that `connect` throws and completes
+      with `set_error(exception_ptr)`, so the outer `function` has to
+      list that completion, and wouldn't compile until it did. Where the
+      allocator's `allocate` is `noexcept` (build 1), the inner `connect`
+      can't throw and the declarations are exactly the slice's.
+    - `task` takes a coroutine's allocator only from `allocator_arg` as
+      the coroutine's first parameter, as specified, and a member
+      function's first parameter is its object. On the async stack each
+      member function forwards to a static coroutine, for a call and one
+      more move of the key per layer (26 key moves at depth 8, not 17).
     - GCC's counts for the baselines include about 75 instructions and 2
       indirect branches per string a scenario builds, which the slice's
       don't. With stdexec's algorithms in the translation unit, GCC stops
@@ -749,10 +798,12 @@ columns are the better of the two runs they were in:
     `connect`, so a whole chain allocates before anything starts. A body
     that calls from `let_value` connects at run time, and the failure is
     then a completion. A coroutine allocates when it's called, which for
-    every frame but the first is while its caller runs. The slice itself
-    ends the program when the strand can't grow.
+    every frame but the first is while its caller runs. What the slice
+    does is 41 and 42.
 
 ### Where a layer's instructions go
+
+![Where one layer's instructions go](figures/layer-breakdown.svg)
 
 One erased pass-through layer, GCC, VARIANT, `CHAIN`, receivers stored:
 each instruction a layer executes (`pass8_value` less `pass1_value`, by
@@ -766,11 +817,11 @@ serves two purposes is counted where its source line puts it.
 | The argument: moving the key into the `function` (27), and again into the inner call's parameter (29); destroying both (7) | 63 | 32 | 31 |
 | Entries and exits of the layer's functions: saved registers, stack adjustment, returns | 22 | 12 | 10 |
 | Hardening, the toolchain's default: the stack protector, `endbr64` | 10 | 7 | 3 |
-| The strand: pushing the frame (11), popping to the mark at completion (12) | 23 | 0 | 23 |
+| The async stack: pushing the frame (11), popping to the mark at completion (12) | 23 | 0 | 23 |
 | Liveness flags of the awaited call's two slots: set, tested, cleared | 10 | 0 | 10 |
 | Constructing the `function` (3) and the body in its frame (4) | 7 | 0 | 7 |
 | The virtual call | 8 | 7 | 1 |
-| The erased call: build the record, note the strand's top, call `submit` | 12 | 0 | 12 |
+| The erased call: build the record, note the async stack's top, call `submit` | 12 | 0 | 12 |
 | The destination lookup (`CHAIN`) | 4 | 0 | 4 |
 | Completing: load the caller's record, return its resume function | 4 | 0 | 4 |
 | The root's loop running the handle that came back | 4 | 0 | 4 |
@@ -779,7 +830,7 @@ serves two purposes is counted where its source line puts it.
 
 34. **The protocol's own steps are 24 of a layer's 109 extra
     instructions.** The erased call, the destination lookup, the
-    completion and the root's loop. The argument is 31, the strand 23,
+    completion and the root's loop. The argument is 31, the async stack 23,
     the entries of three more out-of-line functions and their hardening
     13, the liveness flags 10, and construction 8 with the virtual call's
     one.
@@ -803,39 +854,110 @@ serves two purposes is counted where its source line puts it.
     (32), the virtual function (31), the destination function (4) and the
     root's loop (4). It has no stack protector by default.
 
-### A completion nothing sends
+### A frame allocation that fails
+
+The slice allocates a callee's frame when the callee starts, so a failure
+can't be thrown from `connect`. Two builds look at reporting it to the
+caller as a completion.
 
 `SLICE_OVERFLOW_SLOT` adds `set_error_t(overflow)` to the completions of
-the spine's functions (`get`, `fetch`, `get_or`). Nothing sends it. It
-stands for the slot a failed frame allocation would need if it were
-reported as a completion.
+the spine's functions (`get`, `fetch`, `get_or`), and nothing sends it: the
+cost of the slot alone.
 
-38. **An unused completion costs a call no instructions.** All ten
-    scenarios counted have the same instructions and indirect branches
-    with it, with both compilers, but GCC's `get_miss`, which has 10
-    fewer. It costs code: `stores.o` grows by 2.9 KB with GCC and 2.2 KB
-    with Clang, 8% each, for the resume function every awaiting body
-    gets for it, and 128 B for 16 more table entries. It doesn't measure
-    sending one: the test of the push's result, and the path that
-    completes.
-39. **One handler had to change.** `or_else`'s `upon_error` function took
-    `not_found` alone, and is offered every error its callee declares. No
-    body in `kv.hpp` needed a change: they forward what they don't
-    handle.
+`SLICE_PUSH_THROWS` is the whole path. The async stack's `push` isn't
+`noexcept`, and throws `std::bad_alloc` when it's told to fail or, if the
+stack is capped, when the first slab is full. Every `function` asks whether
+its frame allocator's push can throw and, since it can, completes with
+`set_error_t(std::exception_ptr)` besides what it declares. The callee's
+entry point catches what a push throws and completes the caller's record
+with it. Only a push throws, and it throws before the frame it was for
+exists, so there is nothing of the failed call's to destroy. By default
+push is `noexcept`, grows the stack from `operator new`, and a failure
+ends the program.
 
-40. **Being ready for a frame allocation to throw costs `function` almost
-    no instructions and a fifth to a quarter more code.** `C26_ALLOC=3`
-    names the async stack's allocator as build 1 does, but its `allocate`
-    isn't `noexcept`, so the functions aren't declared `noexcept` and
-    declare `exception_ptr`. Nothing throws. A layer costs 557/11
-    (469/22) against build 1's 538/11 (470/22): 19 instructions more with
-    GCC and one fewer with Clang. `get_hit` and `get_miss` change by 3 at
-    most, the scenarios with an error by 19 to 38. The baseline's object
-    code other than `task`'s grows from 72.4 KB to 89.6 KB with GCC (24%)
-    and from 44.3 KB to 53.6 KB with Clang (21%). So of the 207
-    instructions between builds 1 and 2 (28), nearly all is the
-    allocator crossing each `function` erased, and little is the
-    exception path.
+![Object code added by being ready for a failure that never happens](figures/readiness-code-size.svg)
+
+38. **An unused completion costs a call no instructions, and 8% of the
+    stores' object code.** All eleven scenarios counted have the same
+    instructions and indirect branches with it, with both compilers. The
+    slice's stores grow from 29.0 KB to 31.3 KB with GCC and from 24.3 KB
+    to 26.2 KB with Clang (code, unwind tables and the records' tables),
+    for the resume function every awaiting body gets for it.
+39. **Code that handles its callee's completions has to pass the new one
+    on.** `or_else`'s `upon_error` function took `not_found` alone, and is
+    offered every error its callee declares. Four bodies in `kv.hpp`
+    treated anything that wasn't `not_found` as the value (the cache,
+    `two_tier::get`, and both `get_or`s) and now pass on what they don't
+    handle. They had compiled with the unused completion, and would have
+    written a failure where the value goes.
+40. **Being ready for a frame allocation to throw costs today's `function`
+    almost no instructions and a fifth to a quarter more code.** That is
+    build 3 against build 1 in 28.
+41. **With `SLICE_PUSH_THROWS` a failed push reaches the root as
+    `set_error(exception_ptr)` from any depth, before or after a
+    suspension, and leaves the async stack empty.** `checks_fail` fails
+    each of a call's pushes in turn, under ASan and UBSan, in all four
+    destination designs with receivers stored and inlined:
+
+    | Call | Pushes | Each failing push | Layers that had run |
+    |---|---|---|---|
+    | three pass-through layers | 3 | `error:bad_alloc` | 1, 2, 3 |
+    | the same over a deferred leaf | 4 | `error:bad_alloc` | 1, 2, 3, 3 |
+    | cache miss | 1 | `error:bad_alloc` | |
+    | cache miss, deferred leaf | 2 | `error:bad_alloc` | |
+    | two tiers, second backend | 1 | `error:bad_alloc` | |
+    | two tiers, deferred first backend | 2 | `error:bad_alloc` | |
+    | `get_or`, error path | 1 | `error:bad_alloc` | |
+    | `when_all` of a one-layer and a two-layer chain | 3 | `error:bad_alloc` | 3, 2, 3 |
+
+    The second push of the deferred two-tier call happens from the event
+    loop, after the body has suspended.
+42. **What had already run is the difference from allocating in
+    `connect`.** A layer's own work (here, counting the call) is done
+    before its callee's frame is pushed, so when the third layer's push
+    fails, three layers have run. Today's `function` allocates all of a
+    pass-through chain's frames in the root's `connect`, before any of
+    them runs (33). In the `when_all`, the other child ran whichever push
+    failed.
+43. **Reporting the failure costs a call that doesn't fail 4 instructions
+    a layer with GCC and none with Clang.** A layer is 172/4 (208/6)
+    against 168/4 (208/6). GCC's four are one more register saved and
+    restored in the callee's entry point, to keep the record and the stack
+    for the handler. Per call it's 3 to 18 more with GCC and between one
+    fewer and 9 more with Clang, with the same indirect branches.
+44. **It costs 14% to 17% of the stores' object code, about what
+    exceptions cost the synchronous code.** The slice's stores grow from
+    29.0 KB to 34.0 KB with GCC and from 24.3 KB to 27.6 KB with Clang.
+    About half of that is the completion's slot (38), and the rest the
+    handlers and their tables. For comparison, the synchronous yardstick's
+    stores (`sync_size.sh`), in bytes of code, exception tables and unwind
+    tables:
+
+    | Build | GCC | Clang |
+    |---|---|---|
+    | Calls may throw (the default) | 8864 + 235 + 1608 | 5603 + 336 + 1744 |
+    | Every virtual function `noexcept` | 8369 + 80 + 1296 | 5414 + 308 + 1720 |
+    | `-fno-exceptions` | 8044 + 0 + 1208 | 5101 + 0 + 1504 |
+
+    Exceptions cost that code 16% (GCC 15.7%, Clang 16.3%), of which a
+    callee that might throw accounts for 9.9% with GCC and 3.2% with
+    Clang; the rest comes from what its own code can throw. Today's `function` pays 21%
+    to 24% (40). The three are different code, so the percentages compare
+    only roughly.
+45. **Counts that changed for reasons other than the design, each
+    explained:**
+    - `pass40_value` costs 2 instructions more than before in every
+      build, with both compilers: the test of the cap when the stack
+      grows a slab. The other 74 counts are unchanged.
+    - GCC's `get_miss` was 10 instructions cheaper with the unused
+      completion when the cache's body treated it as the value. It isn't
+      now that the body passes it on.
+    - The baselines' erased allocator (28): a memory resource's
+      `do_allocate` and `do_deallocate`.
+    - Build 3's 19 instructions a layer with GCC, and its error paths
+      (28).
+    - Not explained: Clang's layer, which is broken down by function
+      only (37).
 
 ## Reading
 
@@ -869,7 +991,7 @@ reported as a completion.
    travels through memory, where a compiler's copy pattern can cost a
    stall per call. The prototype avoids the crossing by inlining. A real
    ABI could also choose a two-word callee receiver, the record and the
-   strand. `OUT` needs a third word.
+   async stack. `OUT` needs a third word.
 5. **VARIANT against TYPED is a question about composed code, and the
    firewall answers its build-time objection.** Behind `function`s the
    modes are the same. In composed code, VARIANT's build time is the
@@ -879,7 +1001,7 @@ reported as a completion.
    designs.** They take 6% out of every waiting frame and 2 to 5
    instructions out of every layer, in all four designs alike, so 1 (4A)
    stands. With 4A, `fn_receiver` needs no `out`, which leaves the record
-   and the strand: the two-word receiver 4 asks for. Whether the strand
+   and the async stack: the two-word receiver 4 asks for. Whether the async stack
    belongs in the receiver or behind the record is still open.
 7. **The slice closes most of the distance between C++26 and a
    synchronous call, and what's left is about two synchronous calls'
@@ -902,16 +1024,30 @@ reported as a completion.
    the arguments directly, in place of a virtual function that only
    builds a `function`, would remove that function's 6 other
    instructions and one of the layer's two indirect calls with its
-   set-up, 10 to 14 in all (W-150). That leaves the strand's 23 and the
-   protocol's 24. Of the strand's, popping checks that the mark is in the
-   current slab and reaches the strand through the receiver, and pushing
+   set-up, 10 to 14 in all (W-150). That leaves the async stack's 23 and
+   the protocol's 24. Of the stack's, popping checks that the mark is in
+   the current slab and reaches the stack through the receiver, and pushing
    aligns and checks for room. Of the protocol's, the destination lookup
    is `CHAIN`'s price, and the root's loop is the price of a completion
    returning a handle. An estimate, then: a layer at about 110 to 120
-   instructions and 3 indirect branches without touching the strand or
-   the protocol, against the synchronous 59 and 1. Problem statements
+   instructions and 3 indirect branches without touching the async stack
+   or the protocol, against the synchronous 59 and 1. Problem statements
    §3.2's one dispatch isn't in reach of these removals: two of the three
    extra indirect branches are the protocol's.
+
+9. **Reporting a failed allocation as a completion costs about what
+   exceptions cost synchronous code, and allocating in `start` changes
+   what has run when it's reported.** Neither design executes anything to
+   speak of for a failure that doesn't happen. In object code the slice's
+   whole path is 14% to 17%, the synchronous code's exceptions 16%, and
+   today's `function` 21% to 24%. So cost doesn't separate the designs.
+   What does is 42: with frames allocated as each callee starts, the
+   layers above a failure have already run, where a chain connected up
+   front fails before any of it does. That holds today only for a callee
+   written as one eager chain (33), and a body that calls from
+   `let_value` already reports the failure after it has started. Whether
+   losing it for eager chains is acceptable is a judgment the slice
+   doesn't make.
 
 ## What it doesn't show
 
@@ -920,9 +1056,12 @@ reported as a completion.
   source, and its error paths are exceptions.
 - The baselines with the five-completion functions, the immovable value
   and the deferred leaf.
-- An allocation failure in the slice: where it would surface with frames
-  allocated in `connect` and in `start`, beside finding 33's table for
-  today's `function` and `task`.
+- Frames allocated in `connect` in the slice, with the failure thrown or
+  remembered until `start`, beside 41's table.
+- Other ways to report a failed push (question 22).
+- A caller choosing the policy: every environment here has the one frame
+  allocator type, so whether a `function` has the failure's completion is
+  fixed for the build, where it would depend on the allocator connected.
 - One C++26 sender inside the slice through the generic adaptor, and
   `just` calling a defaulted `set_value` (the roadmap's other two
   variables).
@@ -931,7 +1070,7 @@ reported as a completion.
 - Concurrency: one strand; no forks, no completion on another thread, no
   cancellation crossing a `function` (the stop token is forwarded, and
   `five_stopped` only produces stopped).
-- Allocation failure, and a strand that keeps a slab rather than
+- An async stack that keeps a slab rather than
   allocating one per deep call.
 - Code size of the bodies, MSVC, other architectures, CFI or retpolines,
   and a machine that isn't a shared VM.

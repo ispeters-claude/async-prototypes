@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 190" width="720" height="190" role="img" font-family="system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif">
+<title>Where one layer's instructions go, GCC</title>
+<desc>Synchronous layer, 59 instructions: the argument 32, function entries and hardening 19, the virtual call 7, own work 1. Slice layer, 168: the argument 63, function entries and hardening 32, the async stack 23, liveness flags 10, construction 7, the virtual call 8, the protocol's steps 24, own work 1.</desc>
+<rect x="0.5" y="0.5" width="719" height="189" rx="8" fill="#ffffff" stroke="#e1e0d9"/>
+<text x="24" y="26" font-size="14" fill="#0b0b0b" text-anchor="start" font-weight="600" dominant-baseline="central">Where one layer's instructions go, GCC</text>
+<rect x="24" y="46" width="12" height="12" rx="2" fill="#2a78d6"/>
+<text x="42" y="52" font-size="12" fill="#52514e" text-anchor="start" font-weight="400" dominant-baseline="central">The argument</text>
+<rect x="141.2" y="46" width="12" height="12" rx="2" fill="#898781"/>
+<text x="159.2" y="52" font-size="12" fill="#52514e" text-anchor="start" font-weight="400" dominant-baseline="central">Function entries, hardening</text>
+<rect x="357.4" y="46" width="12" height="12" rx="2" fill="#1baf7a"/>
+<text x="375.4" y="52" font-size="12" fill="#52514e" text-anchor="start" font-weight="400" dominant-baseline="central">The async stack</text>
+<rect x="494.4" y="46" width="12" height="12" rx="2" fill="#eda100"/>
+<text x="512.4" y="52" font-size="12" fill="#52514e" text-anchor="start" font-weight="400" dominant-baseline="central">Liveness flags</text>
+<rect x="24" y="68" width="12" height="12" rx="2" fill="#e87ba4"/>
+<text x="42" y="74" font-size="12" fill="#52514e" text-anchor="start" font-weight="400" dominant-baseline="central">Construction</text>
+<rect x="141.2" y="68" width="12" height="12" rx="2" fill="#6250d6"/>
+<text x="159.2" y="74" font-size="12" fill="#52514e" text-anchor="start" font-weight="400" dominant-baseline="central">The virtual call</text>
+<rect x="284.79999999999995" y="68" width="12" height="12" rx="2" fill="#eb6834"/>
+<text x="302.79999999999995" y="74" font-size="12" fill="#52514e" text-anchor="start" font-weight="400" dominant-baseline="central">The protocol's steps</text>
+<rect x="454.79999999999995" y="68" width="12" height="12" rx="2" fill="#0b0b0b"/>
+<text x="472.79999999999995" y="74" font-size="12" fill="#52514e" text-anchor="start" font-weight="400" dominant-baseline="central">Own work</text>
+<text x="120" y="112.0" font-size="13" fill="#0b0b0b" text-anchor="end" font-weight="600" dominant-baseline="central">Synchronous</text>
+<rect x="130.0" y="98" width="100.4" height="28" rx="3" fill="#2a78d6"/>
+<text x="180.2" y="112.0" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="600" dominant-baseline="central">32</text>
+<rect x="232.4" y="98" width="58.8" height="28" rx="3" fill="#898781"/>
+<text x="261.8" y="112.0" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="600" dominant-baseline="central">19</text>
+<rect x="293.2" y="98" width="20.4" height="28" rx="3" fill="#6250d6"/>
+<text x="303.4" y="112.0" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="600" dominant-baseline="central">7</text>
+<rect x="315.6" y="98" width="1.2" height="28" rx="3" fill="#0b0b0b"/>
+<text x="324.79999999999995" y="112.0" font-size="12" fill="#52514e" text-anchor="start" font-weight="400" dominant-baseline="central">59</text>
+<text x="120" y="156.0" font-size="13" fill="#0b0b0b" text-anchor="end" font-weight="600" dominant-baseline="central">Slice</text>
+<rect x="130.0" y="142" width="199.6" height="28" rx="3" fill="#2a78d6"/>
+<text x="229.8" y="156.0" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="600" dominant-baseline="central">63</text>
+<rect x="331.6" y="142" width="100.4" height="28" rx="3" fill="#898781"/>
+<text x="381.8" y="156.0" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="600" dominant-baseline="central">32</text>
+<rect x="434.0" y="142" width="71.6" height="28" rx="3" fill="#1baf7a"/>
+<text x="469.8" y="156.0" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="600" dominant-baseline="central">23</text>
+<rect x="507.6" y="142" width="30.0" height="28" rx="3" fill="#eda100"/>
+<text x="522.6" y="156.0" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="600" dominant-baseline="central">10</text>
+<rect x="539.6" y="142" width="20.4" height="28" rx="3" fill="#e87ba4"/>
+<text x="549.8000000000001" y="156.0" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="600" dominant-baseline="central">7</text>
+<rect x="562.0" y="142" width="23.6" height="28" rx="3" fill="#6250d6"/>
+<text x="573.8" y="156.0" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="600" dominant-baseline="central">8</text>
+<rect x="587.6" y="142" width="74.8" height="28" rx="3" fill="#eb6834"/>
+<text x="625.0" y="156.0" font-size="12" fill="#ffffff" text-anchor="middle" font-weight="600" dominant-baseline="central">24</text>
+<rect x="664.4" y="142" width="1.2" height="28" rx="3" fill="#0b0b0b"/>
+<text x="673.6000000000001" y="156.0" font-size="12" fill="#52514e" text-anchor="start" font-weight="400" dominant-baseline="central">168</text>
+</svg>
