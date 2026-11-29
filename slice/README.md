@@ -21,6 +21,68 @@ experiments measured one question at a time:
 
 Everything under "Observed" was run or measured. "Reading" is inference.
 
+## Questions
+
+What the slice is for, and where each question stands. The numbers in
+"Evidence" are the findings under "Observed"; R1 to R6 are the readings.
+"Answered" means the slice has measured something and a reading says what
+it means. None of the readings has been ruled on, except where it says so.
+A question leaves this list when it has a ruling.
+
+The slice is a lab bench. It keeps every design it compares buildable, the
+losing ones included, because they're the evidence. A polished
+implementation of the designs that win belongs in a directory of its own,
+citing a tagged commit of this one.
+
+### Asked of the slice from the start
+
+| # | Question | Status | Answer | Evidence |
+|---|---|---|---|---|
+| 1 | Does the design work end to end? | Answered | Yes, on one strand, with hand-lowered bodies. Results never move across a `function`, an immovable value through a filtering middle included. No heap use while the frames fit the strand's first slab. | 1, 2, 4 |
+| 2 | Which destination design: 3A, 4A or 5A (W-163)? | Answered | 4A, chained (`CHAIN`). It's within noise of the pointer tables, for one more indirect branch per layer. Resolving once at `start` (`ONCE`) is worse everywhere. Not measured: platforms where indirect calls are dear (CFI, retpolines). | 6 to 9, 25; R1 |
+| 3 | Is the frame allocated in `connect` or in `start` (W-161)? | Half answered | `start`, on cost, and callee-pushed frames need it. Whether an allocation failure may become a completion isn't tested. | 10, 13; R2 |
+| 4 | TYPED or VARIANT as the merge? | Mostly answered | Behind `function`s they compile to the same code. VARIANT's build time grows much faster than a chain's depth. Binary size isn't measured. | 5, 19; R5 |
+| 5 | Does a firewall that erases only handles contain VARIANT's build time? | Answered | Yes, for one indirect branch per crossing. | 19, 20 |
+| 6 | What does a call cost against the synchronous call? | Answered: not parity | 1.7 to 2.7 times the instructions (GCC). Per erased layer, 164 to 168 instructions and 4 indirect branches against 59 and 1. | 16, 17, 24; R3 |
+| 7 | What does a call cost against C++26 (P4223R2's `function`, `task`)? | Open | Not built. | |
+| 8 | Should `just` call a defaulted `set_value`, or construct and then complete? | Open | Not built. | |
+| 9 | What does adapting a C++26 sender cost? | Open | Not built. | |
+| 10 | What do arguments in place save (W-145)? | Open | Not built. Without them each erased call moves its arguments once more than the synchronous call, about 30 of a layer's 109 extra instructions (GCC). | 3, 18 |
+| 11 | How deep does the machine stack get under inline completion? | Open | Not reported. | |
+| 12 | Do P4014R2's examples work as bodies (W-151)? | Open | Not built. | |
+| 13 | Are the boundary extensions one paper (D4481) or several? | Open | Deferred until the slice existed, and not revisited since. | |
+
+### Found while building it, and answered
+
+| # | Question | Answer | Evidence |
+|---|---|---|---|
+| 14 | Who pushes the callee's frame? | The callee, and only what it keeps (agreed with Ian). A cache hit pushes nothing. | 4, 12, 13 |
+| 15 | Is there one erased entry or two? | One, `submit`, which connects and starts (name agreed with Ian). | 10 |
+| 16 | Must the caller call `destroy`? | Not for a body that's dead at completion. | 11 |
+| 17 | What does a typed receiver hold, and must its child store it? | One pointer to its parent's operation, and no. | 22 to 24; R6 |
+| 18 | Does the receiver's shape change the answer to 2? | No. All four designs gain alike. | 25 |
+| 19 | Does the erased receiver need a destination table (`out`)? | Not with 4A. The record and the strand are left. | R6 |
+
+### Found while building it, and open
+
+Most important first.
+
+| # | Question | What's known |
+|---|---|---|
+| 20 | Where do the other ~80 instructions and 3 indirect branches per erased layer go, and which can be removed? | R3 attributes them to "the protocol itself". Not broken down further. |
+| 21 | Does the strand belong in the erased receiver, or behind the record? | R6. |
+| 22 | Must a receiver that crosses the erasure fit in two registers? | An inference from one stall in Clang's code, which wasn't counted directly (15; R4). |
+| 23 | How would an implementation inline receivers without undefined behaviour? | `container_of` here is formally undefined ("Receivers"). |
+| 24 | What do inlined receivers do for long statically composed chains, and to build time? | The bench's only such chain has two levels (25). |
+| 25 | Why does crossing a firewall cost GCC about 32 instructions and Clang about 6? | Not established (20). |
+| 26 | Is CRTP the right form for the receiver base? | Its static hooks can't take the members' names ("Receivers"). No generated code depends on it. |
+
+### About the bench, not the design
+
+Findings 9 (in part), 14, 15, 17, 18, 22 and 26, and the note on pinning
+the stack, explain measurements or correct earlier ones. They're kept
+because the numbers above depend on them.
+
 ## Files
 
 | File | What |
