@@ -239,10 +239,38 @@ struct await_slot {
     await_storage<connect_result_t<Fn&, Rcvr>> op;
 
     template <class Make>
-    TH_INLINE auto& connect(Make make, Rcvr r) noexcept {
+    TH_INLINE auto& connect(Make make, Rcvr r) SLICE_CONNECT_NOEXCEPT {
         call.emplace_from(make);
         return op.emplace_from([&] { return th::connect(*call, std::move(r)); });
     }
+#if defined(SLICE_ALLOC_CONNECT) && SLICE_ALLOC_CONNECT == 1
+    // Where connect allocates and throws, a body is in let_value's position:
+    // it connects its callee while it runs, so it catches what that connect
+    // throws and completes with it, through the completion it would have
+    // got from the callee.
+    template <class Make>
+    erased_handle start(Make make, Rcvr r) noexcept {
+        Rcvr mine(r);
+        try {
+            return settle(th::start(connect(make, std::move(r))));
+        } catch (...) {
+            ::new (mine.template destination<push_failure_sig>())
+                std::exception_ptr(std::current_exception());
+            return settle(mine.template complete<push_failure_sig>());
+        }
+    }
+    template <class Make>
+    erased_handle start_later(Make make, Rcvr r) noexcept {
+        Rcvr mine(r);
+        try {
+            return settle(th::start_later(connect(make, std::move(r))));
+        } catch (...) {
+            ::new (mine.template destination<push_failure_sig>())
+                std::exception_ptr(std::current_exception());
+            return settle(mine.template complete<push_failure_sig>());
+        }
+    }
+#else
     // At the start of a body: the call is the body's first transfer of
     // control, so starting it is a plain call.
     template <class Make>
@@ -254,6 +282,7 @@ struct await_slot {
     TH_INLINE auto start_later(Make make, Rcvr r) noexcept {
         return th::start_later(connect(make, std::move(r)));
     }
+#endif
     TH_INLINE void reset() noexcept {
         op.reset();
         call.reset();
@@ -287,6 +316,13 @@ struct await_rcvr : operation_handle<await_rcvr<Op, Which>, Op> {
     TH_INLINE static auto resume(Op& self) noexcept {
         return self.template on<Which, Sig>();
     }
+    // The awaited call is abandoned: its `function` goes, as when it
+    // completes, and the body is abandoned in turn. A body here has nothing
+    // else alive while it waits; one with locals would destroy them first.
+    TH_INLINE static erased_handle abandon_for(Op& self) noexcept {
+        self.template awaited<Which>().reset();
+        return self.rcvr.abandon();
+    }
 };
 
 // A sender whose operation is Body<R>{rcvr, args...}: how each hand-lowered
@@ -297,9 +333,10 @@ struct await_rcvr : operation_handle<await_rcvr<Op, Which>, Op> {
 template <class Body, class R, class... As>
 TH_INLINE auto push_and_start(R rcvr, As... as) SLICE_PUSH_NOEXCEPT {
     static_assert(std::is_trivially_destructible_v<Body> || dead_at_completion<Body>);
-    strand* sp = frame_allocator_of(rcvr);
-    auto*   b  = ::new (sp->push(sizeof(Body), alignof(Body))) Body(std::move(rcvr), as...);
-    return b->start();
+    SLICE_WITH_FRAME(rcvr, Body, p, {
+        auto* b = ::new (p) Body(std::move(rcvr), as...);
+        return b->start();
+    });
 }
 // A body that always completes before it would have to wait runs on the
 // machine stack. The handle it returns points at its caller, not at it.
@@ -318,12 +355,24 @@ struct body_sender {
     // A body that awaits a `function` forwards a failed frame allocation.
     template <class Env>
     static consteval auto get_completion_signatures() {
-        return wire_sigs_t<Sigs>();
+        if constexpr (allocator_reports<Env>) {
+            return wire_sigs_t<Sigs>();
+        } else {
+            return Sigs();
+        }
     }
     template <class R>
     Body<R> connect(R rcvr) && noexcept {
         return std::apply(
             [&](Args... as) { return Body<R>(std::move(rcvr), as...); }, args);
+    }
+    // For SLICE_ALLOC_CONNECT: the body whole, pushed and not started.
+    template <class R>
+    Body<R>* prepare(R rcvr) && {
+        static_assert(std::is_trivially_destructible_v<Body<R>> || dead_at_completion<Body<R>>);
+        void* p = frame_allocator_of(rcvr)->push(sizeof(Body<R>), alignof(Body<R>));
+        return std::apply(
+            [&](Args... as) { return ::new (p) Body<R>(std::move(rcvr), as...); }, args);
     }
     template <class R>
     TH_INLINE auto submit(R rcvr) && SLICE_PUSH_NOEXCEPT {
@@ -407,11 +456,12 @@ struct mem_body {
             return either_pushing(
                 s->deferred,
                 [&] {
-                    strand* sp = frame_allocator_of(rcvr);
-                    auto*   o  = ::new (sp->push(sizeof(op), alignof(op))) op(std::move(rcvr), s, k);
-                    o->work    = erased_handle(&execute, static_cast<void*>(o));
-                    g_loop.push(o);
-                    return no_operation{};
+                    SLICE_WITH_FRAME(rcvr, op, p, {
+                        auto* o = ::new (p) op(std::move(rcvr), s, k);
+                        o->work = erased_handle(&execute, static_cast<void*>(o));
+                        g_loop.push(o);
+                        return no_operation{};
+                    });
                 },
                 [&] {
                     op here(std::move(rcvr), s, k);
@@ -508,10 +558,10 @@ struct cache_get_op {
             [&] { return later<vsig>(rcvr); },
             [&] {
                 std::destroy_at(hit);
-                strand* sp = frame_allocator_of(rcvr);
-                auto*   b  = ::new (sp->push(sizeof(cache_get_op), alignof(cache_get_op)))
-                    cache_get_op(std::move(rcvr), s, k);
-                return b->miss();
+                SLICE_WITH_FRAME(rcvr, cache_get_op, p, {
+                    auto* b = ::new (p) cache_get_op(std::move(rcvr), s, k);
+                    return b->miss();
+                });
             });
     }
     TH_INLINE auto miss() noexcept {
@@ -580,6 +630,19 @@ struct pass_op {
 //   str fetch(str key) const { ++calls_; co_return co_await inner_->fetch(std::move(key)); }
 //   value_t get(str key) const { ++calls_; co_return co_await inner_->get(std::move(key)); }
 // ============================================================================
+// The same layer written as P4223's examples are: a function, not a coroutine,
+// that returns its callee's `function`. Connecting it connects the callee.
+//
+//   fetch_fn fetch(str key) const { ++calls_; return inner_->fetch(std::move(key)); }
+class eager_pass final : public kv_store {
+  public:
+    explicit eager_pass(const kv_store* i) : inner(i) {}
+    const kv_store* inner;
+    mutable long    calls = 0;
+    KV_OVERRIDE(get, get_fn, (KV_PARAM(str) key));
+    KV_OVERRIDE(fetch, fetch_fn, (KV_PARAM(str) key));
+};
+
 class pass_store final : public kv_store {
   public:
     explicit pass_store(const kv_store* i) : inner(i) {}
@@ -971,6 +1034,11 @@ struct root_env {
     strand*            sp;
     TH_INLINE strand* query(get_frame_allocator_t) const noexcept { return sp; }
 };
+// A root whose frame allocator reports a failed push (SLICE_PUSH_POLICY).
+struct reporting_root_env {
+    strand*              sp;
+    TH_INLINE reporting query(get_frame_allocator_t) const noexcept { return {sp}; }
+};
 
 // The root's state: where the result goes, and the strand, which the
 // root's environment offers as the frame allocator.
@@ -978,10 +1046,13 @@ template <class Sigs>
 struct slice_root_state : root_state<Sigs> {
     explicit slice_root_state(strand* p) noexcept : sp(p) {}
     strand* sp;
+#ifdef SLICE_PUSH_ABANDON
+    bool abandoned = false; // the call was abandoned
+#endif
 };
 
-template <class Sigs>
-struct slice_root_rcvr : operation_handle<slice_root_rcvr<Sigs>, slice_root_state<Sigs>> {
+template <class Sigs, class Env = root_env>
+struct slice_root_rcvr : operation_handle<slice_root_rcvr<Sigs, Env>, slice_root_state<Sigs>> {
     using state_t = slice_root_state<Sigs>;
     using base_t  = operation_handle<slice_root_rcvr, state_t>;
 
@@ -992,7 +1063,13 @@ struct slice_root_rcvr : operation_handle<slice_root_rcvr<Sigs>, slice_root_stat
   private:
     friend base_t;
 
-    TH_INLINE static root_env env_for(state_t& self) noexcept { return {self.sp}; }
+    TH_INLINE static Env env_for(state_t& self) noexcept { return {self.sp}; }
+#ifdef SLICE_PUSH_ABANDON
+    TH_INLINE static no_operation abandon_for(state_t& self) noexcept {
+        self.abandoned = true;
+        return {};
+    }
+#endif
     template <class Sig>
     TH_INLINE static void* destination_for(state_t& self) noexcept {
         return self.storage.address();
@@ -1006,18 +1083,25 @@ struct slice_root_rcvr : operation_handle<slice_root_rcvr<Sigs>, slice_root_stat
 
 // Connect s to a root, run it and the event loop until nothing is left,
 // then call use(state).
-template <class S, class Use>
-void run_slice(S&& s, Use use) {
+// Env is the root's environment, and prepare(strand&) sets the strand up
+// before anything is connected (capped, or told to report failures).
+template <class Env, class S, class Use, class Prepare>
+void run_slice_in(S&& s, Use use, Prepare prepare) {
     alignas(std::max_align_t) std::byte stack[4096];
     strand                              sp(stack, sizeof stack);
-    using Sigs = completions_of_t<S, root_env>;
+    prepare(sp);
+    using Sigs = completions_of_t<S, Env>;
     slice_root_state<Sigs> st(&sp);
     {
-        auto op = th::connect(std::forward<S>(s), slice_root_rcvr<Sigs>(&st));
+        auto op = th::connect(std::forward<S>(s), slice_root_rcvr<Sigs, Env>(&st));
         th::run(th::start(op));
         g_loop.drain();
     }
     use(st);
+}
+template <class S, class Use>
+TH_INLINE void run_slice(S&& s, Use use) {
+    run_slice_in<root_env>(std::forward<S>(s), use, [](strand&) {});
 }
 
 } // namespace kv

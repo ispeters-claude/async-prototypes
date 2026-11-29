@@ -24,6 +24,11 @@ inline std::string text(const str& s) {
 // Turn whatever completion arrived at a root into a string.
 template <class State>
 std::string outcome(State& st) {
+    if constexpr (requires { st.abandoned; }) {
+        if (st.abandoned) {
+            return "abandoned";
+        }
+    }
     std::string r = "(nothing)";
     using list    = typename State::list;
     for_each_index<size_of<list>>([&]<std::size_t I>() {
@@ -54,6 +59,8 @@ std::string outcome(State& st) {
             } catch (...) {
                 r = "error:exception";
             }
+        } else if constexpr (same_as<Sig, set_error_t(th::stack_exhaustion)>) {
+            r = "error:stack_exhaustion";
         } else if constexpr (same_as<Sig, set_stopped_t()>) {
             r = "stopped";
         } else {
@@ -89,6 +96,7 @@ struct world {
     generic_src              generic;
     std::vector<pass_store*> chain_deferred;
     std::vector<pass_store*> chain_deep; // 40 layers: more than the root's 4 KiB of strand
+    eager_pass               eager1{&mem}, eager2{&eager1}, eager3{&eager2};
 
     yard::mem_store  ymem, ymem_b;
     yard::cache      ywarm{&ymem}, ycold{&ymem, false};
@@ -144,7 +152,7 @@ struct world {
 
 // A static middle above an erased call: upon_error composed with the caller.
 inline auto or_else(world& w, const char* key) {
-#if defined(SLICE_OVERFLOW_SLOT) || defined(SLICE_PUSH_THROWS)
+#if defined(SLICE_OVERFLOW_SLOT) || defined(SLICE_PUSH_THROWS) || defined(SLICE_PUSH_RETURNS)
     // upon_error's function is offered every error the call declares.
     return upon_error(w.mem.fetch(str(key)), [](auto) noexcept { return str("fallback"); });
 #else
@@ -185,6 +193,9 @@ inline auto or_else(world& w, const char* key) {
     X(pass8_get,          "value-one",       A, w.chain[7]->get(str("k1"))) \
     X(pass4_deferred,     "value-one",       A, w.chain_deferred[3]->fetch(str("k1"))) \
     X(pass40_value,       "value-one",       A, w.chain_deep[39]->fetch(str("k1"))) \
+    /* three layers that return their callee's function */ \
+    X(eager3_value,       "value-one",       A, w.eager3.fetch(str("k1"))) \
+    X(eager3_error,       "error:not_found", A, w.eager3.fetch(str("k9"))) \
     /* five completions, through two layers */ \
     X(five_value,         "value-five",      A, w.five2.fetch(str("k1"))) \
     X(five_not_found,     "error:not_found", A, w.five2.fetch(str("k9"))) \

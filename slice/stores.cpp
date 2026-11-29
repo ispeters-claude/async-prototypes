@@ -19,7 +19,7 @@ TH_INLINE body_sender<Body, Sigs, Args...> body(Args... args) noexcept {
 #ifdef SLICE_DIRECT_ENTRY
     #define KV_ENTRY(Class, name, Fn, params, fwd, ...)                                      \
         KV_ENTRY_DECL(Class::name, Fn) {                                                     \
-            return Fn::gen_t<Class, decltype(__VA_ARGS__)>::run_entry(this, args,            \
+            return Fn::gen_t<Class, decltype(__VA_ARGS__)>::submit(this, args,               \
                                                                       k SLICE_OUT_ARG, sp);  \
         }
 #else
@@ -48,6 +48,15 @@ KV_ENTRY(pass_store, get, get_fn, (KV_PARAM(str) key), (std::move(key)), [](cons
 KV_ENTRY(pass_store, fetch, fetch_fn, (KV_PARAM(str) key), (std::move(key)), [](const pass_store& self, str& key) noexcept {
         ++self.calls;
         return body<pass_fetch_op, fetch_sigs>(self.inner, &key);
+    })
+
+KV_ENTRY(eager_pass, get, get_fn, (KV_PARAM(str) key), (std::move(key)), [](const eager_pass& self, str& key) noexcept {
+        ++self.calls;
+        return self.inner->get(std::move(key));
+    })
+KV_ENTRY(eager_pass, fetch, fetch_fn, (KV_PARAM(str) key), (std::move(key)), [](const eager_pass& self, str& key) noexcept {
+        ++self.calls;
+        return self.inner->fetch(std::move(key));
     })
 
 KV_ENTRY(two_tier, get, get_fn, (KV_PARAM(str) key), (std::move(key)), [](const two_tier& self, str& key) noexcept {

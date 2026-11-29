@@ -190,11 +190,26 @@ class operation_handle<R, Op> {
         return R(R::parent_of(child));
     }
 
+    // The slice's abandon (function.hpp): unwind this receiver's operation
+    // and carry on to its caller's. R::abandon_for(op) does it; a receiver
+    // without one can't be abandoned, and ends the program.
+    TH_INLINE erased_handle abandon() const noexcept {
+        return {&abandon_thunk, static_cast<void*>(op_)};
+    }
+
     friend bool operator==(const operation_handle&, const operation_handle&) = default;
 
   private:
     template <class...>
     friend class operation_handle;
+
+    static erased_handle abandon_thunk(void* op) noexcept {
+        if constexpr (requires(Op& o) { R::abandon_for(o); }) {
+            return settle(R::abandon_for(*static_cast<Op*>(op)));
+        } else {
+            std::terminate();
+        }
+    }
 
     // The one place the pointer goes back to Op*.
     template <class Sig>
@@ -658,6 +673,7 @@ class inlined_receiver {
     {
         return get().get_env();
     }
+    TH_INLINE erased_handle abandon() const noexcept { return get().abandon(); }
 
   private:
     TH_INLINE Self* self() const noexcept {

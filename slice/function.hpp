@@ -81,6 +81,12 @@ inline constexpr bool dest_by_function =
 // ---- The ABI: the record, its table, the entry points ----------------------
 struct fn_table_base {
     inplace_stop_token (*stop_token)(void*) noexcept;
+#ifdef SLICE_PUSH_ABANDON
+    // The call can't go on (a frame couldn't be allocated): release what
+    // the caller holds for it, and return its own caller's abandon. It's no
+    // completion, so no signature declares it and no algorithm sees it.
+    erased_handle (*abandon)(void*) noexcept;
+#endif
 };
 template <std::size_t N>
 struct fn_table : fn_table_base {
@@ -112,11 +118,28 @@ struct fn_record {
     #define SLICE_OUT_ARG
 #endif
 
+// SLICE_ALLOC_CONNECT: the frame is allocated in connect, as P4223R2's
+// `function` allocates it, so the entry is in two parts. prepare pushes the
+// callee's whole operation and connects it, and start starts it. With 1,
+// prepare throws what a push throws; with 2, it's noexcept and returns null,
+// and the caller's start completes with the failure.
+#if defined(SLICE_ALLOC_CONNECT) && SLICE_ALLOC_CONNECT == 1
+    #define SLICE_CONNECT_NOEXCEPT
+#else
+    #define SLICE_CONNECT_NOEXCEPT noexcept
+#endif
+
 template <std::size_t N, class... Args>
 struct fn_entry {
     using args_t = std::tuple<Args...>;
+#ifdef SLICE_ALLOC_CONNECT
+    void* (*prepare)(const void* obj, args_t* args, fn_record<N>* k,
+                     strand* sp) SLICE_CONNECT_NOEXCEPT;
+    erased_handle (*start)(void* op) noexcept;
+#else
     erased_handle (*submit)(const void* obj, args_t* args, fn_record<N>* k SLICE_OUT_PARAM,
                             strand* sp) noexcept;
+#endif
 };
 
 // ---- The callee's side ------------------------------------------------------
@@ -126,7 +149,13 @@ struct fn_env {
     TH_INLINE inplace_stop_token query(get_stop_token_t) const noexcept {
         return (*k)->stop_token(const_cast<const fn_table_base**>(k));
     }
+#ifdef SLICE_PUSH_POLICY
+    // Behind the erasure the callee can't see which kind of allocator its
+    // caller's environment offered, so it's compiled for one that reports.
+    TH_INLINE reporting query(get_frame_allocator_t) const noexcept { return {sp}; }
+#else
     TH_INLINE strand* query(get_frame_allocator_t) const noexcept { return sp; }
+#endif
 };
 
 // What the callee is connected to: the caller's record, the strand, and in
@@ -162,7 +191,60 @@ struct fn_receiver {
         static_assert(i < n, "the callee completes with a signature its function doesn't declare");
         return {k->tbl()->resume[i], k}; // returned, not called
     }
+#ifdef SLICE_PUSH_ABANDON
+    TH_INLINE erased_handle abandon() const noexcept { return {k->table->abandon, k}; }
+#endif
 };
+
+// ---- A frame allocation that fails -----------------------------------------
+// Where a failed push is a completion, every `function` also completes with
+// it: set_error(exception_ptr) or, where it's reported by type,
+// set_error(stack_exhaustion). So the completions on the wire are the
+// declared ones and, where needed, that one more.
+#if defined(SLICE_PUSH_FAILURE_TYPED) || defined(SLICE_PUSH_RETURNS)
+using push_failure_sig = set_error_t(stack_exhaustion);
+#else
+using push_failure_sig = set_error_t(std::exception_ptr);
+#endif
+
+template <class Sigs, bool Add = push_can_fail>
+struct wire_sigs {
+    using type = Sigs;
+};
+template <class... S>
+    requires(!(std::same_as<S, push_failure_sig> || ...))
+struct wire_sigs<completion_signatures<S...>, true> {
+    using type = completion_signatures<S..., push_failure_sig>;
+};
+template <class Sigs>
+using wire_sigs_t = typename wire_sigs<Sigs>::type;
+
+// SLICE_WITH_FRAME(rcvr, T, p, { ... }) pushes storage for a T on rcvr's
+// strand and runs the block with p pointing at it; the block returns the
+// handle to run next. Where a push returns null on failure, the failure is
+// completed instead, to the receiver the frame was for. (A macro, so that
+// the builds in which a push can't return null keep the code they had.)
+#ifdef SLICE_PUSH_RETURNS
+template <class R, class Then>
+TH_INLINE auto with_frame(R& rcvr, std::size_t size, std::size_t align, Then then) noexcept {
+    void* p = frame_allocator_of(rcvr)->push(size, align);
+    return either(
+        p != nullptr,
+        [&] { return then(p); },
+        [&] {
+            ::new (destination_of<R, push_failure_sig>(rcvr)) stack_exhaustion{};
+            return later<push_failure_sig>(rcvr);
+        });
+}
+    #define SLICE_WITH_FRAME(rcvr, T, p, ...) \
+        return with_frame(rcvr, sizeof(T), alignof(T), [&](void* p) __VA_ARGS__)
+#else
+    #define SLICE_WITH_FRAME(rcvr, T, p, ...)                              \
+        do {                                                               \
+            void* p = frame_allocator_of(rcvr)->push(sizeof(T), alignof(T)); \
+            __VA_ARGS__                                                    \
+        } while (false)
+#endif
 
 // An operation whose state is dead whenever it can be destroyed: by the time
 // it completes it has destroyed everything it owns, and before it starts it
@@ -222,12 +304,17 @@ struct owned_op {
             std::destroy_at(&self);
             return later<Sig>(r);
         }
+        TH_INLINE static erased_handle abandon_for(owned_op& self) noexcept {
+            R r = std::move(self.rcvr);
+            std::destroy_at(&self);
+            return r.abandon();
+        }
     };
 
     [[no_unique_address]] receiver_member_t<R, owned_op> rcvr;
     connect_result_t<Child, rcvr_t> child;
 
-    owned_op(Child&& c, R r) noexcept
+    owned_op(Child&& c, R r) SLICE_CONNECT_NOEXCEPT
         : rcvr(std::move(r)), child(th::connect(std::move(c), rcvr_t(this))) {}
     owned_op(owned_op&&) = delete;
 };
@@ -238,39 +325,51 @@ TH_INLINE auto submit(S&& sndr, R rcvr) SLICE_PUSH_NOEXCEPT {
     if constexpr (requires { std::forward<S>(sndr).submit(std::move(rcvr)); }) {
         return std::forward<S>(sndr).submit(std::move(rcvr));
     } else {
-        strand* sp = frame_allocator_of(rcvr);
         using op_t = connect_result_t<S, R>;
         if constexpr (std::is_trivially_destructible_v<op_t> || dead_at_completion<op_t>) {
-            auto* op = ::new (sp->push(sizeof(op_t), alignof(op_t)))
-                op_t(th::connect(std::forward<S>(sndr), std::move(rcvr)));
-            return th::start(*op);
+            SLICE_WITH_FRAME(rcvr, op_t, p, {
+                auto* op = ::new (p) op_t(th::connect(std::forward<S>(sndr), std::move(rcvr)));
+                return th::start(*op);
+            });
         } else {
             using own_t = owned_op<std::decay_t<S>, R>;
-            auto* own   = ::new (sp->push(sizeof(own_t), alignof(own_t)))
-                own_t(std::forward<S>(sndr), std::move(rcvr));
-            return th::start(own->child);
+            SLICE_WITH_FRAME(rcvr, own_t, p, {
+                auto* own = ::new (p) own_t(std::forward<S>(sndr), std::move(rcvr));
+                return th::start(own->child);
+            });
         }
     }
 }
 
-// ---- A frame allocation that fails -----------------------------------------
-// Where the frame allocator's push can fail, every `function` also completes
-// with set_error(exception_ptr): the callee's entry point catches what a push
-// threw and completes the caller's record with it. So the completions on the
-// wire are the declared ones and, where needed, that one more.
-using push_failure_sig = set_error_t(std::exception_ptr);
-
-template <class Sigs, bool Add = push_can_fail>
-struct wire_sigs {
-    using type = Sigs;
-};
-template <class... S>
-    requires(!(std::same_as<S, push_failure_sig> || ...))
-struct wire_sigs<completion_signatures<S...>, true> {
-    using type = completion_signatures<S..., push_failure_sig>;
-};
-template <class Sigs>
-using wire_sigs_t = typename wire_sigs<Sigs>::type;
+// ---- prepare: connect, with the whole operation on the strand ---------------
+// For SLICE_ALLOC_CONNECT. A sender may do it itself (prepare(rcvr), as a
+// hand-lowered body does); otherwise its operation is pushed, inside the
+// destroying wrapper if it isn't dead at completion.
+template <class S, class R>
+auto prepare(S&& sndr, R rcvr) {
+    if constexpr (requires { std::forward<S>(sndr).prepare(std::move(rcvr)); }) {
+        return std::forward<S>(sndr).prepare(std::move(rcvr));
+    } else {
+        strand* sp = frame_allocator_of(rcvr);
+        using op_t = connect_result_t<S, R>;
+        if constexpr (std::is_trivially_destructible_v<op_t> || dead_at_completion<op_t>) {
+            return ::new (sp->push(sizeof(op_t), alignof(op_t)))
+                op_t(th::connect(std::forward<S>(sndr), std::move(rcvr)));
+        } else {
+            using own_t = owned_op<std::decay_t<S>, R>;
+            return ::new (sp->push(sizeof(own_t), alignof(own_t)))
+                own_t(std::forward<S>(sndr), std::move(rcvr));
+        }
+    }
+}
+template <class Child, class R>
+TH_INLINE auto start_prepared(owned_op<Child, R>* own) noexcept {
+    return th::start(own->child);
+}
+template <class Op>
+TH_INLINE auto start_prepared(Op* op) noexcept {
+    return th::start(*op);
+}
 
 // The entry point for one factory, generated from its type.
 template <class Sigs, class Obj, class Factory, class... Args>
@@ -286,20 +385,19 @@ struct fn_gen {
     static_assert(sigs_within<Sigs, completions_of_t<sndr_t, fn_env>>,
                   "the factory's sender completes in a way the function doesn't declare");
 
+    // With the direct entry this is the body of the interface's virtual
+    // function, so it's inlined there.
+#ifdef SLICE_DIRECT_ENTRY
+    TH_INLINE
+#endif
     static erased_handle submit(const void* obj, args_t* args, fn_record<n>* k SLICE_OUT_PARAM,
                                 strand* sp) noexcept {
-        return run_entry(obj, args, k SLICE_OUT_ARG, sp);
-    }
-    // The entry point's code, for a caller that is itself the entry point
-    // (the direct entry's virtual function).
-    TH_INLINE static erased_handle run_entry(const void* obj, args_t* args,
-                                             fn_record<n>* k SLICE_OUT_PARAM, strand* sp) noexcept {
         // Expanded in place, not through std::apply: see body_sender::submit.
         auto run = [&]<std::size_t... I>(std::index_sequence<I...>) __attribute__((always_inline)) {
             return settle(th::submit(Factory{}(*static_cast<const Obj*>(obj), std::get<I>(*args)...),
                                      rcvr_t{k SLICE_OUT_ARG, sp}));
         };
-        if constexpr (push_can_fail) {
+        if constexpr (push_throws) {
             // Only a push throws, and it throws before the frame it was for
             // exists, so there's nothing of this call's to destroy: the
             // arguments are still the caller's, and the caller pops the
@@ -308,16 +406,50 @@ struct fn_gen {
                 return run(std::index_sequence_for<Args...>());
             } catch (...) {
                 rcvr_t r{k SLICE_OUT_ARG, sp};
+#if defined(SLICE_PUSH_ABANDON)
+                sp->abandoned = std::current_exception();
+                return r.abandon();
+#else
+    #if defined(SLICE_PUSH_FAILURE_TYPED)
+                ::new (r.template destination<push_failure_sig>()) stack_exhaustion{};
+    #else
                 ::new (r.template destination<push_failure_sig>())
                     std::exception_ptr(std::current_exception());
+    #endif
                 return r.template complete<push_failure_sig>();
+#endif
             }
         } else {
             return run(std::index_sequence_for<Args...>());
         }
     }
 
+#ifdef SLICE_ALLOC_CONNECT
+    using prepared_t = decltype(th::prepare(std::declval<sndr_t>(), std::declval<rcvr_t>()));
+    static void* prepare(const void* obj, args_t* args, fn_record<n>* k,
+                         strand* sp) SLICE_CONNECT_NOEXCEPT {
+        auto run = [&]<std::size_t... I>(std::index_sequence<I...>) __attribute__((always_inline)) {
+            return th::prepare(Factory{}(*static_cast<const Obj*>(obj), std::get<I>(*args)...),
+                               rcvr_t{k, sp});
+        };
+    #if SLICE_ALLOC_CONNECT == 2
+        try {
+            return run(std::index_sequence_for<Args...>());
+        } catch (...) {
+            sp->pending = std::current_exception();
+            return nullptr;
+        }
+    #else
+        return run(std::index_sequence_for<Args...>());
+    #endif
+    }
+    static erased_handle start(void* op) noexcept {
+        return settle(start_prepared(static_cast<prepared_t>(op)));
+    }
+    static constexpr fn_entry<n, Args...> entry{&prepare, &start};
+#else
     static constexpr fn_entry<n, Args...> entry{&submit};
+#endif
 };
 
 // ---- The caller's side -----------------------------------------------------
@@ -349,22 +481,27 @@ class function {
 
     function(function&&) = default;
 
-    // Every environment has the one frame allocator type here, so the
-    // answer doesn't vary with Env; with more than one it would.
+    // The declared completions and, if the environment's frame allocator
+    // reports a failed push, the failure's.
+    using declared_t = Sigs;
     template <class Env>
     static consteval auto get_completion_signatures() {
-        return wire_t();
+        if constexpr (allocator_reports<Env>) {
+            return wire_t();
+        } else {
+            return Sigs();
+        }
     }
 
     // Connecting an lvalue borrows the function, and with it the curried
     // arguments; the caller keeps it until the operation has completed.
     template <class R>
-    fn_op<function, R, false> connect(R rcvr) & noexcept {
+    fn_op<function, R, false> connect(R rcvr) & SLICE_CONNECT_NOEXCEPT {
         return {*this, std::move(rcvr)};
     }
     // Connecting an rvalue moves it into the operation.
     template <class R>
-    fn_op<function, R, true> connect(R rcvr) && noexcept {
+    fn_op<function, R, true> connect(R rcvr) && SLICE_CONNECT_NOEXCEPT {
         return {std::move(*this), std::move(rcvr)};
     }
 
@@ -372,9 +509,16 @@ class function {
     template <class, class, bool>
     friend struct fn_op;
 
+#ifdef SLICE_ALLOC_CONNECT
+    void* prepare_to(fn_record<n>* k, strand* sp) SLICE_CONNECT_NOEXCEPT {
+        return entry_->prepare(obj_, &args_, k, sp);
+    }
+    erased_handle start_op(void* op) noexcept { return entry_->start(op); }
+#else
     TH_INLINE erased_handle submit_to(fn_record<n>* k SLICE_OUT_PARAM, strand* sp) noexcept {
         return entry_->submit(obj_, &args_, k SLICE_OUT_ARG, sp);
     }
+#endif
 
     const entry_t*      entry_;
     const void*         obj_;
@@ -391,6 +535,9 @@ class function {
 // call is `function`'s.
 template <class Sigs, class Tag, class... Args>
 class direct_function {
+#ifdef SLICE_ALLOC_CONNECT
+    static_assert(false, "SLICE_ALLOC_CONNECT isn't built for the direct entry");
+#endif
   public:
     using wire_t                   = wire_sigs_t<Sigs>;
     using list                     = as_list_t<wire_t>;
@@ -405,9 +552,16 @@ class direct_function {
         : obj_(obj), args_(std::move(args)...) {}
     direct_function(direct_function&&) = default;
 
+    // The declared completions and, if the environment's frame allocator
+    // reports a failed push, the failure's.
+    using declared_t = Sigs;
     template <class Env>
     static consteval auto get_completion_signatures() {
-        return wire_t();
+        if constexpr (allocator_reports<Env>) {
+            return wire_t();
+        } else {
+            return Sigs();
+        }
     }
     template <class R>
     fn_op<direct_function, R, false> connect(R rcvr) & noexcept {
@@ -455,16 +609,59 @@ struct fn_op : fn_record<Fn::n> {
     }
     strand* sp() noexcept { return frame_allocator_of(rcvr); }
 
+#ifdef SLICE_ALLOC_CONNECT
+    // The callee's whole operation is pushed here, in connect.
+    void* op_ = nullptr;
+    template <class F>
+    fn_op(F&& f_, R r) SLICE_CONNECT_NOEXCEPT : record_t(&table),
+                                                fn(hold(f_)),
+                                                rcvr(std::move(r)) {
+        static_assert(SLICE_DEST == SLICE_DEST_CHAIN);
+        strand* s = sp();
+        mark      = s->top();
+    #if SLICE_ALLOC_CONNECT == 1
+        try {
+            op_ = f().prepare_to(this, s);
+        } catch (...) {
+            s->pop_to(mark); // what the callee had pushed before it failed
+            throw;
+        }
+    #else
+        op_ = f().prepare_to(this, s);
+    #endif
+    }
+    fn_op(fn_op&&) = delete;
+
+    erased_handle start() & noexcept {
+    #ifdef SLICE_COUNT
+        ++g_starts;
+    #endif
+    #if SLICE_ALLOC_CONNECT == 2
+        if (op_ == nullptr) {
+            strand* s = sp();
+            s->pop_to(mark);
+            ::new (destination_of<R, push_failure_sig>(rcvr))
+                std::exception_ptr(std::move(s->pending));
+            return settle(rcvr.template complete<push_failure_sig>());
+        }
+    #endif
+        return f().start_op(op_);
+    }
+#else
     template <class F>
     fn_op(F&& f_, R r) noexcept : record_t(&table), fn(hold(f_)), rcvr(std::move(r)) {}
     fn_op(fn_op&&) = delete;
 
     TH_INLINE erased_handle start() & noexcept {
+    #ifdef SLICE_COUNT
+        ++g_starts;
+    #endif
         resolve();
         strand* s = sp();
         mark      = s->top();
         return f().submit_to(this SLICE_OUT_ARG_OP, s);
     }
+#endif
 
   private:
     template <class F>
@@ -482,7 +679,7 @@ struct fn_op : fn_record<Fn::n> {
 #if SLICE_DEST != SLICE_DEST_CHAIN
         for_each_index<n>([&]<std::size_t I>() {
             using Sig = nth_t<I, list>;
-            if constexpr (has_payload<Sig>) {
+            if constexpr (has_payload<Sig> && offered<Sig>) {
     #if SLICE_DEST == SLICE_DEST_ONCE
                 saved[I] = destination_of<R, Sig>(rcvr);
     #elif SLICE_DEST == SLICE_DEST_RECORD
@@ -519,17 +716,40 @@ struct fn_op : fn_record<Fn::n> {
             return get_stop_token(th::get_env(self_of(k)->rcvr));
         }
     }
+    // The completions this receiver is offered: all of the wire's, except
+    // that where the caller chooses the policy (SLICE_PUSH_POLICY) a receiver
+    // whose frame allocator doesn't report isn't offered the failure's. The
+    // wire still has its slot, which is then never reached.
+    template <class Sig>
+    static constexpr bool offered =
+        !std::same_as<Sig, push_failure_sig> || allocator_reports<env_of_t<R>>
+        || index_in<Sig, as_list_t<typename Fn::declared_t>> < size_of<as_list_t<typename Fn::declared_t>>;
+    static erased_handle not_offered(void*) noexcept { std::terminate(); }
+#ifdef SLICE_PUSH_ABANDON
+    static erased_handle abandon(void* k) noexcept {
+        fn_op* self = self_of(k);
+        self->sp()->pop_to(self->mark);
+        return self->rcvr.abandon();
+    }
+#endif
     static constexpr fn_table<n> make_table() {
         fn_table<n> t{};
         t.stop_token = &stop_token_of;
-        for_each_index<n>([&]<std::size_t I>() {
-            using Sig   = nth_t<I, list>;
-            t.resume[I] = &resume<Sig>;
-#if SLICE_DEST == SLICE_DEST_CHAIN || SLICE_DEST == SLICE_DEST_ONCE
-            if constexpr (has_payload<Sig>) {
-                t.destination[I] = &dest<Sig>;
-            }
+#ifdef SLICE_PUSH_ABANDON
+        t.abandon = &abandon;
 #endif
+        for_each_index<n>([&]<std::size_t I>() {
+            using Sig = nth_t<I, list>;
+            if constexpr (offered<Sig>) {
+                t.resume[I] = &resume<Sig>;
+#if SLICE_DEST == SLICE_DEST_CHAIN || SLICE_DEST == SLICE_DEST_ONCE
+                if constexpr (has_payload<Sig>) {
+                    t.destination[I] = &dest<Sig>;
+                }
+#endif
+            } else {
+                t.resume[I] = &not_offered;
+            }
         });
         return t;
     }
@@ -568,6 +788,9 @@ struct erase_handles_op {
         template <class Sig>
         TH_INLINE static erased_handle resume(erase_handles_op& self) noexcept {
             return erased_handle(later<Sig>(self.rcvr));
+        }
+        TH_INLINE static erased_handle abandon_for(erase_handles_op& self) noexcept {
+            return self.rcvr.abandon();
         }
     };
 

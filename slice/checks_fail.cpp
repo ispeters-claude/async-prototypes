@@ -20,7 +20,7 @@ long calls_in(const world& w) {
     for (auto* p : w.chain_deferred) {
         n += p->calls;
     }
-    return n;
+    return n + w.eager1.calls + w.eager2.calls + w.eager3.calls;
 }
 
 template <class Sig>
@@ -51,8 +51,22 @@ void probe(const char* name, world& w, Make make) {
         long before        = calls_in(w);
         th::g_pushes       = 0;
         th::g_fail_push_at = n;
+        th::g_starts       = 0;
         std::string r;
+#ifdef SLICE_PUSH_POLICY
+        // The caller chooses: this root's frame allocator reports.
+        run_slice_in<reporting_root_env>(
+            make(), [&](auto& st) { r = any_outcome(st); },
+            [](th::strand& sp) { sp.report_failures(); });
+#elif defined(SLICE_ALLOC_CONNECT) && SLICE_ALLOC_CONNECT == 1
+        try {
+            run_slice(make(), [&](auto& st) { r = any_outcome(st); });
+        } catch (const std::bad_alloc&) {
+            r = "bad_alloc thrown from the root's connect";
+        }
+#else
         run_slice(make(), [&](auto& st) { r = any_outcome(st); });
+#endif
         bool hit           = th::g_pushes >= n;
         th::g_fail_push_at = 0;
         if (th::g_frame_bytes != 0) {
@@ -65,11 +79,19 @@ void probe(const char* name, world& w, Make make) {
                         calls_in(w) - before);
             break;
         }
-        if (r != "error:bad_alloc") {
+#if defined(SLICE_PUSH_ABANDON)
+        const char* expected = "abandoned";
+#elif defined(SLICE_PUSH_FAILURE_TYPED) || defined(SLICE_PUSH_RETURNS)
+        const char* expected = "error:stack_exhaustion";
+#else
+        const char* expected = "error:bad_alloc";
+#endif
+        if (r != expected && r != "bad_alloc thrown from the root's connect") {
             std::printf("FAIL: push %ld failed and the call completed with %s\n", n, r.c_str());
             ++failed;
         }
-        std::printf("  push %ld fails: %s; %ld layers had run\n", n, r.c_str(), calls_in(w) - before);
+        std::printf("  push %ld fails: %s; %ld layers' own code had run, %ld functions started\n", n,
+                    r.c_str(), calls_in(w) - before, th::g_starts);
     }
 }
 
@@ -77,7 +99,7 @@ void probe(const char* name, world& w, Make make) {
 
 int main() {
     world w;
-    std::printf("a failed push, reported as set_error(exception_ptr)\n");
+    std::printf("each of a call's pushes failing in turn\n");
 #define PROBE(expr) probe(#expr, w, [&] { return expr; })
     PROBE(w.chain[2]->fetch(str("k1")));
     PROBE(w.chain_deferred[2]->fetch(str("k1")));
@@ -86,7 +108,13 @@ int main() {
     PROBE(w.tier.fetch(str("k2")));
     PROBE(w.tier_deferred.fetch(str("k2")));
     PROBE(w.dflt.get_or(str("k9"), str("fallback")));
+    PROBE(w.eager3.fetch(str("k1")));
+#if !defined(SLICE_PUSH_ABANDON) && !defined(SLICE_ALLOC_CONNECT)
+    // when_all has no abandon: its other children would have to finish first.
+    // And with frames allocated in connect its children's frames are all
+    // pushed before any starts, so the first to complete would pop the rest.
     PROBE(when_all(w.chain[0]->fetch(str("k1")), w.chain[1]->fetch(str("k1"))));
+#endif
 #undef PROBE
     std::printf(failed ? "%d FAILED\n" : "all pass\n", failed);
     return failed ? 1 : 0;

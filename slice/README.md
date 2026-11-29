@@ -48,7 +48,7 @@ Ian's rulings, 2026-11-28.
 | # | Question | Status | Answer | Evidence |
 |---|---|---|---|---|
 | 1 | Does the design work end to end? | Answered | Yes, on one strand, with hand-lowered bodies. Results never move across a `function`, an immovable value through a filtering middle included. No heap use while the frames fit the strand's first slab. | 1, 2, 4 |
-| 3 | Is the frame allocated in `connect` or in `start` (W-161)? | Half answered. Ian: allocating in `start` seems important, but the argument for it isn't ready while 22 is open | `start`, on cost, and callee-pushed frames need it. Whether an allocation failure may become a completion isn't tested here. What today's `function` and `task` do with one is observed: it depends on how the callee is written. Built: a failed push reported as `set_error(exception_ptr)`, which costs a call that doesn't fail 0 to 4 instructions a layer and 14% to 17% of the stores' code, about what exceptions cost synchronous code. The layers above the failure have run by then. | 10, 13, 33, 38 to 44; R2, R9 |
+| 3 | Is the frame allocated in `connect` or in `start` (W-161)? | Evidence in hand; Ian: allocating in `start` seems important, but the argument isn't ready while 22 is open | `start`, on cost, and callee-pushed frames need it. All three cells are built: allocated at `start` and reported as a completion, in `connect` and thrown, in `connect` and kept for `start`. For a direct-style body they differ only in how the outermost call's own frame fails, because a body connects its callee while it runs. They differ at every depth only for a chain of functions that return their callee's `function`. Allocating in `connect` costs 30 to 34 instructions and an indirect branch more a layer, and about twice the code. | 10, 13, 33, 38 to 44, 55 to 57; R2, R9, R11 |
 | 5 | Does a firewall that erases only handles contain VARIANT's build time? | Answered | Yes, for one indirect branch per crossing. | 19, 20 |
 | 6 | What does a call cost against the synchronous call? | Answered: not parity | 1.7 to 2.7 times the instructions (GCC). Per erased layer, 164 to 168 instructions and 4 indirect branches against 59 and 1. | 16, 17, 24; R3 |
 | 7 | What does a call cost against C++26 (P4223R2's `function`, `task`)? | Answered | Per erased layer, a third to a sixth of the instructions with GCC (168 against `task`'s 526 to 586 and `function`'s 538 to 940, of which the heap is 195 and the allocator's erasure 188), and between a quarter and somewhat over a half with Clang (208 against 364 to 474 and 470 to 841). A typed error costs a `task` layer about 16,000. Results move twice per layer there and never here. The baselines' bodies are compiled, the slice's lowered by hand. | 27 to 32; R7 |
@@ -78,7 +78,7 @@ Most important first.
 |---|---|---|
 | 20 | Where do the other ~80 instructions and 3 indirect branches per erased layer go, and which can be removed? | Broken down (GCC): of a layer's 109 extra instructions, 31 are the argument, 24 the protocol's own steps, 23 the async stack's push and pop, 13 the entries of three more functions, 10 liveness flags and 8 construction (34 to 37). Removed, by three switches: the flags, the argument's second move and the descriptor's `submit`, which leave 111 instructions and 3 indirect branches a layer with GCC, 103 with receivers inlined, against the synchronous 59 and 1 (46 to 50). Not tried: the async stack's 23 and the protocol's 24, and whether the last two extra indirect branches can go (R8, R10). |
 | 21 | Does the async stack belong in the erased receiver, or behind the record? | R6. Ian leans to behind the record, so that every receiver is exactly one pointer. |
-| 22 | How should a failed push be reported? | Built: `push` throws `bad_alloc`, reported as `set_error(exception_ptr)` (41 to 44). Not built: one fixed "abandon" entry in every record, with a resume function shared by frames whose cleanup is trivial; a known error type such as `stack_exhaustion` (perhaps derived from `bad_alloc`) reported as `set_error(stack_exhaustion)`; a `push` that reports other than by throwing; a new kind of completion (`set_fatal(reason)`) that `upon_error` and the like don't see. |
+| 22 | How should a failed push be reported, and who chooses? | Built, all passing the same probe: `set_error(exception_ptr)` from a throwing `push`; `set_error(stack_exhaustion)` from a throwing `push` (saves nothing); the same from a `push` that returns null (least code, 2 more instructions a layer); `abandon`, a fixed entry in every record that no algorithm sees, which is the mechanism a `set_fatal` would need (no code saved as built). The caller's choice is built: completions computed from the environment's frame allocator (51 to 54, 58). Not built: an `abandon` function shared by frames with trivial clean-up; `abandon` through `when_all`; a `function` that names its allocator; `write_env`. Open: which of these to propose. |
 | 23 | Must a receiver that crosses the erasure fit in two registers? | An inference from one stall in Clang's code, which wasn't counted directly (15; R4). |
 | 24 | How would an implementation inline receivers without undefined behaviour? | `container_of` here is formally undefined ("Receivers"). If it can't be resolved, inlining stays as it is in C++26: permitted, not required (Ian). |
 | 25 | What do inlined receivers do for long statically composed chains, and to build time? | The bench's only such chain has two levels (25). |
@@ -1047,6 +1047,117 @@ ends the program.
     - Not explained: Clang's layer, which is broken down by function
       only (37).
 
+### Other ways to report it, where it's allocated, and who chooses
+
+Builds that each change one thing about `SLICE_PUSH_THROWS`:
+
+| Build | What changes |
+|---|---|
+| `SLICE_PUSH_FAILURE_TYPED` (with `SLICE_PUSH_THROWS`) | `push` throws, and the failure is reported as `set_error(stack_exhaustion)`, a type derived from `bad_alloc` |
+| `SLICE_PUSH_RETURNS` | `push` is `noexcept` and returns null; the code that asked for the frame completes with `set_error(stack_exhaustion)`. No exception anywhere |
+| `SLICE_PUSH_ABANDON` | `push` throws, and the failure is no completion. Every record's table has one more entry, `abandon`, which releases what that caller holds for the call and returns its own caller's `abandon`, up to the root. No signature declares it, and no algorithm sees it |
+| `SLICE_PUSH_POLICY` (with `SLICE_PUSH_THROWS`) | The caller chooses. A strand ends the program on a failed push unless its owner told it to report, and an environment says which it offers by its frame allocator's type |
+| `SLICE_ALLOC_CONNECT=1` (with `SLICE_PUSH_THROWS`) | Frames are allocated in `connect`, and a failure is thrown from it, as with P4223R2's `function` |
+| `SLICE_ALLOC_CONNECT=2` (with `SLICE_PUSH_THROWS`) | Frames are allocated in a `noexcept` `connect`, which keeps a failure for `start` to report as a completion |
+
+What being ready costs when nothing fails. Instructions/indirect branches
+per erased layer, and the stores' object code (`size`'s text and data,
+with the yardstick left out) over the default build's 32.7 KB with GCC
+and 27.1 KB with Clang. The stores include a layer added with these
+builds (`eager_pass`), so the base isn't 38's and 44's:
+
+| Build | Layer, GCC | Layer, Clang | Code, GCC | Code, Clang |
+|---|---|---|---|---|
+| Default: a failed push ends the program | 168/4 | 208/6 | | |
+| An unused completion slot (38) | 168/4 | 208/6 | +8.4% | +8.4% |
+| `SLICE_PUSH_THROWS` | 172/4 | 208/6 | +18.0% | +14.3% |
+| … reported as `stack_exhaustion` | 172/4 | 208/6 | +18.5% | +15.0% |
+| … with the caller choosing | 172/4 | 208/6 | +18.4% | +14.3% |
+| `SLICE_PUSH_RETURNS` | 174/4 | 210/6 | +13.0% | +13.6% |
+| `SLICE_PUSH_ABANDON` | 172/4 | 210/6 | +18.8% | +17.4% |
+| Allocated in `connect`, thrown | 202/5 | 236/7 | +27.6% | +28.9% |
+| Allocated in `connect`, kept for `start` | 206/5 | 228/7 | +35.6% | +35.0% |
+
+51. **Every way of reporting passes `checks_fail`:** each failing push
+    reaches the root as the build's kind of failure, and the async stack
+    is left empty, with receivers stored and inlined. With `abandon` the
+    `when_all` call isn't probed: `when_all` has no `abandon`, because its
+    other children would have to finish first, and that isn't designed.
+52. **A typed error saves nothing.** `set_error(stack_exhaustion)` costs
+    the same instructions as `set_error(exception_ptr)` and half a percent
+    more code. The entry point still catches.
+53. **A `push` that returns null is the cheapest in code and the dearest in
+    instructions:** 13% more code against 14% to 18%, and 6 instructions a
+    layer with GCC against 4 (2 against none with Clang), for the test
+    after each push. Every site that pushes needs a completion to give the
+    failure to, which here is five sites, written once (`SLICE_WITH_FRAME`).
+54. **`abandon` doesn't save code as built.** It costs 17% to 19%, more
+    than the completion it replaces. Each awaiting body still gets a
+    function for it, as it got a resume function for the failure's
+    completion, and the entry point's handler is the same. The saving
+    this was meant for needs one `abandon` function shared by every frame
+    whose clean-up is trivial, which isn't built: such a function has to
+    find its caller's record without knowing the frame's type, and a
+    frame here holds its awaited call's arguments, which aren't trivial
+    to destroy. What `abandon` does give is the semantics of a completion
+    that algorithms don't see: no signature changes, and `upon_error`'s
+    function is offered only what the call declares.
+55. **With frames allocated in `connect`, a direct-style body's callees
+    still fail while it runs.** `checks_fail`, three pass-through bodies,
+    by which push fails:
+
+    | Cell | 1st | 2nd | 3rd | 4th |
+    |---|---|---|---|---|
+    | `start`, completion | completion; 1 started | completion; 2 | completion; 3 | no 4th push |
+    | `connect`, thrown | thrown from the root's `connect`; 0 | completion; 1 | completion; 2 | completion; 3 |
+    | `connect`, kept for `start` | completion; 1 | completion; 2 | completion; 3 | completion; 4 |
+
+    A body connects the call it awaits when it reaches the await, so only
+    the root's own frame is allocated before anything runs. In the cell
+    that throws, the body is where `let_value` is in 33: it catches what
+    its callee's `connect` throws and completes with it, so its `function`
+    carries the failure's completion all the same. The fourth push is the
+    leaf's frame, which a callee that pushes only what it keeps never
+    needs.
+56. **Only a chain of functions that return their callee's `function`
+    allocates everything up front.** `eager_pass` is that layer, written
+    as P4223's examples are. Three of them, by which push fails:
+
+    | Cell | Any push |
+    |---|---|
+    | `start`, completion | completion; as many started as layers above the failure |
+    | `connect`, thrown | thrown from the root's `connect`; nothing started |
+    | `connect`, kept for `start` | completion, from `start`, before the leaf is reached |
+
+    In both `connect` cells each layer's own code (its factory) has run by
+    then, because `connect` is what runs it.
+57. **Allocating in `connect` costs 30 to 34 instructions and one indirect
+    branch more a layer with GCC (20 to 28 with Clang), and 28% to 36% more
+    code where `start` costs 14% to 18%.** The entry is in two parts, and
+    the callee's whole operation is pushed whether or not it waits: a
+    cache hit costs 414 to 437 instructions against 387. This is 10 and
+    12's finding again, in the present code. A `when_all` over one async
+    stack doesn't work in these cells at all: its children's frames are
+    all pushed before any starts, and the first child to complete pops
+    the rest.
+58. **A `function`'s completions follow the environment it's connected
+    in.** With `SLICE_PUSH_POLICY`, `fetch_fn` completes with its two
+    declared signatures in an environment whose frame allocator doesn't
+    report, and with `set_error(exception_ptr)` as well in one whose
+    allocator does (`static_assert`s in `checks_policy.cpp`), and so does
+    statically composed code above it. Behind the erasure the callee can't
+    see which it was given, so the wire always has the failure's slot and
+    the callee is always compiled to report; a caller whose allocator
+    doesn't report fills that slot with a function that's never reached.
+    `checks_policy` makes the same 40-layer call from three roots: it
+    completes with the value where the stack grows, with `bad_alloc` where
+    the stack is capped and reports (35 layers had started), and the
+    program ends where the stack is capped and doesn't report. Choosing
+    costs nothing over `SLICE_PUSH_THROWS`: the same instructions and
+    0.1% of code. Not built: a `function` that names the allocator in its
+    queries, and a caller changing the allocator for part of a call
+    (`write_env`).
+
 ## Reading
 
 1. **The decision tree's third step comes out "yes": 4A.** Chaining
@@ -1153,6 +1264,30 @@ ends the program.
     jump predicts as well as a return isn't something instruction counts
     show, and the VM has no counters (inference throughout).
 
+11. **For direct-style code the `connect` cell buys one frame's worth of
+    "nothing has run yet".** 55 and 56 say where the three cells differ: a
+    body's callees are connected while it runs, so allocation in `connect`
+    is up-front allocation only for the outermost call's own frame and for
+    chains written as functions returning `function`s. P4223R2's guarantee
+    that a chain fails before any of it runs is a property of that eager
+    style, which a coroutine or a `let_value` body already gives up today
+    (33). So the semantic change in moving allocation to `start` falls on
+    eager chains alone, and the price of keeping `connect` is paid by
+    every call (57). What an eager chain loses can be had another way: a
+    capped strand that reports, sized before the call (58), fails before
+    anything runs if the caller reserves first. Reserving isn't built
+    (inference, apart from the citations).
+
+12. **Who chooses and how it's reported separate cleanly, and the
+    reporting channel is the smaller question.** The policy build costs
+    nothing over a fixed one (58), so the caller's choice is free once any
+    reporting path exists. Among the paths, the measured differences are
+    small: 13% to 19% of code, 0 to 6 instructions a layer (the table
+    above). What separates them isn't cost. A completion is seen by every
+    algorithm between the failure and the root, and four bodies got it
+    wrong when it appeared (39); `abandon` is seen by none, and needs an
+    answer for `when_all` that doesn't exist (51).
+
 ## What it doesn't show
 
 - A `task` whose awaits avoid exceptions for typed errors, by adapting
@@ -1160,12 +1295,13 @@ ends the program.
   source, and its error paths are exceptions.
 - The baselines with the five-completion functions, the immovable value
   and the deferred leaf.
-- Frames allocated in `connect` in the slice, with the failure thrown or
-  remembered until `start`, beside 41's table.
-- Other ways to report a failed push (question 22).
-- A caller choosing the policy: every environment here has the one frame
-  allocator type, so whether a `function` has the failure's completion is
-  fixed for the build, where it would depend on the allocator connected.
+- An `abandon` shared between frames, or through `when_all` and the other
+  algorithms (54).
+- A `function` that names its frame allocator, and a caller that changes
+  the allocator for part of a call (58).
+- The ways of reporting crossed with one another (a `push` that returns
+  null with `abandon`, say), and the `connect` cells in any destination
+  design but `CHAIN` or with the direct entry.
 - One C++26 sender inside the slice through the generic adaptor, and
   `just` calling a defaulted `set_value` (the roadmap's other two
   variables).

@@ -153,3 +153,30 @@ foreach(program checks checks_fail)
         SLICE_PUSH_THROWS
     )
 endforeach()
+
+# Other ways to report a failed push, and the caller's choice of policy.
+foreach(inl 0 1)
+    foreach(program checks checks_fail)
+        slice_variant(
+            ${program}.typed.${inl} ${program} TH_INLINE_RECEIVERS=${inl} SLICE_PUSH_THROWS
+            SLICE_PUSH_FAILURE_TYPED
+        )
+        slice_variant(${program}.returns.${inl} ${program} TH_INLINE_RECEIVERS=${inl} SLICE_PUSH_RETURNS)
+        slice_variant(${program}.abandon.${inl} ${program} TH_INLINE_RECEIVERS=${inl} SLICE_PUSH_ABANDON)
+        slice_variant(
+            ${program}.policy.${inl} ${program} TH_INLINE_RECEIVERS=${inl} SLICE_PUSH_THROWS
+            SLICE_PUSH_POLICY
+        )
+        # Frames allocated in connect: a failure thrown (1), or kept for start (2).
+        foreach(cell 1 2)
+            slice_variant(
+                ${program}.connect${cell}.${inl} ${program} TH_INLINE_RECEIVERS=${inl}
+                SLICE_PUSH_THROWS SLICE_ALLOC_CONNECT=${cell}
+            )
+        endforeach()
+    endforeach()
+    slice_variant(
+        checks_policy.${inl} checks_policy TH_INLINE_RECEIVERS=${inl} SLICE_PUSH_THROWS
+        SLICE_PUSH_POLICY
+    )
+endforeach()

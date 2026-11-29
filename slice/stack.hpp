@@ -13,9 +13,19 @@
 // strand doesn't grow past its first slab, and its push then fails. How a
 // failed push is reported is fixed for the build, since it's a property of
 // the allocator's type that a `function` asks about:
-//   by default        push is noexcept, and a failure ends the program
-//   SLICE_PUSH_THROWS push throws std::bad_alloc, and `function` reports it
-//                     to the caller as set_error(std::exception_ptr)
+//   by default         push is noexcept, and a failure ends the program
+//   SLICE_PUSH_THROWS  push throws std::bad_alloc, and `function` reports it
+//                      to the caller as set_error(std::exception_ptr)
+//   SLICE_PUSH_RETURNS push is noexcept and returns null, and `function`
+//                      reports it as set_error(stack_exhaustion)
+//   SLICE_PUSH_ABANDON push throws, and the failure is no completion: every
+//                      record has one more entry, abandon, that unwinds the
+//                      callers to the root (function.hpp)
+// With SLICE_PUSH_THROWS, SLICE_PUSH_FAILURE_TYPED changes what's reported
+// to set_error(stack_exhaustion), and SLICE_PUSH_POLICY lets the caller
+// choose: a strand terminates on a failed push unless it's told to report
+// (report_failures()), and an environment says which kind it offers by the
+// type of its frame allocator (`reporting`, below).
 //
 // The cursor is the frame allocator: get_frame_allocator(env) answers with
 // the strand, whose interface is push and pop. There is no separate cursor
@@ -31,13 +41,34 @@
 
 namespace th {
 
-#ifdef SLICE_PUSH_THROWS
+#if defined(SLICE_PUSH_THROWS) || defined(SLICE_PUSH_ABANDON)
     #define SLICE_PUSH_NOEXCEPT
+inline constexpr bool push_throws = true;
 #else
     #define SLICE_PUSH_NOEXCEPT noexcept
+inline constexpr bool push_throws = false;
+#endif
+#if defined(SLICE_PUSH_THROWS) + defined(SLICE_PUSH_RETURNS) + defined(SLICE_PUSH_ABANDON) > 1
+    #error "one way of reporting a failed push at a time"
+#endif
+
+// What a failed push is reported as where it's reported by type.
+struct stack_exhaustion : std::bad_alloc {
+    const char* what() const noexcept override { return "async stack exhausted"; }
+};
+
+// SLICE_ALLOC_CONNECT moves frame allocation from start to connect, for
+// comparison (function.hpp): 1 throws a failure from connect, 2 keeps it
+// for start to report as a completion.
+#ifdef SLICE_ALLOC_CONNECT
+    #if !defined(SLICE_PUSH_THROWS) || defined(SLICE_PUSH_POLICY) || defined(SLICE_PUSH_FAILURE_TYPED)
+        #error "SLICE_ALLOC_CONNECT is built on SLICE_PUSH_THROWS alone"
+    #endif
 #endif
 
 #ifdef SLICE_COUNT
+// `function`s started, for the checks.
+inline long g_starts = 0;
 // Heap allocations made by slabs, and the high-water mark of frame storage.
 inline long        g_slab_allocs = 0;
 inline std::size_t g_frame_bytes = 0, g_frame_high = 0;
@@ -45,6 +76,12 @@ inline std::size_t g_frame_bytes = 0, g_frame_high = 0;
 // from 1 since g_pushes was last zeroed. Only the counting builds have it,
 // so the bench's push is the plain one.
 inline long g_pushes = 0, g_fail_push_at = 0;
+#endif
+
+#ifdef SLICE_PUSH_RETURNS
+    #define SLICE_PUSH_FAIL return nullptr
+#else
+    #define SLICE_PUSH_FAIL fail()
 #endif
 
 class strand {
@@ -67,18 +104,32 @@ class strand {
     // uncapped strand costs its owner nothing more to set up.)
     void cap() noexcept { first_.prev_top = first_.base; }
 
+#ifdef SLICE_PUSH_POLICY
+    // The policy the strand's owner chose: report a failed push to whoever
+    // pushed. Otherwise it ends the program.
+    void report_failures() noexcept { reports_ = true; }
+#endif
+#ifdef SLICE_PUSH_ABANDON
+    // Why the call in progress is being abandoned.
+    std::exception_ptr abandoned;
+#endif
+#if defined(SLICE_ALLOC_CONNECT) && SLICE_ALLOC_CONNECT == 2
+    // A frame allocation that failed in a connect, kept for its start.
+    std::exception_ptr pending;
+#endif
+
     // Storage for a frame of `size` bytes aligned to `align`.
     void* push(std::size_t size, std::size_t align) SLICE_PUSH_NOEXCEPT {
 #ifdef SLICE_COUNT
         if (++g_pushes == g_fail_push_at) {
-            fail();
+            SLICE_PUSH_FAIL;
         }
 #endif
         auto*       at   = align_up(top_, align);
         std::size_t used = std::size_t(at - cur_->base) + size;
         if (used > cur_->size) [[unlikely]] {
             if (first_.prev_top != nullptr) {
-                fail();
+                SLICE_PUSH_FAIL;
             }
             push_slab(size + align);
             at = align_up(top_, align);
@@ -127,8 +178,13 @@ class strand {
 
     static constexpr std::size_t slab_bytes = 4096;
 
-    [[noreturn]] static void fail() SLICE_PUSH_NOEXCEPT {
-#ifdef SLICE_PUSH_THROWS
+    [[noreturn]] void fail() SLICE_PUSH_NOEXCEPT {
+#ifdef SLICE_PUSH_POLICY
+        if (!reports_) {
+            std::terminate();
+        }
+#endif
+#if defined(SLICE_PUSH_THROWS) || defined(SLICE_PUSH_ABANDON)
         throw std::bad_alloc();
 #else
         std::terminate();
@@ -154,27 +210,56 @@ class strand {
     slab       first_;
     slab*      cur_;
     std::byte* top_;
+#ifdef SLICE_PUSH_POLICY
+    bool reports_ = false;
+#endif
 };
 
-// Whether a push can report failure, which is what a `function` asks its
-// frame allocator before deciding what it completes with.
-inline constexpr bool push_can_fail = !noexcept(std::declval<strand&>().push(1, 1));
+// Whether a failed push is a completion: one more signature on the wire of
+// every `function`.
+#if defined(SLICE_PUSH_THROWS) || defined(SLICE_PUSH_RETURNS)
+inline constexpr bool push_can_fail = true;
+#else
+inline constexpr bool push_can_fail = false;
+#endif
+
+// A frame allocator whose failures are reported to whoever pushed. An
+// environment offers a strand as `strand*`, or as this (SLICE_PUSH_POLICY).
+struct reporting {
+    strand* sp;
+};
 
 struct get_frame_allocator_t {
     template <class E>
-    TH_INLINE strand* operator()(const E& e) const noexcept {
+    TH_INLINE auto operator()(const E& e) const noexcept {
         if constexpr (requires { e.query(*this); }) {
             return e.query(*this);
         } else {
-            return nullptr;
+            return static_cast<strand*>(nullptr);
         }
     }
 };
 inline constexpr get_frame_allocator_t get_frame_allocator{};
 
+// Whether the frame allocator an environment offers reports a failed push,
+// which is what a `function` asks before deciding what it completes with.
+// Without SLICE_PUSH_POLICY there's one answer for the build.
+template <class Env>
+inline constexpr bool allocator_reports =
+#ifdef SLICE_PUSH_POLICY
+    std::same_as<decltype(get_frame_allocator(std::declval<const Env&>())), reporting>;
+#else
+    push_can_fail;
+#endif
+
 template <class R>
 TH_INLINE strand* frame_allocator_of(const R& r) noexcept {
-    return get_frame_allocator(th::get_env(r));
+    auto a = get_frame_allocator(th::get_env(r));
+    if constexpr (std::same_as<decltype(a), reporting>) {
+        return a.sp;
+    } else {
+        return a;
+    }
 }
 
 // either(), for a branch that pushes: where a push can fail, the failure
