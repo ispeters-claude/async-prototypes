@@ -1,8 +1,25 @@
 // The synchronous yardstick (namespace yard): the same bodies as plain virtual functions.
 // A typed error is returned as the alternative of a small result type (not
 // std::expected, which libstdc++ 13 doesn't offer to Clang 18).
+//
+// YARD_NOEXCEPT, if defined, is put on every virtual function (sync_size.cpp
+// defines it as noexcept), and YARD_STANDALONE leaves kv.hpp out, so that
+// the yardstick compiles without exceptions.
 #pragma once
-#include "kv.hpp"
+#ifdef YARD_STANDALONE
+    #include <optional>
+    #include <string>
+using str = std::string;
+namespace kv {
+struct not_found {};
+using value_t = std::optional<str>;
+} // namespace kv
+#else
+    #include "kv.hpp"
+#endif
+#ifndef YARD_NOEXCEPT
+    #define YARD_NOEXCEPT
+#endif
 
 #include <map>
 #include <memory>
@@ -40,16 +57,16 @@ class result {
 };
 
 struct kv_store {
-    virtual value_t get(str key) const   = 0;
-    virtual result  fetch(str key) const = 0;
+    virtual value_t get(str key) const YARD_NOEXCEPT = 0;
+    virtual result  fetch(str key) const YARD_NOEXCEPT = 0;
     virtual ~kv_store()                  = default;
 };
 
 class mem_store final : public kv_store {
   public:
     std::map<str, str> data;
-    value_t            get(str key) const override;
-    result             fetch(str key) const override;
+    value_t            get(str key) const YARD_NOEXCEPT override;
+    result             fetch(str key) const YARD_NOEXCEPT override;
 };
 
 class cache final : public kv_store {
@@ -58,8 +75,8 @@ class cache final : public kv_store {
     const kv_store*            backing;
     bool                       retain;
     mutable std::map<str, str> entries;
-    value_t                    get(str key) const override;
-    result                     fetch(str key) const override;
+    value_t                    get(str key) const YARD_NOEXCEPT override;
+    result                     fetch(str key) const YARD_NOEXCEPT override;
 };
 
 class pass_store final : public kv_store {
@@ -67,8 +84,8 @@ class pass_store final : public kv_store {
     explicit pass_store(const kv_store* i) : inner(i) {}
     const kv_store* inner;
     mutable long    calls = 0;
-    value_t         get(str key) const override;
-    result          fetch(str key) const override;
+    value_t         get(str key) const YARD_NOEXCEPT override;
+    result          fetch(str key) const YARD_NOEXCEPT override;
 };
 
 class two_tier final : public kv_store {
@@ -76,15 +93,15 @@ class two_tier final : public kv_store {
     two_tier(const kv_store* p, const kv_store* s) : primary(p), secondary(s) {}
     const kv_store* primary;
     const kv_store* secondary;
-    value_t         get(str key) const override;
-    result          fetch(str key) const override;
+    value_t         get(str key) const YARD_NOEXCEPT override;
+    result          fetch(str key) const YARD_NOEXCEPT override;
 };
 
 class with_default {
   public:
     explicit with_default(const kv_store* b) : backing(b) {}
     const kv_store* backing;
-    virtual str     get_or(str key, str fallback) const;
+    virtual str     get_or(str key, str fallback) const YARD_NOEXCEPT;
     virtual ~with_default() = default;
 };
 
