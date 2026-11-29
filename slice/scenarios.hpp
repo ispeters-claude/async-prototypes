@@ -96,7 +96,6 @@ struct world {
     generic_src              generic;
     std::vector<pass_store*> chain_deferred;
     std::vector<pass_store*> chain_deep; // 40 layers: more than the root's 4 KiB of strand
-    eager_pass               eager1{&mem}, eager2{&eager1}, eager3{&eager2};
 
     yard::mem_store  ymem, ymem_b;
     yard::cache      ywarm{&ymem}, ycold{&ymem, false};
@@ -150,6 +149,19 @@ struct world {
     }
 };
 
+// Three layers that return their callee's `function`, over w.mem. They're
+// outside `world` so that adding them didn't change its size: the scenarios'
+// keys are on the machine stack below it, and some of the C library's string
+// functions count differently as those move (see bench.cpp's main).
+struct eager_chain {
+    eager_pass one, two, three;
+    explicit eager_chain(const kv_store* leaf) : one(leaf), two(&one), three(&two) {}
+};
+inline eager_chain& eager_of(world& w) {
+    static eager_chain chain(&w.mem);
+    return chain;
+}
+
 // A static middle above an erased call: upon_error composed with the caller.
 inline auto or_else(world& w, const char* key) {
 #if defined(SLICE_OVERFLOW_SLOT) || defined(SLICE_PUSH_THROWS) || defined(SLICE_PUSH_RETURNS)
@@ -194,8 +206,8 @@ inline auto or_else(world& w, const char* key) {
     X(pass4_deferred,     "value-one",       A, w.chain_deferred[3]->fetch(str("k1"))) \
     X(pass40_value,       "value-one",       A, w.chain_deep[39]->fetch(str("k1"))) \
     /* three layers that return their callee's function */ \
-    X(eager3_value,       "value-one",       A, w.eager3.fetch(str("k1"))) \
-    X(eager3_error,       "error:not_found", A, w.eager3.fetch(str("k9"))) \
+    X(eager3_value,       "value-one",       A, eager_of(w).three.fetch(str("k1"))) \
+    X(eager3_error,       "error:not_found", A, eager_of(w).three.fetch(str("k9"))) \
     /* five completions, through two layers */ \
     X(five_value,         "value-five",      A, w.five2.fetch(str("k1"))) \
     X(five_not_found,     "error:not_found", A, w.five2.fetch(str("k9"))) \

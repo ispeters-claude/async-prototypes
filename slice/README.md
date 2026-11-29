@@ -52,11 +52,11 @@ Ian's rulings, 2026-11-28.
 | 5 | Does a firewall that erases only handles contain VARIANT's build time? | Answered | Yes, for one indirect branch per crossing. | 19, 20 |
 | 6 | What does a call cost against the synchronous call? | Answered: not parity | 1.7 to 2.7 times the instructions (GCC). Per erased layer, 164 to 168 instructions and 4 indirect branches against 59 and 1. | 16, 17, 24; R3 |
 | 7 | What does a call cost against C++26 (P4223R2's `function`, `task`)? | Answered | Per erased layer, a third to a sixth of the instructions with GCC (168 against `task`'s 526 to 586 and `function`'s 538 to 940, of which the heap is 195 and the allocator's erasure 188), and between a quarter and somewhat over a half with Clang (208 against 364 to 474 and 470 to 841). A typed error costs a `task` layer about 16,000. Results move twice per layer there and never here. The baselines' bodies are compiled, the slice's lowered by hand. | 27 to 32; R7 |
-| 8 | Should `just` call a defaulted `set_value`, or construct and then complete? | Open | Not built. | |
-| 9 | What does adapting a C++26 sender cost? | Open | Not built. | |
+| 8 | Should `just` call a defaulted `set_value`, or construct and then complete? | Answered: it depends on inlined receivers | Built as a switch, with `then` customizing. Where outcomes meet and receivers are inlined it removes most of a chain's instructions (243 to 89 at depth 32 with GCC, 528 to 47 with Clang). With receivers stored it helps GCC and hurts Clang. With one outcome, or behind a `function`, it changes nothing. | 67, 68 |
+| 9 | What does adapting a C++26 sender cost? | Answered for one sender | 9 to 35 instructions with GCC, 20 to 44 with Clang, at most one indirect branch and one move, and no allocation. The environment isn't forwarded. | 69 |
 | 10 | What do arguments in place save (W-145)? | Answered, by a stand-in | 34 instructions a layer with GCC and 64 with Clang, and one of the key's two moves, with the interfaces' parameters taken by rvalue reference. A `function` constructed in place isn't built. | 3, 18, 46, 47 |
 | 11 | How deep does the machine stack get under inline completion? | Answered | It doesn't deepen on the way out. On the way in it deepens by 112 bytes a layer with GCC (48 reduced), against a synchronous call's 80, and not at all with Clang, which makes each layer's call of the next a tail call. | 62 |
-| 12 | Do P4014R2's examples work as bodies (W-151)? | Open | Not built. | |
+| 12 | Do P4014R2's examples work as bodies (W-151)? | Five built, the rest deferred | The retry loop (14.2), the backtracker (14.1), a compound result (12.10), the three sensors (13.1) and a stop request reaching a leaf (12.8) work. The others are deferred: they'd show completeness, which isn't in doubt (Ian). | 70 to 75 |
 | 13 | Are the boundary extensions one paper (D4481) or several? | Open | Deferred until the slice existed, and not revisited since. | |
 
 ### Found while building it, and answered
@@ -110,7 +110,12 @@ because the numbers above depend on them.
 | `checks_fail.cpp` | With `SLICE_PUSH_THROWS`: each of a call's pushes made to fail in turn, and what the caller sees |
 | `sync_stores.inc`, `sync_size.cpp`, `sync_size.sh` | The yardstick's definitions, and their object size with calls that may throw, `noexcept` calls and exceptions off |
 | `figures/` | The README's figures |
-| `build_time.cpp`, `build_time.sh` | What `erase_handles` does to build time |
+| `build_time.cpp`, `build_time.sh` | What `erase_handles` does to build time, and a statically composed chain for 64 and 67 |
+| `checks_policy.cpp` | With `SLICE_PUSH_POLICY`: the same call from roots whose frame allocators grow, report, or end the program |
+| `stack_depth.cpp` | Machine stack depth on the way into and out of a call |
+| `adapt.hpp`, `adapt_bench.cpp`, `adapt.sh` | A C++26 sender through the generic adaptor, beside the same work composed natively |
+| `fork.hpp` | `own_strand`: a fork's own async stack |
+| `extra.hpp`, `checks_extra.cpp` | Three of P4014R2's examples as bodies, a leaf that completes from a queue and honours a stop request, and the checks of threads, forks and stop requests |
 
 ## The design
 
@@ -254,12 +259,15 @@ direct-style source, given in `kv.hpp` beside it. The rules:
 ## Building
 
 `cmake --workflow --preset gcc-debug` builds and runs everything with the
-rest of the repository. `ctest -R '^slice\.'` runs just these: the checks
-in all 32 configurations (four modes by four destination designs, with
-receivers stored or inlined), the checks and `checks_fail` where a push
-reports failure (four destination designs, receivers stored or inlined),
-the C++26 baselines' checks in each of their four builds, a short run of
-every bench scenario, and the build-time chain at depth 16.
+rest of the repository. `ctest -R '^slice\.'` runs just these, 105 tests:
+the checks in all 32 configurations (four modes by four destination
+designs, with receivers stored or inlined); the checks and `checks_fail`
+in each build that reports a failed push, allocates in `connect` or lets
+the caller choose, with `checks_policy`; the checks with each reduction
+and with all three; the checks with the defaulted completion function;
+`checks_extra` and `adapt_bench`; the C++26 baselines' checks in each of
+their four builds; `stack_depth`; a short run of every bench scenario; and
+the build-time chain at depth 16.
 
 By hand, with `$STDEXEC` stdexec's `include` directory at
 [5afe072](https://github.com/NVIDIA/stdexec/commit/5afe072bc89627cf5e0b960ee588ee28259fca33):
@@ -276,15 +284,40 @@ g++ -std=c++23 -O1 -DSLICE_COUNT -DTH_MODE=3 -DC26_ALLOC=0 -isystem "$STDEXEC" \
 g++ -std=c++23 -O1 -DSLICE_COUNT -DTH_MODE=3 -DSLICE_PUSH_THROWS -isystem "$STDEXEC" \
   checks_fail.cpp stores.cpp -o checks_fail && ./checks_fail
 ./sync_size.sh g++; ./sync_size.sh clang++
+DEFS="-DSLICE_DIRECT_ENTRY -DSLICE_ARGS_BY_REF -DSLICE_NO_LIVE_FLAGS" CONFIGS=3:0:1 \
+  SCENARIOS="pass1_value pass8_value" ./cg.sh g++ 1000
+DEFS="-DTH_INLINE_RECEIVERS=1 -DTH_SET_VALUE_CPO=1" MODES=3 FIREWALLS=0 ./build_time.sh g++
+./adapt.sh g++
+g++ -std=c++23 -O1 -g -fsanitize=thread -DTH_MODE=3 -DSTORES_NO_YARD -isystem "$STDEXEC" \
+  checks_extra.cpp stores.cpp -o checks_extra && ./checks_extra
 ```
+
+The build switches, each off by default, so that the default build's
+counts are the ones above:
+
+| Switch | What it does | Findings |
+|---|---|---|
+| `SLICE_NO_LIVE_FLAGS`, `SLICE_ARGS_BY_REF`, `SLICE_DIRECT_ENTRY` | The three reductions of a layer | 46 to 50 |
+| `SLICE_OVERFLOW_SLOT` | A completion nothing sends | 38 |
+| `SLICE_PUSH_THROWS` | A failed push is `set_error(exception_ptr)` | 41 to 44 |
+| … with `SLICE_PUSH_FAILURE_TYPED` | … or `set_error(stack_exhaustion)` | 52 |
+| … with `SLICE_PUSH_POLICY` | The caller chooses whether a failure is reported | 58 |
+| … with `SLICE_ALLOC_CONNECT=1` or `2` | Frames allocated in `connect` | 55 to 57 |
+| `SLICE_PUSH_RETURNS` | `push` returns null | 53 |
+| `SLICE_PUSH_ABANDON` | A failed push abandons the call | 54 |
+| `TH_SET_VALUE_CPO=1` | The defaulted completion function | 67, 68 |
+| `SLICE_STACK_DEPTH` | For `stack_depth.cpp` | 62 |
 
 Measured with GCC 13.3 and Clang 18.1, libstdc++, at `-O2 -DNDEBUG`,
 statically linked, on x86-64. The callees are in their own translation
 unit, built without LTO. In the `gcc-debug` preset the checks run under
-ASan and UBSan, and all 57 tests pass. Clang ran the checks in TYPED and
-VARIANT, receivers stored and inlined, the baselines' checks, and the
-checks and `checks_fail` where a push reports failure, without sanitizers,
-because the sandbox lacks their runtimes. Both compilers build
+ASan and UBSan, and all 105 tests pass. `checks_extra` also runs clean
+under GCC's ThreadSanitizer, built without `SLICE_COUNT`. Clang ran the
+checks in TYPED and VARIANT, receivers stored and inlined, the baselines'
+checks, `checks_fail` in every build that has one, `checks_policy`,
+`checks_extra`, `adapt_bench`, and the checks with the reductions and with
+the defaulted completion function, all without sanitizers, because the
+sandbox lacks their runtimes. Both compilers build
 everything with `-Wall -Wextra -Wpedantic` and no warnings.
 
 The slice moved from stdexec 30acdb0 to 5afe072, an ancestor of it, when
@@ -1045,6 +1078,151 @@ five runs of 3,000,000, GCC / Clang:
     (12, through `memmove`) and the virtual function (13), less 14 in
     `function.hpp`. The first two are what 47's reductions remove.
 
+### A defaulted completion function
+
+`TH_SET_VALUE_CPO` makes `complete_with`, which `just` and every algorithm
+complete through, a defaulted completion function: a receiver that would
+rather be handed the values takes them, and for any other the payload is
+constructed at the receiver's destination and the completion delivered,
+as before. `then`'s receiver takes them: it applies its function to the
+arguments where they are, and nothing is constructed in its operation.
+
+Instructions per run of `build_time.cpp`'s chain of `then`s over `just`,
+VARIANT, no firewall, default → customized:
+
+| Chain | Receivers | GCC, depth 8 | GCC, depth 32 | Clang, depth 8 | Clang, depth 32 |
+|---|---|---|---|---|---|
+| Functions that may throw | stored | 103 → 66 | 329 → 280 | 151 → 262 | 607 → 1,085 |
+| | inlined | 85 → 35 | 243 → 89 | 120 → 43 | 528 → 47 |
+| `noexcept` functions | stored | 9 → 9 | 29 → 29 | 7 → 7 | 112 → 81 |
+| | inlined | 9 → 9 | 29 → 29 | 7 → 7 | 7 → 7 |
+
+67. **The defaulted completion function helps where outcomes meet, and
+    only once receivers are inlined.** In a chain whose functions may
+    throw, every level joins a value with an error. With receivers inlined
+    the customized `then` takes GCC from 85 to 35 instructions at depth 8
+    and from 243 to 89 at depth 32, and Clang from 528 to 47 at depth 32.
+    With receivers stored it saves GCC 15% to 36% and costs Clang 73% to
+    79%. It also takes about a third off that chain's build time at depth
+    32 (GCC 7.4 s to 4.4 s, Clang 6.5 s to 4.3 s, one run each).
+68. **Where there's one outcome, and behind a `function`, it changes
+    nothing.** A chain of `noexcept` functions is already folded: 9
+    instructions at depth 8 with GCC and 7 with Clang, either way. The
+    slice's scenarios that compose algorithms count within 6 instructions
+    of the default (`generic_then` 281 → 287 with GCC and 264 → 266 with
+    Clang, `or_else_error` and `pass8_value` unchanged), and a string moves
+    as often (6 times through `then(just(s), id)`). At the erasure the
+    callee's receiver is the record, which takes no arguments, so the
+    payload is constructed at its destination as before. The checks pass
+    with the switch, receivers stored and inlined.
+
+### A C++26 sender, adapted
+
+`adapt(s)` (`adapt.hpp`) makes a C++26 sender a sender of this protocol.
+Its operation holds `s`'s operation state, connected to a C++26 receiver
+that constructs each completion's payload at the adaptor's receiver's
+destination and then delivers the completion. A C++26 completion is a
+call, with no handle to return, so if `s` completes inside its `start` the
+adaptor's `start` returns the handle, and a later completion is run where
+it arrives. `adapt_bench.cpp` does the same work twice, composed from this
+protocol's algorithms and from stdexec's through `adapt`, in one
+translation unit. Instructions/indirect branches per call (`adapt.sh`):
+
+| Scenario | GCC, native | GCC, adapted | Clang, native | Clang, adapted |
+|---|---|---|---|---|
+| `then(just(str), id)` behind a `function` | 270/3 | 297/4 | 244/6 | 265/7 |
+| `then(just(6), +1)` behind a `function` | 140/3 | 149/3 | 74/0 | 118/2 |
+| `then(just(6), +1)` at the root | 42/0 | 77/0 | 30/0 | 50/0 |
+
+69. **Adapting a C++26 sender costs 9 to 35 instructions with GCC and 20
+    to 44 with Clang, and no allocation.** Behind a `function` the string
+    case also costs one more indirect branch, one more move of the value
+    (7 against 6) and 8 bytes of frame (96 against 88); the integer case
+    costs 40 bytes of frame (72 against 32, receivers inlined), which is the adaptor's handle
+    and flag and stdexec's operation state. Clang's native integer case
+    behind a `function` has no indirect branches because the factory is in
+    the caller's translation unit here and Clang inlines through the
+    `function`; its adapted case isn't, so that row overstates the
+    adaptor. Not forwarded: the environment. The adapted sender sees no
+    stop token, scheduler or frame allocator.
+
+### Three of P4014R2's examples
+
+`extra.hpp` has three of the paper's examples as hand-lowered bodies,
+chosen because each needs something the spine doesn't exercise:
+`checks_extra.cpp` runs them. The rest of the paper's examples are
+deferred (question 12).
+
+70. **The retry loop (14.2) runs in the storage of one attempt.** A body
+    that catches every error of the call it awaits and makes the call
+    again, with a value or stopped passing through to its caller. Each
+    attempt's frames are released before the next is started, so after
+    500 failures the frame storage's high-water mark is what one attempt
+    needs (272 B), with no slab. Stopped isn't caught.
+71. **The backtracker (14.1) is a `function` that awaits itself.** The
+    paper's sender version needs a type-erased sender per level, which
+    C++26 doesn't have and which allocates. Here a search of a 1,023-node
+    tree makes 2,047 calls with no heap allocation, in 1,840 B of frames
+    at its deepest (184 B a level). A null node and a match answer without
+    pushing a frame. A 300-level search needs 55 KB and takes 13 slabs
+    from `operator new`, since a slab isn't kept once it's empty.
+72. **A compound result (12.10) is a completion with two values,** which
+    crosses the erasure as one payload and is constructed in the awaiting
+    body's frame, where the body reads both.
+
+### More than one thread, and more than one strand
+
+`fork.hpp` has `own_strand<Bytes>(child)`: `child` gets a strand of its
+own, whose first slab is inside the adaptor's operation, as its frame
+allocator. Frames on one strand are released in the order opposite to
+that in which they were pushed, which holds along one sequential path and
+not between a `when_all`'s children once their calls overlap. The rest of
+the environment passes through.
+
+73. **A call completes on another thread with nothing added.** Two layers
+    over a leaf that answers from a pool's thread: the root is started on
+    one thread and completed on the pool's, with the value or the typed
+    error. The completion is an erased handle in the pool's queue, and
+    the layers above are resumed by that thread's loop.
+74. **Three calls on three contexts, each on a strand of its own
+    (P4014R2 13.1's sensors),** join in a `when_all`, 2,000 times, with
+    the right answer every time, and with one sensor's typed error.
+    Nothing is allocated from `operator new`: each fork's 512-byte first
+    slab is in the `when_all`'s operation. ThreadSanitizer reports
+    nothing, receivers stored and inlined (GCC; Clang's runtime isn't in
+    the sandbox).
+75. **A stop request crosses two `function`s.** A `when_all` of a call
+    that fails at once and one whose leaf is still queued, two layers
+    down: the leaf asks its receiver's stop token when it runs, sees the
+    request and completes stopped, and the `when_all` completes with the
+    first call's error. The token reaches the leaf through each record's
+    stop-token query (12.8's example is the same query).
+76. **What this doesn't settle about forks.** `own_strand` is written at
+    each fork by hand, with a slab size chosen by hand. Whether `when_all`
+    should do it for every child, where a detached child's strand lives
+    (an async scope's `spawn`), and what a strand's first slab should be
+    are W-141's questions, and they're open. Without `own_strand`, two
+    children that both wait on one strand break it: the first to complete
+    pops the other's frames. The checks don't show that failing, because
+    it's undefined behaviour.
+
+### What the later builds left alone
+
+77. **The default build counts as it did before the switches existed.**
+    Every scenario of 1c45079's bench has the same instructions and
+    indirect branches now, with both compilers, except `task`'s error
+    paths, which moved by up to 3%: an exception's cost depends on where
+    the unwinder finds things in the binary, which adding code changes.
+    Two things were needed to keep it so. The `eager_pass` stores are
+    outside `world`: inside it they changed its size, which moved the
+    scenarios' keys on the machine stack and with them the C library's
+    string functions' counts (the synchronous `pass8_value` with Clang
+    went from 686 to 704, and `function`'s baselines by up to 18). And the
+    code that pushes a frame is written through a macro, so that only the
+    build where `push` returns null gets the lambda that build needs:
+    with the lambda everywhere, GCC's `get_miss` came out 44 instructions
+    cheaper, which isn't explained.
+
 ### A frame allocation that fails
 
 The slice allocates a callee's frame when the callee starts, so a failure
@@ -1420,16 +1598,18 @@ builds (`eager_pass`), so the base isn't 38's and 44's:
 - The ways of reporting crossed with one another (a `push` that returns
   null with `abandon`, say), and the `connect` cells in any destination
   design but `CHAIN` or with the direct entry.
-- One C++26 sender inside the slice through the generic adaptor, and
-  `just` calling a defaulted `set_value` (the roadmap's other two
-  variables).
+- An adapted C++26 sender that's given the environment, or one that
+  completes later than its `start` in the counts (69).
+- A receiver other than `then`'s customizing the completion function
+  (67).
 - A compiler. Every body is lowered by hand, and says itself that it's
   dead at completion.
-- Concurrency: one strand; no forks, no completion on another thread, no
-  cancellation crossing a `function` (the stop token is forwarded, and
-  `five_stopped` only produces stopped).
+- A `function` whose arguments are constructed in place (W-145 proper):
+  47's figure is for parameters taken by reference.
+- Forks as a design: `own_strand` is applied by hand (76). No detached
+  work, no async scope, and no cost of a fork or of a hop between threads.
+- P4014R2's other examples (question 12).
 - An async stack that keeps a slab rather than
   allocating one per deep call.
 - Code size of the bodies, MSVC, other architectures, Clang's CFI with LTO,
   and a machine that isn't a shared VM.
-- The P4014 acceptance suite (W-151).

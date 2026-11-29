@@ -190,6 +190,16 @@ class operation_handle<R, Op> {
         return R(R::parent_of(child));
     }
 
+    // TH_SET_VALUE_CPO: a completion handed over as arguments, for a
+    // receiver that would rather take them than have the payload
+    // constructed at its destination (R::accept_for<Sig>(op, xs...)).
+    template <class Sig, class... Xs>
+    TH_INLINE auto accept(Xs&&... xs) const noexcept
+        requires requires(Op& op) { R::template accept_for<Sig>(op, std::forward<Xs>(xs)...); }
+    {
+        return R::template accept_for<Sig>(*op_, std::forward<Xs>(xs)...);
+    }
+
     // The slice's abandon (function.hpp): unwind this receiver's operation
     // and carry on to its caller's. R::abandon_for(op) does it; a receiver
     // without one can't be abandoned, and ends the program.
@@ -674,6 +684,12 @@ class inlined_receiver {
         return get().get_env();
     }
     TH_INLINE erased_handle abandon() const noexcept { return get().abandon(); }
+    template <class Sig, class... Xs>
+    TH_INLINE auto accept(Xs&&... xs) const noexcept
+        requires requires(const R& r) { r.template accept<Sig>(std::forward<Xs>(xs)...); }
+    {
+        return get().template accept<Sig>(std::forward<Xs>(xs)...);
+    }
 
   private:
     TH_INLINE Self* self() const noexcept {

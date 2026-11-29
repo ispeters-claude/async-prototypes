@@ -20,7 +20,8 @@ long calls_in(const world& w) {
     for (auto* p : w.chain_deferred) {
         n += p->calls;
     }
-    return n + w.eager1.calls + w.eager2.calls + w.eager3.calls;
+    eager_chain& e = eager_of(const_cast<world&>(w));
+    return n + e.one.calls + e.two.calls + e.three.calls;
 }
 
 template <class Sig>
@@ -108,7 +109,7 @@ int main() {
     PROBE(w.tier.fetch(str("k2")));
     PROBE(w.tier_deferred.fetch(str("k2")));
     PROBE(w.dflt.get_or(str("k9"), str("fallback")));
-    PROBE(w.eager3.fetch(str("k1")));
+    PROBE(eager_of(w).three.fetch(str("k1")));
 #if !defined(SLICE_PUSH_ABANDON) && !defined(SLICE_ALLOC_CONNECT)
     // when_all has no abandon: its other children would have to finish first.
     // And with frames allocated in connect its children's frames are all

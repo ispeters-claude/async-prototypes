@@ -187,3 +187,41 @@ target_sources(async_prototypes.slice.stack_depth PRIVATE stack_depth.cpp stores
 target_compile_definitions(async_prototypes.slice.stack_depth PRIVATE TH_MODE=3 SLICE_STACK_DEPTH)
 target_link_libraries(async_prototypes.slice.stack_depth PRIVATE async_prototypes.stdexec.5afe072)
 add_test(NAME slice.stack_depth COMMAND async_prototypes.slice.stack_depth)
+
+# The defaulted completion function: `then` takes its values as arguments.
+foreach(inl 0 1)
+    slice_variant(checks.set_value.${inl} checks TH_INLINE_RECEIVERS=${inl} TH_SET_VALUE_CPO=1)
+    add_executable(async_prototypes.slice.build_time.set_value.${inl})
+    target_sources(async_prototypes.slice.build_time.set_value.${inl} PRIVATE build_time.cpp)
+    target_compile_definitions(
+        async_prototypes.slice.build_time.set_value.${inl}
+        PRIVATE TH_MODE=3 DEPTH=16 FIREWALL=0 TH_INLINE_RECEIVERS=${inl} TH_SET_VALUE_CPO=1
+    )
+    target_link_libraries(
+        async_prototypes.slice.build_time.set_value.${inl}
+        PRIVATE async_prototypes.stdexec.5afe072
+    )
+    add_test(
+        NAME slice.build_time.set_value.${inl}
+        COMMAND async_prototypes.slice.build_time.set_value.${inl}
+    )
+endforeach()
+
+# A C++26 sender through the generic adaptor, and the checks beyond the
+# spine: three of P4014R2's examples, threads, forks and stop requests.
+foreach(inl 0 1)
+    foreach(program adapt_bench checks_extra)
+        add_executable(async_prototypes.slice.${program}.${inl})
+        target_sources(async_prototypes.slice.${program}.${inl} PRIVATE ${program}.cpp)
+        target_compile_definitions(
+            async_prototypes.slice.${program}.${inl}
+            PRIVATE TH_MODE=3 TH_INLINE_RECEIVERS=${inl} SLICE_COUNT
+        )
+        target_link_libraries(
+            async_prototypes.slice.${program}.${inl}
+            PRIVATE async_prototypes.stdexec.5afe072
+        )
+        add_test(NAME slice.${program}.${inl} COMMAND async_prototypes.slice.${program}.${inl})
+    endforeach()
+    target_sources(async_prototypes.slice.checks_extra.${inl} PRIVATE stores.cpp)
+endforeach()

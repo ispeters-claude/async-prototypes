@@ -17,13 +17,19 @@
 
 using namespace th;
 
+// INC_NOEXCEPT makes the functions noexcept, so that every level has one
+// outcome.
 struct inc {
+#ifdef INC_NOEXCEPT
+    int operator()(int v) const noexcept { return v + 1; }
+#else
     int operator()(int v) const {
         if (v < 0) {
             throw std::runtime_error("negative");
         }
         return v + 1;
     }
+#endif
 };
 
 template <int D, class S>

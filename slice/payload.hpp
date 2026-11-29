@@ -395,13 +395,29 @@ TH_INLINE void* destination_of(inlined_receiver<R, Self>& r) noexcept {
 // Construct the payload, if there is one, then deliver. Forwarding a
 // completion whose payload a child already constructed is later<Sig>(rcvr)
 // alone.
+//
+// TH_SET_VALUE_CPO: this is the defaulted completion function. A receiver
+// that would rather be handed the values takes them (accept<Sig>(xs...)),
+// and for any other the payload is constructed where the receiver says and
+// the completion delivered. Without the switch every receiver gets the
+// default.
+#ifndef TH_SET_VALUE_CPO
+    #define TH_SET_VALUE_CPO 0
+#endif
 template <class Sig, class R, class... Xs>
 TH_INLINE auto complete_with(R& rcvr, Xs&&... xs) noexcept {
     static_assert(nothrow_payload<Sig, Xs...>);
-    if constexpr (has_payload<Sig>) {
-        construct_payload<Sig>(destination_of<R, Sig>(rcvr), std::forward<Xs>(xs)...);
+#if TH_SET_VALUE_CPO
+    if constexpr (requires { rcvr.template accept<Sig>(std::forward<Xs>(xs)...); }) {
+        return rcvr.template accept<Sig>(std::forward<Xs>(xs)...);
+    } else
+#endif
+    {
+        if constexpr (has_payload<Sig>) {
+            construct_payload<Sig>(destination_of<R, Sig>(rcvr), std::forward<Xs>(xs)...);
+        }
+        return later<Sig>(rcvr);
     }
-    return later<Sig>(rcvr);
 }
 
 // As complete_with, but if constructing the payload may throw, an exception

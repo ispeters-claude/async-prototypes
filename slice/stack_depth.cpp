@@ -32,7 +32,7 @@ int main() {
     ASYNC("pass8", w.chain[7]->fetch(str("k1")));
     ASYNC("pass40", w.chain_deep[39]->fetch(str("k1")));
     ASYNC("pass4, deferred leaf", w.chain_deferred[3]->fetch(str("k1")));
-    ASYNC("eager3", w.eager3.fetch(str("k1")));
+    ASYNC("eager3", eager_of(w).three.fetch(str("k1")));
     measure("sync pass1", [&] { (void)w.ychain[0]->fetch(str("k1")); });
     measure("sync pass8", [&] { (void)w.ychain[7]->fetch(str("k1")); });
     return 0;

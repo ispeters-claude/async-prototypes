@@ -204,6 +204,13 @@ struct then_op {
                 return later<Sig>(self.rcvr);
             }
         }
+        // The completions F handles, taken as arguments: F is applied to
+        // them where they are, and nothing is constructed in `held`.
+        template <class Sig, class... Xs>
+            requires same_as<tag_of_t<Sig>, Tag>
+        TH_INLINE static auto accept_for(then_op& self, Xs&&... xs) noexcept {
+            return self.template invoke_with<Sig>(std::forward<Xs>(xs)...);
+        }
     };
 
     F                               f;
@@ -220,6 +227,53 @@ struct then_op {
     then_op(then_op&&) = delete;
 
     TH_INLINE auto start() & noexcept { return th::start(child); }
+
+    template <class Sig, class... Xs>
+    TH_INLINE auto invoke_with(Xs&&... xs) noexcept {
+        using U   = apply_result_t<F, Sig>;
+        using Out = result_sig_t<set_value_t, U>;
+        if constexpr (nothrow_apply<F, Sig>) {
+            if constexpr (std::is_void_v<U>) {
+                std::move(f)(std::forward<Xs>(xs)...);
+                return try_complete_with<Out>(rcvr);
+            } else {
+                return try_complete_with<Out>(rcvr, std::move(f)(std::forward<Xs>(xs)...));
+            }
+        } else {
+            using eptr_sig = set_error_t(exception_ptr);
+            bool ok        = true;
+            if constexpr (std::is_void_v<U>) {
+                try {
+                    std::move(f)(std::forward<Xs>(xs)...);
+                } catch (...) {
+                    ::new (destination_of<R, eptr_sig>(rcvr))
+                        exception_ptr(std::current_exception());
+                    ok = false;
+                }
+                return either(
+                    ok,
+                    [&] { return try_complete_with<Out>(rcvr); },
+                    [&] { return later<eptr_sig>(rcvr); });
+            } else {
+                uninit<U> result;
+                try {
+                    ::new (&result.value) U(std::move(f)(std::forward<Xs>(xs)...));
+                } catch (...) {
+                    ::new (destination_of<R, eptr_sig>(rcvr))
+                        exception_ptr(std::current_exception());
+                    ok = false;
+                }
+                return either(
+                    ok,
+                    [&] {
+                        auto h = try_complete_with<Out>(rcvr, std::move(result.value));
+                        std::destroy_at(&result.value);
+                        return h;
+                    },
+                    [&] { return later<eptr_sig>(rcvr); });
+            }
+        }
+    }
 
     template <class Sig>
     TH_INLINE auto invoke() noexcept {
