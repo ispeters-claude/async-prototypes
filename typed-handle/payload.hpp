@@ -391,20 +391,20 @@ TH_INLINE void* destination_of(R& r) noexcept {
 // completion whose payload a child already constructed is later<Sig>(rcvr)
 // alone.
 template <class Sig, class R, class... Xs>
-TH_INLINE auto complete_with(R& rcvr, Xs&&... xs) noexcept {
+TH_TC TH_INLINE auto complete_with(R& rcvr, Xs&&... xs) noexcept {
     static_assert(nothrow_payload<Sig, Xs...>);
     if constexpr (has_payload<Sig>) {
         construct_payload<Sig>(destination_of<R, Sig>(rcvr), std::forward<Xs>(xs)...);
     }
-    return later<Sig>(rcvr);
+    TH_TR return later<Sig>(rcvr);
 }
 
 // As complete_with, but if constructing the payload may throw, an exception
 // becomes set_error_t(exception_ptr).
 template <class Sig, class R, class... Xs>
-TH_INLINE auto try_complete_with(R& rcvr, Xs&&... xs) noexcept {
+TH_TC TH_INLINE auto try_complete_with(R& rcvr, Xs&&... xs) noexcept {
     if constexpr (nothrow_payload<Sig, Xs...>) {
-        return complete_with<Sig>(rcvr, std::forward<Xs>(xs)...);
+        TH_TR return complete_with<Sig>(rcvr, std::forward<Xs>(xs)...);
     } else {
         bool ok = true;
         try {
@@ -414,25 +414,62 @@ TH_INLINE auto try_complete_with(R& rcvr, Xs&&... xs) noexcept {
                 std::exception_ptr(std::current_exception());
             ok = false;
         }
-        return either(
+        TH_TR return either(
             ok,
-            [&] { return later<Sig>(rcvr); },
-            [&] { return later<set_error_t(std::exception_ptr)>(rcvr); });
+            [&]() noexcept { return pick<Sig>(rcvr); },
+            [&]() noexcept { return pick<set_error_t(std::exception_ptr)>(rcvr); });
+    }
+}
+
+// Originating a completion as two steps, for TAIL mode: a value can't reach
+// a completion's tail call by reference (a temporary, or a local of the
+// caller, is gone by the time the call is made), so put() constructs Sig's
+// payload at the receiver's destination first, or an exception_ptr at its
+// error destination if that throws, and says which; delivered() then makes
+// the completion as a tail call. Nothrow says whether put() could fail.
+template <class Sig, class R, class... Xs>
+TH_INLINE bool put(R& rcvr, Xs&&... xs) noexcept {
+    if constexpr (nothrow_payload<Sig, Xs...>) {
+        if constexpr (has_payload<Sig>) {
+            construct_payload<Sig>(destination_of<R, Sig>(rcvr), std::forward<Xs>(xs)...);
+        }
+        return true;
+    } else {
+        try {
+            construct_payload<Sig>(destination_of<R, Sig>(rcvr), std::forward<Xs>(xs)...);
+            return true;
+        } catch (...) {
+            ::new (destination_of<R, set_error_t(std::exception_ptr)>(rcvr))
+                std::exception_ptr(std::current_exception());
+            return false;
+        }
+    }
+}
+template <class Sig, bool Nothrow, class R>
+TH_TC TH_INLINE auto delivered(R& rcvr, bool ok) noexcept {
+    if constexpr (Nothrow) {
+        TH_TR return later<Sig>(rcvr);
+    } else {
+        if (ok) {
+            TH_TR return later<Sig>(rcvr);
+        }
+        TH_TR return later<set_error_t(std::exception_ptr)>(rcvr);
     }
 }
 
 template <class R, class... Xs>
-TH_INLINE auto set_value(R& rcvr, Xs&&... xs) noexcept {
-    return try_complete_with<set_value_t(std::decay_t<Xs>...)>(rcvr,
-                                                               std::forward<Xs>(xs)...);
+TH_TC TH_INLINE auto set_value(R& rcvr, Xs&&... xs) noexcept {
+    TH_TR return try_complete_with<set_value_t(std::decay_t<Xs>...)>(
+        rcvr, std::forward<Xs>(xs)...);
 }
 template <class R, class E>
-TH_INLINE auto set_error(R& rcvr, E&& e) noexcept {
-    return try_complete_with<set_error_t(std::decay_t<E>)>(rcvr, std::forward<E>(e));
+TH_TC TH_INLINE auto set_error(R& rcvr, E&& e) noexcept {
+    TH_TR return try_complete_with<set_error_t(std::decay_t<E>)>(rcvr,
+                                                                 std::forward<E>(e));
 }
 template <class R>
-TH_INLINE auto set_stopped(R& rcvr) noexcept {
-    return complete_with<set_stopped_t()>(rcvr);
+TH_TC TH_INLINE auto set_stopped(R& rcvr) noexcept {
+    TH_TR return complete_with<set_stopped_t()>(rcvr);
 }
 
 } // namespace th

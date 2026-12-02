@@ -80,10 +80,19 @@ struct just_sender {
         R                 rcvr;
         std::tuple<Ts...> vals;
 
-        TH_INLINE auto start() & noexcept {
+        TH_TC TH_INLINE auto start() & noexcept {
+#if TH_MODE == TH_TAIL
+            TH_TR return deliver(std::index_sequence_for<Ts...>{});
+#else
             return std::apply(
                 [&](Ts&... vs) { return try_complete_with<sig>(rcvr, std::move(vs)...); },
                 vals);
+#endif
+        }
+        // std::apply can't make the tail call: it isn't tail_callable.
+        template <std::size_t... I>
+        TH_TC TH_INLINE auto deliver(std::index_sequence<I...>) noexcept {
+            TH_TR return try_complete_with<sig>(rcvr, std::move(std::get<I>(vals))...);
         }
     };
 
@@ -126,20 +135,36 @@ struct just_unless_stopped_sender {
         R                 rcvr;
         std::tuple<Ts...> vals;
 
-        TH_INLINE auto values() noexcept {
+        TH_TC TH_INLINE auto values() noexcept {
+#if TH_MODE == TH_TAIL
+            TH_TR return deliver(std::index_sequence_for<Ts...>{});
+#else
             return std::apply(
                 [&](Ts&... vs) { return try_complete_with<sig>(rcvr, std::move(vs)...); },
                 vals);
+#endif
+        }
+        template <std::size_t... I>
+        TH_TC TH_INLINE auto deliver(std::index_sequence<I...>) noexcept {
+            TH_TR return try_complete_with<sig>(rcvr, std::move(std::get<I>(vals))...);
         }
 
-        TH_INLINE auto start() & noexcept {
+        TH_TC TH_INLINE auto start() & noexcept {
             if constexpr (unstoppable<stop_token_of_t<R>>) {
-                return values();
+                TH_TR return values();
             } else {
+#if TH_MODE == TH_TAIL
+                // values() isn't a handle, so the branch is written out.
+                if (get_stop_token(th::get_env(rcvr)).stop_requested()) {
+                    TH_TR return th::set_stopped(rcvr);
+                }
+                TH_TR return values();
+#else
                 return either(
                     get_stop_token(th::get_env(rcvr)).stop_requested(),
                     [&] { return th::set_stopped(rcvr); },
                     [&] { return values(); });
+#endif
             }
         }
     };
@@ -189,11 +214,11 @@ struct then_op {
         friend base_t;
 
         template <class Sig>
-        TH_INLINE static auto resume(then_op& self) noexcept {
+        TH_TC TH_INLINE static auto resume(then_op& self) noexcept {
             if constexpr (same_as<tag_of_t<Sig>, Tag>) {
-                return self.template invoke<Sig>();
+                TH_TR return self.template invoke<Sig>();
             } else {
-                return later<Sig>(self.rcvr);
+                TH_TR return later<Sig>(self.rcvr);
             }
         }
     };
@@ -211,10 +236,10 @@ struct then_op {
           child(th::connect(std::move(c), rcvr_t{this})) {}
     then_op(then_op&&) = delete;
 
-    TH_INLINE auto start() & noexcept { return th::start(child); }
+    TH_TC TH_INLINE auto start() & noexcept { TH_TR return th::start(child); }
 
     template <class Sig>
-    TH_INLINE auto invoke() noexcept {
+    TH_TC TH_INLINE auto invoke() noexcept {
         using U    = apply_result_t<F, Sig>;
         using Out  = result_sig_t<set_value_t, U>;
         void* p    = held.address();
@@ -231,7 +256,7 @@ struct then_op {
         if constexpr (nothrow_apply<F, Sig>) {
             construct_payload_from<Out>(dest(), call);
             destroy_payload<Sig>(p); // before completing: the parent may destroy *this
-            return later<Out>(rcvr);
+            TH_TR return later<Out>(rcvr);
         } else {
             bool ok = true;
             try {
@@ -242,10 +267,10 @@ struct then_op {
                 ok = false;
             }
             destroy_payload<Sig>(p);
-            return either(
+            TH_TR return either(
                 ok,
-                [&] { return later<Out>(rcvr); },
-                [&] { return later<set_error_t(exception_ptr)>(rcvr); });
+                [&]() noexcept { return pick<Out>(rcvr); },
+                [&]() noexcept { return pick<set_error_t(exception_ptr)>(rcvr); });
         }
     }
 };
@@ -348,11 +373,11 @@ struct let_op {
         friend base_t;
 
         template <class Sig>
-        TH_INLINE static auto resume(let_op& self) noexcept {
+        TH_TC TH_INLINE static auto resume(let_op& self) noexcept {
             if constexpr (same_as<tag_of_t<Sig>, Tag>) {
-                return self.template next<index_in<Sig, filtered>>();
+                TH_TR return self.template next<index_in<Sig, filtered>>();
             } else {
-                return later<Sig>(self.rcvr);
+                TH_TR return later<Sig>(self.rcvr);
             }
         }
     };
@@ -374,8 +399,8 @@ struct let_op {
         friend base_t;
 
         template <class Sig>
-        TH_INLINE static auto resume(let_op& self) noexcept {
-            return later<Sig>(self.rcvr);
+        TH_TC TH_INLINE static auto resume(let_op& self) noexcept {
+            TH_TR return later<Sig>(self.rcvr);
         }
     };
 
@@ -423,10 +448,10 @@ struct let_op {
         });
     }
 
-    TH_INLINE auto start() & noexcept { return th::start(*first); }
+    TH_TC TH_INLINE auto start() & noexcept { TH_TR return th::start(*first); }
 
     template <std::size_t I>
-    TH_INLINE auto next() noexcept {
+    TH_TC TH_INLINE auto next() noexcept {
         using Sig = sig_at<I>;
         using D   = typename step_at<I>::decayed;
         using Op2 = op2_t<I>;
@@ -442,7 +467,8 @@ struct let_op {
                 Op2(th::connect(apply_lvalues<D>(kept.address(), f), rcvr2_t{this}));
         };
         if constexpr (nothrow_next<I>) {
-            return start_later(*make());
+            Op2* s = make();
+            TH_TR return start_later(*s);
         } else {
             Op2* s = nullptr;
             try {
@@ -455,10 +481,11 @@ struct let_op {
                 destroy_payload<D>(kept.address());
                 live = -1;
             }
-            return either(
+            // s by value: in TAIL mode next() is gone when the branch runs.
+            TH_TR return either(
                 s != nullptr,
-                [&] { return start_later(*s); },
-                [&] { return later<set_error_t(exception_ptr)>(rcvr); });
+                [s]() noexcept { return pick_start_later(*s); },
+                [&]() noexcept { return pick<set_error_t(exception_ptr)>(rcvr); });
         }
     }
 };
@@ -628,7 +655,7 @@ struct when_all_op {
         friend base_t;
 
         template <class Sig>
-        TH_INLINE static auto resume(when_all_op& self) noexcept {
+        TH_TC TH_INLINE static auto resume(when_all_op& self) noexcept {
             if constexpr (same_as<tag_of_t<Sig>, set_error_t>) {
                 self.template part<I>().error_index = int(index_in<Sig, error_list<I>>);
                 self.fail(int(I));
@@ -637,7 +664,7 @@ struct when_all_op {
             } else {
                 self.template part<I>().has_value = true;
             }
-            return self.arrive();
+            TH_TR return self.arrive();
         }
     };
 
@@ -702,7 +729,7 @@ struct when_all_op {
         }
     }
 
-    TH_INLINE auto start() & noexcept {
+    TH_TC TH_INLINE auto start() & noexcept {
         if constexpr (!unstoppable<parent_token>) {
             on_stop.emplace_from([&] {
                 return on_stop_t(get_stop_token(th::get_env(rcvr)), forward_stop{this});
@@ -716,7 +743,7 @@ struct when_all_op {
         }
         // A fork: run what each child but the last hands back.
         for_each_index<n - 1>([&]<std::size_t I>() { th::run(th::start(part<I>().op)); });
-        return th::start(part<n - 1>().op);
+        TH_TR return th::start(part<n - 1>().op);
     }
 
     void fail(int i) noexcept {
@@ -799,13 +826,13 @@ struct when_all_op {
 
     // Hand on child I's error J, decayed.
     template <std::size_t I, std::size_t J = 0>
-    TH_INLINE arrive_t pass_error() noexcept {
+    TH_TC TH_INLINE arrive_t pass_error() noexcept {
         using List = error_list<I>;
         if constexpr (J == size_of<List>) {
             __builtin_unreachable();
         } else {
             if (part<I>().error_index != int(J)) {
-                return pass_error<I, J + 1>();
+                TH_TR return pass_error<I, J + 1>();
             }
             using Sig    = nth_t<J, List>;
             using E      = std::decay_t<arg_t<Sig, 0>>;
@@ -815,7 +842,7 @@ struct when_all_op {
                     E(static_cast<decltype(e)&&>(e));
             });
             destroy_payload<Sig>(staged);
-            return later<set_error_t(E)>(rcvr);
+            TH_TR return later<set_error_t(E)>(rcvr);
         }
     }
     // Destroy the errors staged by children other than the one handed on.
@@ -834,15 +861,15 @@ struct when_all_op {
     }
 
     template <std::size_t I = 0>
-    TH_INLINE arrive_t error_from(int i) noexcept {
+    TH_TC TH_INLINE arrive_t error_from(int i) noexcept {
         if constexpr (I + 1 == n) {
-            return pass_error<I>();
+            TH_TR return pass_error<I>();
         } else {
             return i == int(I) ? pass_error<I>() : error_from<I + 1>(i);
         }
     }
 
-    TH_INLINE arrive_t arrive() noexcept {
+    TH_TC TH_INLINE arrive_t arrive() noexcept {
         if (count.fetch_sub(1, std::memory_order_acq_rel) != 1) {
             return no_operation{};
         }
@@ -852,25 +879,25 @@ struct when_all_op {
         } else if (state.load() == none) {
             if constexpr (types::nothrow_values) {
                 for_each_index<n>([&]<std::size_t I>() { move_in<I>(); });
-                return later<result_sig>(rcvr);
+                TH_TR return later<result_sig>(rcvr);
             } else {
                 try {
                     for_each_index<n>([&]<std::size_t I>() { move_in<I>(); });
-                    return later<result_sig>(rcvr);
+                    TH_TR return later<result_sig>(rcvr);
                 } catch (...) {
                     abandon();
                     ::new (destination_of<R, set_error_t(exception_ptr)>(rcvr))
                         exception_ptr(std::current_exception());
-                    return later<set_error_t(exception_ptr)>(rcvr);
+                    TH_TR return later<set_error_t(exception_ptr)>(rcvr);
                 }
             }
         }
         abandon();
         if (state.load() == stopped) {
-            return later<set_stopped_t()>(rcvr);
+            TH_TR return later<set_stopped_t()>(rcvr);
         }
         drop_errors(failed);
-        return error_from(failed);
+        TH_TR return error_from(failed);
     }
 };
 
@@ -925,17 +952,17 @@ struct repeat_until_op {
         friend base_t;
 
         template <class Sig>
-        TH_INLINE static auto resume(repeat_until_op& self) noexcept {
+        TH_TC TH_INLINE static auto resume(repeat_until_op& self) noexcept {
             if constexpr (same_as<tag_of_t<Sig>, set_value_t>) {
                 bool done =
                     apply_payload<Sig>(self.flag.address(), [](auto&& b) noexcept {
                         return static_cast<bool>(b);
                     });
                 destroy_payload<Sig>(self.flag.address());
-                return self.again(done);
+                TH_TR return self.again(done);
             } else {
                 self.child_op.reset();
-                return later<Sig>(self.rcvr);
+                TH_TR return later<Sig>(self.rcvr);
             }
         }
     };
@@ -956,10 +983,11 @@ struct repeat_until_op {
     // Connect a fresh child, then hand back what starting it should be: a
     // plain start from start(), a deferred one from a completion.
     template <class Start>
-    TH_INLINE auto connect_then(Start how) noexcept {
+    TH_TC TH_INLINE auto connect_then(Start how) noexcept {
         auto make = [&] { return th::connect(Child(child), rcvr_t{this}); };
         if constexpr (nothrow_connect) {
-            return how(child_op.emplace_from(make));
+            child_op_t& c = child_op.emplace_from(make);
+            TH_TR return run_picked(how(c));
         } else {
             child_op_t* c = nullptr;
             try {
@@ -968,15 +996,17 @@ struct repeat_until_op {
                 ::new (destination_of<R, set_error_t(exception_ptr)>(rcvr))
                     exception_ptr(std::current_exception());
             }
-            return either(
+            // c and how by value: in TAIL mode this frame is gone when the
+            // branch runs.
+            TH_TR return either(
                 c != nullptr,
-                [&] { return how(*c); },
-                [&] { return later<set_error_t(exception_ptr)>(rcvr); });
+                [c, how]() noexcept { return how(*c); },
+                [&]() noexcept { return pick<set_error_t(exception_ptr)>(rcvr); });
         }
     }
 
-    TH_INLINE auto start() & noexcept {
-        return connect_then([](child_op_t& c) { return th::start(c); });
+    TH_TC TH_INLINE auto start() & noexcept {
+        TH_TR return connect_then([](child_op_t& c) noexcept { return pick_start(c); });
     }
 
     // again()'s type has to be named: in EAGER mode the restart nests a call
@@ -996,16 +1026,25 @@ struct repeat_until_op {
     // One brace after both headers, so that tools that don't evaluate the
     // condition still see one function body.
 #ifdef TH_DEDUCE_AGAIN // see CMakeLists.txt
-    TH_INLINE auto again(bool done) noexcept
+    TH_TC TH_INLINE auto again(bool done) noexcept
 #else
-    TH_INLINE again_t again(bool done) noexcept
+    TH_TC TH_INLINE again_t again(bool done) noexcept
 #endif
     {
         child_op.reset(); // the child has completed
+#if TH_MODE == TH_TAIL
+        // connect_then runs what it starts, so the branch is written out.
+        if (done) {
+            TH_TR return later<set_value_t()>(rcvr);
+        }
+        TH_TR return connect_then(
+            [](child_op_t& c) noexcept { return pick_start_later(c); });
+#else
         return either(
             done,
             [&] { return later<set_value_t()>(rcvr); },
             [&] { return connect_then([](child_op_t& c) { return start_later(c); }); });
+#endif
     }
 };
 
@@ -1047,7 +1086,7 @@ struct record {
 };
 template <std::size_t N>
 struct boundary_table : table_base {
-    erased_handle (*resume[N])(void*) noexcept;
+    erased_handle::fn_t resume[N];
     void* (*destination[N])(void*) noexcept; // null for no payload
 };
 
@@ -1104,8 +1143,12 @@ struct boundary_base : record {
         return static_cast<boundary_base*>(static_cast<record*>(k));
     }
     template <class Sig>
-    static erased_handle resume(void* k) noexcept {
+    TH_TC static erased_result resume(void* k) noexcept {
+#if TH_MODE == TH_TAIL
+        TH_TR return later<Sig>(self_of(k)->rcvr);
+#else
         return settle(self_of(k)->rcvr.template complete<Sig>());
+#endif
     }
     template <class Sig>
     static void* dest(void* k) noexcept {
@@ -1153,10 +1196,16 @@ struct boundary_op : boundary_base<completions_of_t<Child, erased_env>, R> {
               erased_receiver<sigs>{opaque<record*>(static_cast<record*>(this))})) {}
 
     // The callee's start, as if called through an entry in another TU.
-    [[gnu::noinline]] static erased_handle start_child(child_op_t* c) noexcept {
+    TH_TC [[gnu::noinline]] static erased_result start_child(child_op_t* c) noexcept {
+#if TH_MODE == TH_TAIL
+        TH_TR return th::start(*c);
+#else
         return settle(th::start(*c));
+#endif
     }
-    TH_INLINE erased_handle start() & noexcept { return start_child(opaque(&child)); }
+    TH_TC TH_INLINE erased_result start() & noexcept {
+        TH_TR return start_child(opaque(&child));
+    }
 };
 
 // A boundary whose callee is compiled separately. Callee declares its
@@ -1179,7 +1228,9 @@ struct remote_op : boundary_base<typename Callee::sigs, R> {
     }
     ~remote_op() { Callee::destroy(frame); }
 
-    TH_INLINE erased_handle start() & noexcept { return Callee::start(frame); }
+    TH_TC TH_INLINE erased_result start() & noexcept {
+        TH_TR return Callee::start(frame);
+    }
 };
 
 template <class Callee, class... Args>
@@ -1291,7 +1342,7 @@ struct root_rcvr : operation_handle<root_rcvr<Sigs, Token>, root_state<Sigs, Tok
     friend base_t;
 
     template <class Sig>
-    TH_INLINE static no_operation resume(state_t& self) noexcept {
+    TH_TC TH_INLINE static no_operation resume(state_t& self) noexcept {
         self.which = int(index_in<Sig, typename state_t::list>);
         return {};
     }
@@ -1349,11 +1400,11 @@ struct bulk_op {
         friend base_t;
 
         template <class Sig>
-        TH_INLINE static auto resume(bulk_op& self) noexcept {
+        TH_TC TH_INLINE static auto resume(bulk_op& self) noexcept {
             if constexpr (same_as<tag_of_t<Sig>, set_value_t>) {
-                return self.template run<Sig>();
+                TH_TR return self.template run<Sig>();
             } else {
-                return later<Sig>(self.rcvr);
+                TH_TR return later<Sig>(self.rcvr);
             }
         }
     };
@@ -1370,10 +1421,10 @@ struct bulk_op {
           child(th::connect(std::move(c), rcvr_t(this))) {}
     bulk_op(bulk_op&&) = delete;
 
-    TH_INLINE auto start() & noexcept { return th::start(child); }
+    TH_TC TH_INLINE auto start() & noexcept { TH_TR return th::start(child); }
 
     template <class Sig>
-    TH_INLINE auto run() noexcept {
+    TH_TC TH_INLINE auto run() noexcept {
         void* p     = destination_of<R, Sig>(rcvr);
         auto  calls = [&] {
             apply_payload<Sig>(p, [&](auto&&... as) {
@@ -1384,7 +1435,7 @@ struct bulk_op {
         };
         if constexpr (bulk_nothrow<F, Shape, Sig>) {
             calls();
-            return later<Sig>(rcvr);
+            TH_TR return later<Sig>(rcvr);
         } else {
             bool ok = true;
             try {
@@ -1395,10 +1446,10 @@ struct bulk_op {
                     exception_ptr(std::current_exception());
                 ok = false;
             }
-            return either(
+            TH_TR return either(
                 ok,
-                [&] { return later<Sig>(rcvr); },
-                [&] { return later<set_error_t(exception_ptr)>(rcvr); });
+                [&]() noexcept { return pick<Sig>(rcvr); },
+                [&]() noexcept { return pick<set_error_t(exception_ptr)>(rcvr); });
         }
     }
 };
@@ -1477,11 +1528,11 @@ struct into_variant_op {
         friend base_t;
 
         template <class Sig>
-        TH_INLINE static auto resume(into_variant_op& self) noexcept {
+        TH_TC TH_INLINE static auto resume(into_variant_op& self) noexcept {
             if constexpr (same_as<tag_of_t<Sig>, set_value_t>) {
-                return self.template wrap<Sig>();
+                TH_TR return self.template wrap<Sig>();
             } else {
-                return later<Sig>(self.rcvr);
+                TH_TR return later<Sig>(self.rcvr);
             }
         }
     };
@@ -1494,10 +1545,10 @@ struct into_variant_op {
         : rcvr(std::move(r)), child(th::connect(std::move(c), rcvr_t(this))) {}
     into_variant_op(into_variant_op&&) = delete;
 
-    TH_INLINE auto start() & noexcept { return th::start(child); }
+    TH_TC TH_INLINE auto start() & noexcept { TH_TR return th::start(child); }
 
     template <class Sig>
-    TH_INLINE auto wrap() noexcept {
+    TH_TC TH_INLINE auto wrap() noexcept {
         constexpr std::size_t I    = index_in<Sig, value_list>;
         void*                 p    = staged.address();
         auto                  make = [&] {
@@ -1509,7 +1560,7 @@ struct into_variant_op {
         if constexpr (values_tuple<Sig>::nothrow) {
             make();
             destroy_payload<Sig>(p);
-            return later<out_sig>(rcvr);
+            TH_TR return later<out_sig>(rcvr);
         } else {
             bool ok = true;
             try {
@@ -1520,10 +1571,10 @@ struct into_variant_op {
                 ok = false;
             }
             destroy_payload<Sig>(p);
-            return either(
+            TH_TR return either(
                 ok,
-                [&] { return later<out_sig>(rcvr); },
-                [&] { return later<set_error_t(exception_ptr)>(rcvr); });
+                [&]() noexcept { return pick<out_sig>(rcvr); },
+                [&]() noexcept { return pick<set_error_t(exception_ptr)>(rcvr); });
         }
     }
 };

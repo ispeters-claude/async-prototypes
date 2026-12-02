@@ -198,13 +198,23 @@ struct coin_sender {
     }
     template <class R>
     struct op {
-        R              rcvr;
-        bool           heads;
-        TH_INLINE auto start() & noexcept {
+        R                    rcvr;
+        bool                 heads;
+        TH_TC TH_INLINE auto start() & noexcept {
+#if TH_MODE == TH_TAIL
+            // A value is put in place before the tail call (see put()).
+            if (heads) {
+                th::put<set_value_t(int)>(rcvr, 1);
+                TH_TR return th::delivered<set_value_t(int), true>(rcvr, true);
+            }
+            th::put<set_error_t(int)>(rcvr, 2);
+            TH_TR return th::delivered<set_error_t(int), true>(rcvr, true);
+#else
             return either(
                 heads,
                 [&] { return th::set_value(rcvr, 1); },
                 [&] { return th::set_error(rcvr, 2); });
+#endif
         }
     };
     template <class R>

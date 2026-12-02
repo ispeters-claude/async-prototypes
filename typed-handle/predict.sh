@@ -6,7 +6,7 @@
 #
 #   ./predict.sh [CXX [N [REPS]]]      e.g. ./predict.sh g++ 20000000 5
 #
-# STDEXEC as for cg.sh.
+# STDEXEC and MODES as for cg.sh.
 set -eu
 CXX=${1:-g++}
 N=${2:-20000000}
@@ -23,8 +23,8 @@ counts() {  # Bcm Bim from a Callgrind output file
 }
 
 printf '%-8s %-15s %8s %7s %7s\n' mode scenario ns/run Bcm/run Bim/run
-for mode in 0 1 2 3; do
-  name=$(echo EAGER ERASED TYPED VARIANT | cut -d' ' -f$((mode + 1)))
+for mode in ${MODES:-0 1 2 3 4}; do
+  name=$(echo EAGER ERASED TYPED VARIANT TAIL | cut -d' ' -f$((mode + 1)))
   "$CXX" -std=c++23 -O2 -DNDEBUG -static -DTH_MODE=$mode -isystem "$STDEXEC" \
     "$DIR/bench.cpp" "$DIR/remote.cpp" -o "$OUT/bench$mode"
   for s in coin_heads coin_alternate coin_random opaque_heads opaque_alternate opaque_random; do

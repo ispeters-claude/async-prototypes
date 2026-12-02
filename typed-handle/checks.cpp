@@ -39,13 +39,23 @@ struct pick_sender {
     }
     template <class R>
     struct op {
-        R              rcvr;
-        bool           first;
-        TH_INLINE auto start() & noexcept {
+        R                    rcvr;
+        bool                 first;
+        TH_TC TH_INLINE auto start() & noexcept {
+#if TH_MODE == TH_TAIL
+            // A value is put in place before the tail call (see put()).
+            if (first) {
+                th::put<set_value_t(int)>(rcvr, 1);
+                TH_TR return th::delivered<set_value_t(int), true>(rcvr, true);
+            }
+            th::put<set_value_t(string)>(rcvr, string("one"));
+            TH_TR return th::delivered<set_value_t(string), true>(rcvr, true);
+#else
             return either(
                 first,
                 [&] { return th::set_value(rcvr, 1); },
                 [&] { return th::set_value(rcvr, string("one")); });
+#endif
         }
     };
     template <class R>
@@ -82,9 +92,15 @@ struct throw_mid_sender {
     }
     template <class R>
     struct op {
-        R              rcvr;
-        TH_INLINE auto start() & noexcept {
+        R                    rcvr;
+        TH_TC TH_INLINE auto start() & noexcept {
+#if TH_MODE == TH_TAIL
+            using Sig = set_value_t(counted, flaky, counted);
+            bool ok   = th::put<Sig>(rcvr, counted(), flaky(), counted());
+            TH_TR return th::delivered<Sig, false>(rcvr, ok);
+#else
             return th::set_value(rcvr, counted(), flaky(), counted());
+#endif
         }
     };
     template <class R>
@@ -101,8 +117,15 @@ struct int_error_sender {
     }
     template <class R>
     struct op {
-        R              rcvr;
-        TH_INLINE auto start() & noexcept { return th::set_error(rcvr, 7); }
+        R                    rcvr;
+        TH_TC TH_INLINE auto start() & noexcept {
+#if TH_MODE == TH_TAIL
+            th::put<set_error_t(int)>(rcvr, 7);
+            TH_TR return th::delivered<set_error_t(int), true>(rcvr, true);
+#else
+            return th::set_error(rcvr, 7);
+#endif
+        }
     };
     template <class R>
     op<R> connect(R rcvr) && noexcept {
@@ -126,7 +149,7 @@ struct stop_waiter_sender {
         R                                             rcvr;
         std::optional<inplace_stop_callback<on_stop>> callback;
 
-        TH_INLINE no_operation start() & noexcept {
+        TH_TC TH_INLINE no_operation start() & noexcept {
             callback.emplace(get_stop_token(th::get_env(rcvr)), on_stop{this});
             return {};
         }
@@ -146,9 +169,15 @@ struct read_scheduler_sender {
     }
     template <class R>
     struct op {
-        R              rcvr;
-        TH_INLINE auto start() & noexcept {
+        R                    rcvr;
+        TH_TC TH_INLINE auto start() & noexcept {
+#if TH_MODE == TH_TAIL
+            using Sig = set_value_t(scheduler_of_t<env_of_t<R>>);
+            th::put<Sig>(rcvr, get_scheduler(th::get_env(rcvr)));
+            TH_TR return th::delivered<Sig, true>(rcvr, true);
+#else
             return th::set_value(rcvr, get_scheduler(th::get_env(rcvr)));
+#endif
         }
     };
     template <class R>
@@ -183,6 +212,8 @@ const char* mode_name() {
         return "ERASED";
     case TH_TYPED:
         return "TYPED";
+    case TH_TAIL:
+        return "TAIL";
     default:
         return "VARIANT";
     }
@@ -203,7 +234,7 @@ struct tally_rcvr : operation_handle<tally_rcvr<I>, std::size_t> {
     friend base_t;
 
     template <class Sig>
-    TH_INLINE static no_operation resume(std::size_t& self) noexcept {
+    TH_TC TH_INLINE static no_operation resume(std::size_t& self) noexcept {
         self = I;
         return {};
     }

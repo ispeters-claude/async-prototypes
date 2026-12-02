@@ -36,6 +36,11 @@
 // typed handle whose own chain can come back to it heads a loop of known
 // types, which runs as a loop. run() loops over erased handles until there
 // is nothing left.
+//
+// TAIL mode (see the README) needs Robert Leahy's tail returns in GCC. There
+// a delivery from inside another is a guaranteed tail call, so nothing comes
+// back but no_operation, and an erased handle's function is tail_callable.
+// Handles remain only to name what a branch (either()) calls next.
 #pragma once
 
 #include <algorithm>
@@ -59,8 +64,21 @@
 #define TH_ERASED 1  // defer every delivery as an erased handle
 #define TH_TYPED 2   // defer every delivery as a typed handle
 #define TH_VARIANT 3 // as TYPED, but a branch is a choice of typed handles
+#define TH_TAIL 4    // as EAGER, but every delivery is a guaranteed tail call
 #ifndef TH_MODE
     #define TH_MODE TH_TYPED
+#endif
+
+// In TAIL mode, a delivery from inside another is a tail return
+// ([[gnu::tail_return]], from Robert Leahy's GCC branch), and every function
+// that makes one is tail_callable. TH_TC marks such a function; TH_TR marks
+// such a return. Both are empty in the other modes, which compile as before.
+#if TH_MODE == TH_TAIL
+    #define TH_TC [[gnu::tail_callable]]
+    #define TH_TR [[gnu::tail_return]]
+#else
+    #define TH_TC
+    #define TH_TR
 #endif
 
 #include <exec/completion_signatures.hpp>
@@ -77,17 +95,40 @@ using completion_signatures = stdexec::completion_signatures<Sigs...>;
 template <class... Ts>
 class operation_handle;
 
+// Nothing to run. Its conversion to the erased handle is defined below.
+struct no_operation {
+    constexpr operator operation_handle<>() const noexcept;
+};
+
+// What an erased handle's function returns: the next erased handle to run,
+// or in TAIL mode nothing, since the function tail-calls whatever comes next
+// and returns only when the chain ends.
+#if TH_MODE == TH_TAIL
+using erased_result = no_operation;
+#else
+using erased_result = operation_handle<>;
+#endif
+
 // The erased handle: returned in two registers on x86-64 and AArch64.
 template <>
 class operation_handle<> {
   public:
-    using fn_t = operation_handle (*)(void*) noexcept;
+#if TH_MODE == TH_TAIL
+    using fn_t = erased_result (*)(void*) noexcept [[gnu::tail_callable]];
+#else
+    using fn_t = erased_result (*)(void*) noexcept;
+#endif
 
     constexpr operation_handle() noexcept = default;
     constexpr operation_handle(fn_t fn, void* data) noexcept : fn_(fn), data_(data) {}
 
-    explicit         operator bool() const noexcept { return fn_ != nullptr; }
-    operation_handle operator()() const noexcept { return fn_(data_); }
+    explicit      operator bool() const noexcept { return fn_ != nullptr; }
+    erased_result operator()() const noexcept { return fn_(data_); }
+
+    // Runs h (which mustn't be empty) as a tail call.
+    TH_TC TH_INLINE static erased_result invoke(operation_handle h) noexcept {
+        TH_TR return h.fn_(h.data_);
+    }
 
     friend bool operator==(operation_handle, operation_handle) = default;
 
@@ -98,9 +139,7 @@ class operation_handle<> {
 
 using erased_handle = operation_handle<>;
 
-struct no_operation {
-    constexpr operator erased_handle() const noexcept { return {}; }
-};
+constexpr no_operation::operator erased_handle() const noexcept { return {}; }
 
 template <class H>
 inline constexpr bool is_erased = std::same_as<H, erased_handle>;
@@ -115,6 +154,13 @@ TH_INLINE erased_handle settle(operation_handle<Op> h) noexcept;
 template <class R, class Tag, class... Args>
 TH_INLINE erased_handle settle(operation_handle<R, Tag(Args...)> h) noexcept;
 
+#if TH_MODE == TH_TAIL
+// Run a handle as a tail call: what every deferred delivery becomes in TAIL
+// mode.
+template <class H>
+TH_TC TH_INLINE no_operation go(H h) noexcept;
+#endif
+
 // Start Op.
 template <operation_state Op>
 class operation_handle<Op> {
@@ -123,12 +169,21 @@ class operation_handle<Op> {
 
     TH_INLINE decltype(auto) operator()() const noexcept { return op_->start(); }
 
+    // Runs h as a tail call (in TAIL mode; a plain call otherwise).
+    TH_TC TH_INLINE static decltype(auto) invoke(operation_handle h) noexcept {
+        TH_TR return h.op_->start();
+    }
+
     // Erasure: {a function for this Op, the operation as data}.
     operator erased_handle() const noexcept { return {&thunk, static_cast<void*>(op_)}; }
 
   private:
-    static erased_handle thunk(void* data) noexcept {
+    TH_TC static erased_result thunk(void* data) noexcept {
+#if TH_MODE == TH_TAIL
+        TH_TR return go(operation_handle(static_cast<Op*>(data)));
+#else
         return settle(operation_handle(static_cast<Op*>(data)));
+#endif
     }
 
     Op* op_;
@@ -158,8 +213,8 @@ class operation_handle<R, Op> {
 
     // The one place the pointer goes back to Op*.
     template <class Sig>
-    TH_INLINE static auto run(void* op) noexcept {
-        return R::template resume<Sig>(*static_cast<Op*>(op));
+    TH_TC TH_INLINE static auto run(void* op) noexcept {
+        TH_TR return R::template resume<Sig>(*static_cast<Op*>(op));
     }
 
     Op* op_;
@@ -174,6 +229,11 @@ class operation_handle<R, Tag(Args...)> {
         return R::template run<Tag(Args...)>(op_);
     }
 
+    // Runs h as a tail call (in TAIL mode; a plain call otherwise).
+    TH_TC TH_INLINE static decltype(auto) invoke(operation_handle h) noexcept {
+        TH_TR return R::template run<Tag(Args...)>(h.op_);
+    }
+
     // Erasure: {a function for this R and signature, the operation as data}.
     operator erased_handle() const noexcept { return {&thunk, op_}; }
 
@@ -183,8 +243,12 @@ class operation_handle<R, Tag(Args...)> {
 
     TH_INLINE explicit operation_handle(void* op) noexcept : op_(op) {}
 
-    static erased_handle thunk(void* data) noexcept {
+    TH_TC static erased_result thunk(void* data) noexcept {
+#if TH_MODE == TH_TAIL
+        TH_TR return go(operation_handle(data));
+#else
         return settle(operation_handle(data));
+#endif
     }
 
     void* op_;
@@ -438,13 +502,35 @@ TH_INLINE erased_handle settle(choice<Hs...> h) noexcept {
 TH_INLINE erased_handle settle(erased_handle h) noexcept { return h; }
 TH_INLINE erased_handle settle(no_operation) noexcept { return {}; }
 
-// The driver: whoever is at the bottom of the machine stack.
+#if TH_MODE == TH_TAIL
+template <class H>
+TH_TC TH_INLINE no_operation go(H h) noexcept {
+    if constexpr (is_none<H>) {
+        return {};
+    } else if constexpr (is_erased<H>) {
+        if (!h) {
+            return {};
+        }
+        TH_TR return erased_handle::invoke(h);
+    } else {
+        TH_TR return H::invoke(h);
+    }
+}
+#endif
+
+// The driver: whoever is at the bottom of the machine stack. In TAIL mode
+// there is nothing to loop over: a chain of tail calls returns here only
+// when it ends.
 template <class H>
 TH_INLINE void run(H h) noexcept {
+#if TH_MODE == TH_TAIL
+    go(h);
+#else
     erased_handle e = settle(h);
     while (e) {
         e = e();
     }
+#endif
 }
 
 // The common type of handles: the same handle; or, for two different ones,
@@ -515,7 +601,20 @@ struct common_handle<A, B, Rest...> : common_handle<typename merge<A, B>::type, 
 template <class... Hs>
 using common_handle_t = typename common_handle<Hs...>::type;
 
-// A branch between two handles.
+// A branch between two handles. In TAIL mode f and g return handles that
+// either() runs as tail calls: a closure that is a parameter can't make the
+// tail call itself, since it is destroyed before the call (so its branches
+// use pick, pick_start and pick_start_later, below, which return handles in
+// TAIL mode and are later, start and start_later otherwise).
+#if TH_MODE == TH_TAIL
+template <class F, class G>
+TH_TC TH_INLINE no_operation either(bool first, F f, G g) noexcept {
+    if (first) {
+        TH_TR return go(f());
+    }
+    TH_TR return go(g());
+}
+#else
 template <class F, class G>
 TH_INLINE auto either(bool first, F f, G g) noexcept
     -> common_handle_t<std::invoke_result_t<F>, std::invoke_result_t<G>> {
@@ -524,9 +623,13 @@ TH_INLINE auto either(bool first, F f, G g) noexcept
     }
     return g();
 }
+#endif
 
 // A branch among N handles: f.template operator()<I>() for the I equal to i,
 // which must be less than N.
+// Not in TAIL mode, whose branches by index are written out (see
+// continues_on_op::deliver in sched.hpp).
+#if TH_MODE != TH_TAIL
 template <class H, std::size_t I, std::size_t N, class F>
 TH_INLINE H by_index_(int i, F& f) noexcept {
     if constexpr (I + 1 == N) {
@@ -546,6 +649,7 @@ TH_INLINE auto by_index(int i, F f) noexcept {
     }(std::make_index_sequence<N>{}))::type;
     return by_index_<H, 0, N>(i, f);
 }
+#endif
 
 // A receiver r of type R provides
 //
@@ -560,8 +664,12 @@ TH_INLINE auto by_index(int i, F f) noexcept {
 // mode shows. EAGER runs the completion at once (the call nests), unless the
 // receiver handed back an erased handle; the others return the handle.
 template <class Sig, class R>
-TH_INLINE auto later(R& rcvr) noexcept {
+TH_TC TH_INLINE auto later(R& rcvr) noexcept {
+#if TH_MODE == TH_TAIL
+    TH_TR return go(rcvr.template complete<Sig>());
+#else
     auto h = rcvr.template complete<Sig>();
+#endif
 #if TH_MODE == TH_EAGER
     if constexpr (is_erased<decltype(h)>) {
         return h;
@@ -570,15 +678,15 @@ TH_INLINE auto later(R& rcvr) noexcept {
     }
 #elif TH_MODE == TH_ERASED
     return erased_handle(h);
-#else // TYPED, VARIANT
+#elif TH_MODE != TH_TAIL // TYPED, VARIANT
     return h;
 #endif
 }
 
 template <class Op>
-TH_INLINE auto start_later(Op& op) noexcept {
-#if TH_MODE == TH_EAGER
-    return op.start();
+TH_TC TH_INLINE auto start_later(Op& op) noexcept {
+#if TH_MODE == TH_EAGER || TH_MODE == TH_TAIL
+    TH_TR return op.start();
 #elif TH_MODE == TH_ERASED
     return erased_handle(operation_handle<Op>(&op));
 #else // TYPED, VARIANT
@@ -588,8 +696,52 @@ TH_INLINE auto start_later(Op& op) noexcept {
 
 // Starting in tail position is a plain call: start's result is the caller's.
 template <class Op>
-TH_INLINE auto start(Op& op) noexcept {
-    return op.start();
+TH_TC TH_INLINE auto start(Op& op) noexcept {
+    TH_TR return op.start();
+}
+
+// What a function that took a picked handle does with it: in TAIL mode, run
+// it as a tail call; otherwise hand it back.
+#if TH_MODE == TH_TAIL
+// Not always_inline: a loop's cycle (repeat_until's restart) passes through
+// here, and a cycle of always_inline functions can't be compiled. EAGER's
+// cycle is cut at the same place, by connect_then's lambda.
+template <class H>
+TH_TC inline no_operation run_picked(H h) noexcept {
+    TH_TR return go(h);
+}
+#else
+template <class H>
+TH_INLINE H run_picked(H h) noexcept {
+    return h;
+}
+#endif
+
+// later, start_later and start for a branch of either(): in TAIL mode they
+// return the handle, for either() to run.
+template <class Sig, class R>
+TH_INLINE auto pick(R& rcvr) noexcept {
+#if TH_MODE == TH_TAIL
+    return rcvr.template complete<Sig>();
+#else
+    return later<Sig>(rcvr);
+#endif
+}
+template <class Op>
+TH_INLINE auto pick_start_later(Op& op) noexcept {
+#if TH_MODE == TH_TAIL
+    return operation_handle<Op>(&op);
+#else
+    return start_later(op);
+#endif
+}
+template <class Op>
+TH_INLINE auto pick_start(Op& op) noexcept {
+#if TH_MODE == TH_TAIL
+    return operation_handle<Op>(&op);
+#else
+    return th::start(op);
+#endif
 }
 
 template <class S, class R>

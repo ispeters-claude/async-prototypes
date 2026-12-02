@@ -33,8 +33,12 @@ void remote_inc::connect(void* frame, record* k, int x) noexcept {
     ::new (frame) op_t<remote_inc, inc_child>(
         th::connect(then(just(x), inc), erased_receiver<sigs>{k}));
 }
-erased_handle remote_inc::start(void* frame) noexcept {
+TH_TC erased_result remote_inc::start(void* frame) noexcept {
+#if TH_MODE == TH_TAIL
+    TH_TR return th::start(*static_cast<op_t<remote_inc, inc_child>*>(frame));
+#else
     return settle(th::start(*static_cast<op_t<remote_inc, inc_child>*>(frame)));
+#endif
 }
 void remote_inc::destroy(void* frame) noexcept {
     std::destroy_at(static_cast<op_t<remote_inc, inc_child>*>(frame));
@@ -44,9 +48,13 @@ void remote_inc_checked::connect(void* frame, record* k, int x) noexcept {
     ::new (frame) op_t<remote_inc_checked, checked_child>(
         th::connect(then(just_unless_stopped(x), inc), erased_receiver<sigs>{k}));
 }
-erased_handle remote_inc_checked::start(void* frame) noexcept {
+TH_TC erased_result remote_inc_checked::start(void* frame) noexcept {
+#if TH_MODE == TH_TAIL
+    TH_TR return th::start(*static_cast<op_t<remote_inc_checked, checked_child>*>(frame));
+#else
     return settle(
         th::start(*static_cast<op_t<remote_inc_checked, checked_child>*>(frame)));
+#endif
 }
 void remote_inc_checked::destroy(void* frame) noexcept {
     std::destroy_at(static_cast<op_t<remote_inc_checked, checked_child>*>(frame));

@@ -1,4 +1,4 @@
-# Typed operation handles (2026-11-22; generalized 2026-11-23; asynchronous completion and adaptors 2026-11-27)
+# Typed operation handles (2026-11-22; generalized 2026-11-23; asynchronous completion and adaptors 2026-11-27; tail returns 2026-12-01)
 
 D4481's `operation_handle` is one erased type: whatever `start` or a
 completion hands back to be run next. This experiment adds a typed handle
@@ -57,12 +57,13 @@ Everything under "Observed" was run or measured. "Reading" is inference.
 | `bench.cpp`, `cg.sh` | Scenarios, and instruction counts under Callgrind |
 | `predict.sh` | Wall-clock time and simulated mispredictions for completions that go one way or the other unpredictably |
 
-## Four modes
+## Five modes
 
-Each program is built with one `TH_MODE`. Only `later()` and `start_later()`
-in `handle.hpp`, which defer a delivery from inside another, the common type
-of two handles, and one named return type in `repeat_until` (see 10 below)
-depend on it.
+Each program is built with one `TH_MODE`. In the first four, only `later()`
+and `start_later()` in `handle.hpp`, which defer a delivery from inside
+another, the common type of two handles, and one named return type in
+`repeat_until` (see 10 below) depend on it. TAIL, added later, needs a
+compiler with tail returns and touches more; see "Tail returns" below.
 
 | Mode | A delivery from inside another | Where two outcomes meet |
 |---|---|---|
@@ -70,6 +71,7 @@ depend on it.
 | `ERASED` (1) | returns `operation_handle<>` | erased |
 | `TYPED` (2) | returns the typed handle | erased |
 | `VARIANT` (3) | returns the typed handle | a `choice<Hs...>` of every typed handle that can come back, with an index |
+| `TAIL` (4) | is a guaranteed tail call (`[[gnu::tail_return]]`); otherwise as EAGER | each branch makes its own tail call |
 
 ## Completions and their payloads
 
@@ -549,8 +551,191 @@ nanosecond are noise):
     under Clang the most, then TYPED under GCC), against 5.5 to 6.4 for a
     random one. The machine's predictors mostly learn alternation.
 
+## Tail returns (TAIL mode, 2026-12-01)
+
+Robert Leahy has drafted wording for guaranteed tail calls in C++
+(`tail_return`, `try_tail_return`, and a `tail_callable` attribute) and
+prototyped them in GCC as `[[gnu::tail_callable]]`, `[[gnu::tail_return]]`
+and `[[gnu::try_tail_return]]`
+([gcc-mirror/gcc@799f83b](https://github.com/gcc-mirror/gcc/commit/799f83bb9d3d03fb834accb279b446443bc50816),
+x86-64 only). In that prototype `tail_callable` selects a callee-pops
+calling convention and is part of the function type. Robert's claim is that a
+tail-returning stdexec is stdexec with tail-return attributes sprinkled
+around. If so, tail returns could replace the handle that `start` and the
+completions return: the handle exists so that a delivery made from inside
+another doesn't nest.
+
+TAIL mode tests that here. It is EAGER with every delivery from inside
+another made a guaranteed tail call, and every function that makes one
+`tail_callable` (`TH_TR` and `TH_TC` in the source, empty in the other
+modes). Against EAGER the one variable is the guarantee; against VARIANT it
+is how control reaches the next delivery. Result destinations, the erased
+boundary's record and the algorithms' logic are unchanged, and modes 0 to 3
+compile to the same instruction counts as before the change (checked with
+the compiler below, before and after).
+
+Built with that commit on GCC trunk (`17.0.0 20261128`), configured
+`--enable-languages=c,c++ --disable-bootstrap`. Every number in this section
+is from that compiler, for every mode, on the same VM, so they differ from
+the tables above (GCC 13.3). Clang can't build TAIL mode, and `CMakeLists.txt`
+adds it only where the compiler accepts the attributes.
+
+### What it took
+
+35. **Mostly attributes, but not only.** In the library (`algos.hpp`,
+    `payload.hpp`, `sched.hpp`, the remote callee) 52 functions are
+    `tail_callable` and 76 returns are tail returns, counting the helpers
+    TAIL mode added, and 14 branches of `either()` call `pick` where they
+    called `later` (the same function outside TAIL mode). Thirteen functions
+    had to be rewritten, for the reasons below, each diagnosed by the
+    compiler unless noted:
+    - *A closure can't make the tail call on a branch.* A closure is a
+      parameter or a local, destroyed before the call ("`tail_return` call
+      on local object 'f'"). So in TAIL mode `either()`'s branches return
+      handles and `either()` makes the tail call to the one chosen; so do
+      `repeat_until`'s `connect_then` and its callers. The typed handles
+      survive as a library device, naming what to call next, but appear in
+      no signature: every delivery returns `no_operation`.
+    - *A library function that isn't `tail_callable` can't be tail-called.*
+      `just` delivered through `std::apply`; in TAIL mode it indexes its
+      tuple itself.
+    - *A value can't reach a completion's tail call by reference.* A
+      temporary, or a local of the caller, is gone by the time the call is
+      made ("temporary", "reference to local"). Originating a completion
+      became two steps: `put()` constructs the payload at the destination,
+      then `delivered()` tail-calls the completion. That is result
+      destinations under another name. The algorithms needed no change for
+      this, since their values were already at destinations or in
+      operation states; the test leaves that complete with literals did.
+    - *A potentially-throwing argument can't be evaluated in a tail call
+      from a `noexcept` function.* Connecting the next child (`let_value`,
+      `repeat_until`) moved out of the call into a statement before it.
+    - *A closure that refers to a local of the caller can't be passed to
+      the tail call.* Two branches captured a local by reference
+      (`let_value`'s `s`, `connect_then`'s `c`); GCC rejected both ("refers
+      to local 's', which is destroyed"), and they now capture by value.
+      Under the wording this would compile and be undefined behaviour (see
+      "Wording against implementation").
+    - *A cycle of `always_inline` functions doesn't compile.*
+      `repeat_until`'s restart passes through one function that isn't
+      `always_inline` (`run_picked`), as EAGER's passes through a lambda.
+      Not a diagnostic from the tail-return checks: GCC's ordinary "inlining
+      failed" error, at `-O0` only.
+
+    And one change of type: the erased boundary's resume table and the
+    queue's erased handles hold pointers to `tail_callable` functions,
+    which in GCC's prototype are a different type with a different calling
+    convention.
+
+### What it measured
+
+36. **The stack stays flat at every optimization level.** `repeat_until`
+    counting to 10 and to 1000 (`checks.cpp`; no sanitizers, which the
+    compiler was built without, so the `-O0` row isn't comparable with the
+    one in 8):
+
+    | Build | EAGER | ERASED | TYPED | VARIANT | TAIL |
+    |---|---|---|---|---|---|
+    | `-O0` | 7,056 B; 783,216 B | 0 B; 0 B | 432 B; 432 B | 0 B; 0 B | 0 B; 0 B |
+    | `-O2` | 32 B; 32 B | 0 B; 0 B | 32 B; 32 B | 0 B; 0 B | 0 B; 0 B |
+
+37. **TAIL costs what EAGER costs, and less where an erased handle used to
+    come back.** Instructions and indirect branches per run, as `cg.sh`
+    reports them (the indirect count includes `bench`'s own call), with
+    GCC's default inlining parameters, then with
+    `--param large-stack-frame-growth=10000 --param max-inline-insns-auto=1000`
+    (see 29):
+
+    | Scenario | EAGER | VARIANT | TAIL | raised: EAGER / VARIANT / TAIL | Indirect: E / V / T |
+    |---|---|---|---|---|---|
+    | `chain4` | 8 | 8 | 8 | 8 / 8 / 8 | 1 / 1 / 1 |
+    | `chain4_throwing` | 34 | 65 | 13 | 13 / 58 / 13 | 1 / 1 / 1 |
+    | `let` | 8 | 8 | 8 | 8 / 8 / 8 | 1 / 1 / 1 |
+    | `both` | 58 | 60 | 58 | 58 / 60 / 58 | 1 / 1 / 1 |
+    | `boundary` | 62 | 62 | 53 | 62 / 62 / 53 | 3 / 3 / 3 |
+    | `repeat` (per iteration) | 12.3 | 25 | 12 | 12.3 / 25 / 12 | 0 / 0 / 0 |
+    | `chain4_checked` | 37 | 38 | 37 | 37 / 38 / 37 | 1 / 1 / 1 |
+    | `both_live` | 135 | 137 | 135 | 123 / 125 / 123 | 1 / 1 / 1 |
+    | `both_checked` | 149 | 157 | 149 | 135 / 143 / 135 | 1 / 1 / 1 |
+    | `boundary_checked` | 82 | 86 | 75 | 82 / 86 / 75 | 4 / 4 / 4 |
+    | `repeat_checked` | 31 | 37 | 31 | 31 / 37 / 31 | 0 / 0 / 0 |
+    | `scheduled` (per iteration) | 233 | 236 | 227 | 233 / 236 / 227 | 1 / 1 / 1 |
+    | `hopped` (per iteration) | 246 | 247 | 239 | 246 / 247 / 239 | 1 / 1 / 1 |
+    | `remote` | 69 | 69 | 59 | 69 / 69 / 59 | 3 / 3 / 3 |
+    | `remote_checked` | 88 | 92 | 81 | 88 / 92 / 81 | 4 / 4 / 4 |
+
+    TAIL is never worse than EAGER or VARIANT. With the limits raised it
+    equals EAGER except in the six scenarios that cross an erased boundary
+    or a queue, where it saves 6 to 10 instructions with the same indirect
+    branches. Reading, not isolated: in EAGER an erased handle comes back to
+    the driver, which loops to run it; in TAIL the erased function is jumped
+    to. With default parameters, `chain4_throwing`'s 34 against 13 is GCC's
+    inliner: EAGER's `run_root` isn't inlined ("large-stack-frame-growth
+    limit reached"); raised, EAGER is 13 too. (Reading: TAIL's frames are
+    smaller because nothing stays live across a delivery.)
+38. **TAIL makes the smallest code and compiles as fast as EAGER.**
+    `bench.cpp` at `-O2`, `.text` of the object file and compile time (two
+    runs):
+
+    | | EAGER | ERASED | TYPED | VARIANT | TAIL |
+    |---|---|---|---|---|---|
+    | `.text` | 14,834 B | 19,224 B | 16,975 B | 15,571 B | 13,731 B |
+    | Compile | 5.9–6.0 s | 6.4–6.6 s | 6.3–6.5 s | 6.9–7.0 s | 6.0–6.1 s |
+
+39. **Unpredictable completions cost in TAIL what they cost in EAGER.**
+    `predict.sh` (20,000,000 runs, best of 5): TAIL is within 0.1 ns of
+    EAGER in every coin scenario (`coin_random` 9.15 against 9.09 ns,
+    `opaque_random` 14.29 against 14.22), and has EAGER's branchless
+    `coin_random`. VARIANT under this GCC doesn't (16.88 ns, 0.5 simulated
+    mispredictions per run).
+40. **No return type is deduced from the chain, so TAIL compiles what
+    EAGER can't.** Every delivery returns `no_operation`, fixed by `go()`,
+    `either()` and `run_picked()`. So `again()` deduces its own type (the
+    `deduced.4` program), and a `then` around a `repeat_until` whose child is
+    scheduled compiles and runs (checked with a throw-away program, not
+    added to `checks.cpp`), as in the deferred modes (10).
+
+### Wording against implementation
+
+Seen in the GCC prototype's tests and diagnostics, against Robert's wording
+draft of 2026-11-30:
+
+- GCC requires the function that contains a tail return to be
+  `tail_callable`; the wording requires that only of the callee.
+- GCC makes `tail_callable` part of the function type, so a pointer to a
+  `tail_callable` function doesn't convert to an ordinary pointer to
+  function; the wording's example accepts `handler_t plain = &dispatch;`.
+- GCC rejects passing to a tail call a closure that refers to a local of
+  the caller. The wording's condition 3d covers only reference parameters
+  and `&` arguments, so it would accept that call, and using the closure
+  would be undefined behaviour (its note 9).
+
+### What TAIL mode doesn't show
+
+- TAIL's checks ran without ASan and UBSan, which the compiler was built
+  without. Every check passes at `-O0` and `-O2`, also under Valgrind's
+  Memcheck, which found nothing; Memcheck doesn't see a stack slot reused
+  while something still points at it, the hazard of a tail call.
+- One compiler, one target (x86-64), one VM.
+- Whether generic code can accept a receiver it doesn't know to be
+  `tail_callable`. Here every receiver is the library's or the tests', all
+  marked. Against an unmarked one, `tail_return` is ill-formed ("callee ...
+  is not declared 'tail_callable'"), and `try_tail_return` falls back to an
+  ordinary call, without a diagnostic where the failure depends on a
+  template argument, so the stack bound would be silently lost. Neither
+  the wording nor the prototype offers a way to ask. Not built.
+
 ## Reading
 
+- With tail returns (TAIL mode), the continuation half of the protocol no
+  longer needs a returned handle: TAIL has the bounded stack handles were
+  introduced for, at EAGER's cost and code size, and costs less than any
+  handle mode where an erased handle used to come back (36 to 38). What it
+  doesn't replace is result destinations; it makes them necessary, since a
+  value can't cross a tail call by reference (35). Robert's "sprinkled
+  attributes" held for most of the library, but thirteen functions needed
+  rewriting, and each kind is something an author of senders would have
+  to know.
 - The typed handle earns its keep where a delivery has exactly one possible
   outcome, which is most pass-through layers and every function that can't
   throw: there it costs what nesting costs, without relying on the optimizer
@@ -583,8 +768,9 @@ nanosecond are noise):
 
 ## What it doesn't show
 
-- The timings are from one shared VM with one microarchitecture; nothing
-  measures code size or compile time across the modes.
+- The timings are from one shared VM with one microarchitecture; code size
+  and compile time across the modes are measured once, with one compiler
+  (38).
 - Completion on other threads is checked, not measured: the counts are for
   a `run_loop` drained on its own thread. Nothing measures contention or
   wall-clock time, and the queue is a plain mutex and condition variable.

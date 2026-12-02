@@ -15,7 +15,7 @@ struct remote_inc {
     static constexpr std::size_t size  = 40;
     static constexpr std::size_t align = alignof(void*);
     static void                  connect(void* frame, record* k, int x) noexcept;
-    static erased_handle         start(void* frame) noexcept;
+    TH_TC static erased_result   start(void* frame) noexcept;
     static void                  destroy(void* frame) noexcept;
 };
 
@@ -25,7 +25,7 @@ struct remote_inc_checked {
     static constexpr std::size_t size  = 40;
     static constexpr std::size_t align = alignof(void*);
     static void                  connect(void* frame, record* k, int x) noexcept;
-    static erased_handle         start(void* frame) noexcept;
+    TH_TC static erased_result   start(void* frame) noexcept;
     static void                  destroy(void* frame) noexcept;
 };
 
