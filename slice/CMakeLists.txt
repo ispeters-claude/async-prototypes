@@ -225,3 +225,42 @@ foreach(inl 0 1)
     endforeach()
     target_sources(async_prototypes.slice.checks_extra.${inl} PRIVATE stores.cpp)
 endforeach()
+
+# TAIL (4), where the compiler has Robert Leahy's tail returns
+# ([[gnu::tail_callable]], [[gnu::tail_return]]; see the README): the checks
+# in every destination design, the reduced layer, the checks beyond the
+# spine, the adaptor and machine stack depth. Other compilers ignore unknown
+# attributes with a warning, hence -Werror.
+include(CheckCXXSourceCompiles)
+set(CMAKE_REQUIRED_FLAGS "-Werror")
+check_cxx_source_compiles(
+    "[[gnu::tail_callable]] int f(int x) { return x; }
+     [[gnu::tail_callable]] int g(int x) { [[gnu::tail_return]] return f(x); }
+     int main() { return g(0); }"
+    ASYNC_PROTOTYPES_HAVE_TAIL_RETURN
+)
+unset(CMAKE_REQUIRED_FLAGS)
+if(ASYNC_PROTOTYPES_HAVE_TAIL_RETURN)
+    function(slice_tail name)
+        set(target async_prototypes.slice.${name})
+        add_executable(${target})
+        target_sources(${target} PRIVATE ${ARGV1})
+        target_compile_definitions(${target} PRIVATE TH_MODE=4 ${ARGV2})
+        target_link_libraries(${target} PRIVATE async_prototypes.stdexec.5afe072)
+        add_test(NAME slice.${name} COMMAND ${target})
+    endfunction()
+    foreach(dest 0 1 2 3)
+        foreach(inl 0 1)
+            slice_tail(checks.4.${dest}.${inl} "checks.cpp;stores.cpp"
+                       "SLICE_DEST=${dest};TH_INLINE_RECEIVERS=${inl};SLICE_COUNT")
+        endforeach()
+    endforeach()
+    slice_tail(checks.reduced.4 "checks.cpp;stores.cpp"
+               "SLICE_COUNT;SLICE_NO_LIVE_FLAGS;SLICE_ARGS_BY_REF;SLICE_DIRECT_ENTRY")
+    foreach(inl 0 1)
+        slice_tail(checks_extra.4.${inl} "checks_extra.cpp;stores.cpp"
+                   "TH_INLINE_RECEIVERS=${inl};SLICE_COUNT")
+        slice_tail(adapt_bench.4.${inl} "adapt_bench.cpp" "TH_INLINE_RECEIVERS=${inl};SLICE_COUNT")
+    endforeach()
+    slice_tail(stack_depth.4 "stack_depth.cpp;stores.cpp" "SLICE_STACK_DEPTH")
+endif()

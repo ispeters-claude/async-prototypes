@@ -90,7 +90,7 @@ struct fn_table_base {
 };
 template <std::size_t N>
 struct fn_table : fn_table_base {
-    erased_handle (*resume[N])(void*) noexcept;
+    erased_handle::fn_t resume[N]; // tail_callable in TAIL mode
 #if SLICE_DEST == SLICE_DEST_CHAIN || SLICE_DEST == SLICE_DEST_ONCE
     void* (*destination[N])(void*) noexcept; // null for no payload
 #endif
@@ -136,6 +136,12 @@ struct fn_entry {
     void* (*prepare)(const void* obj, args_t* args, fn_record<N>* k,
                      strand* sp) SLICE_CONNECT_NOEXCEPT;
     erased_handle (*start)(void* op) noexcept;
+#elif TH_MODE == TH_TAIL
+    // A tail call: it returns only when the chain it starts ends or waits.
+    erased_result (*submit)(const void*     obj,
+                            args_t*         args,
+                            fn_record<N>* k SLICE_OUT_PARAM,
+                            strand*         sp) noexcept [[gnu::tail_callable]];
 #else
     erased_handle (*submit)(const void* obj, args_t* args, fn_record<N>* k SLICE_OUT_PARAM,
                             strand* sp) noexcept;
@@ -299,10 +305,15 @@ struct owned_op {
         }
         // The child's code has returned by the time this runs.
         template <class Sig>
-        TH_INLINE static auto resume(owned_op& self) noexcept {
+        TH_TC TH_INLINE static auto resume(owned_op& self) noexcept {
             R r = std::move(self.rcvr);
             std::destroy_at(&self);
+#if TH_MODE == TH_TAIL
+            // r is a local: its handle, not r, reaches the tail call.
+            TH_TR return go(r.template complete<Sig>());
+#else
             return later<Sig>(r);
+#endif
         }
         TH_INLINE static erased_handle abandon_for(owned_op& self) noexcept {
             R r = std::move(self.rcvr);
@@ -320,6 +331,31 @@ struct owned_op {
 };
 
 // Not noexcept where a push can fail: the failure goes to the entry point.
+#if TH_MODE == TH_TAIL
+// In TAIL mode the sender is a local of the entry point, which the tail call
+// outlives. A sender that submits itself does it from its parts, by value
+// (S::submit_parts(rcvr, parts...), where S::parts is a tuple of them): its
+// own member function would be called on a local, and a class that isn't
+// trivially copyable (std::tuple isn't) is passed by the address of a copy
+// in the caller's frame. Any other sender is connected on the strand here,
+// before the tail call (connect_pushed), and the tail call starts it.
+template <class S>
+inline constexpr bool submits_by_parts = requires { typename S::parts_t; };
+
+template <class S, class R>
+TH_INLINE auto& connect_pushed(S&& sndr, R rcvr) noexcept {
+    using op_t = connect_result_t<S, R>;
+    if constexpr (std::is_trivially_destructible_v<op_t> || dead_at_completion<op_t>) {
+        void* p = frame_allocator_of(rcvr)->push(sizeof(op_t), alignof(op_t));
+        return *::new (p) op_t(th::connect(std::forward<S>(sndr), std::move(rcvr)));
+    } else {
+        using own_t = owned_op<std::decay_t<S>, R>;
+        void*  p    = frame_allocator_of(rcvr)->push(sizeof(own_t), alignof(own_t));
+        own_t* own  = ::new (p) own_t(std::forward<S>(sndr), std::move(rcvr));
+        return own->child;
+    }
+}
+#else
 template <class S, class R>
 TH_INLINE auto submit(S&& sndr, R rcvr) SLICE_PUSH_NOEXCEPT {
     if constexpr (requires { std::forward<S>(sndr).submit(std::move(rcvr)); }) {
@@ -340,6 +376,7 @@ TH_INLINE auto submit(S&& sndr, R rcvr) SLICE_PUSH_NOEXCEPT {
         }
     }
 }
+#endif
 
 // ---- prepare: connect, with the whole operation on the strand ---------------
 // For SLICE_ALLOC_CONNECT. A sender may do it itself (prepare(rcvr), as a
@@ -387,9 +424,52 @@ struct fn_gen {
 
     // With the direct entry this is the body of the interface's virtual
     // function, so it's inlined there.
-#ifdef SLICE_DIRECT_ENTRY
+#if TH_MODE == TH_TAIL
+    // The factory's sender is made here and handed on by value; the
+    // arguments are the caller's, so pointers to them outlive this frame.
+    #ifdef SLICE_DIRECT_ENTRY
     TH_INLINE
-#endif
+    #endif
+    TH_TC static erased_result submit(const void*     obj,
+                                      args_t*         args,
+                                      fn_record<n>* k SLICE_OUT_PARAM,
+                                      strand*         sp) noexcept {
+        TH_TR return submit_i(static_cast<const Obj*>(obj),
+                              args,
+                              k SLICE_OUT_ARG,
+                              sp,
+                              std::index_sequence_for<Args...>(),
+                              parts_seq());
+    }
+    static constexpr auto parts_seq() noexcept {
+        if constexpr (submits_by_parts<sndr_t>) {
+            return std::make_index_sequence<
+                std::tuple_size_v<typename sndr_t::parts_t>>();
+        } else {
+            return std::index_sequence<>();
+        }
+    }
+    template <std::size_t... I, std::size_t... J>
+    TH_TC TH_INLINE static erased_result submit_i(const Obj*      obj,
+                                                  args_t*         args,
+                                                  fn_record<n>* k SLICE_OUT_PARAM,
+                                                  strand*         sp,
+                                                  std::index_sequence<I...>,
+                                                  std::index_sequence<J...>) noexcept {
+        if constexpr (submits_by_parts<sndr_t>) {
+            sndr_t sndr = Factory{}(*obj, std::get<I>(*args)...);
+            TH_TR return sndr_t::submit_parts(rcvr_t{k SLICE_OUT_ARG, sp},
+                                              std::get<J>(sndr.args)...);
+        } else {
+            auto& op = connect_pushed(Factory{}(*obj, std::get<I>(*args)...),
+                                      rcvr_t{k SLICE_OUT_ARG, sp});
+            TH_TR return th::start(op);
+        }
+    }
+#else
+    #ifdef SLICE_DIRECT_ENTRY
+    TH_INLINE
+    #endif
     static erased_handle submit(const void* obj, args_t* args, fn_record<n>* k SLICE_OUT_PARAM,
                                 strand* sp) noexcept {
         // Expanded in place, not through std::apply: see body_sender::submit.
@@ -406,23 +486,24 @@ struct fn_gen {
                 return run(std::index_sequence_for<Args...>());
             } catch (...) {
                 rcvr_t r{k SLICE_OUT_ARG, sp};
-#if defined(SLICE_PUSH_ABANDON)
+    #if defined(SLICE_PUSH_ABANDON)
                 sp->abandoned = std::current_exception();
                 return r.abandon();
-#else
-    #if defined(SLICE_PUSH_FAILURE_TYPED)
-                ::new (r.template destination<push_failure_sig>()) stack_exhaustion{};
     #else
+        #if defined(SLICE_PUSH_FAILURE_TYPED)
+                ::new (r.template destination<push_failure_sig>()) stack_exhaustion{};
+        #else
                 ::new (r.template destination<push_failure_sig>())
                     std::exception_ptr(std::current_exception());
-    #endif
+        #endif
                 return r.template complete<push_failure_sig>();
-#endif
+    #endif
             }
         } else {
             return run(std::index_sequence_for<Args...>());
         }
     }
+#endif
 
 #ifdef SLICE_ALLOC_CONNECT
     using prepared_t = decltype(th::prepare(std::declval<sndr_t>(), std::declval<rcvr_t>()));
@@ -515,8 +596,9 @@ class function {
     }
     erased_handle start_op(void* op) noexcept { return entry_->start(op); }
 #else
-    TH_INLINE erased_handle submit_to(fn_record<n>* k SLICE_OUT_PARAM, strand* sp) noexcept {
-        return entry_->submit(obj_, &args_, k SLICE_OUT_ARG, sp);
+    TH_TC TH_INLINE erased_result submit_to(fn_record<n>* k SLICE_OUT_PARAM,
+                                            strand*         sp) noexcept {
+        TH_TR return entry_->submit(obj_, &args_, k SLICE_OUT_ARG, sp);
     }
 #endif
 
@@ -576,8 +658,9 @@ class direct_function {
     template <class, class, bool>
     friend struct fn_op;
 
-    TH_INLINE erased_handle submit_to(fn_record<n>* k SLICE_OUT_PARAM, strand* sp) noexcept {
-        return Tag::call(obj_, &args_, k SLICE_OUT_ARG, sp);
+    TH_TC TH_INLINE erased_result submit_to(fn_record<n>* k SLICE_OUT_PARAM,
+                                            strand*         sp) noexcept {
+        TH_TR return Tag::call(obj_, &args_, k SLICE_OUT_ARG, sp);
     }
 
     const iface_t*      obj_;
@@ -652,14 +735,14 @@ struct fn_op : fn_record<Fn::n> {
     fn_op(F&& f_, R r) noexcept : record_t(&table), fn(hold(f_)), rcvr(std::move(r)) {}
     fn_op(fn_op&&) = delete;
 
-    TH_INLINE erased_handle start() & noexcept {
+    TH_TC TH_INLINE erased_result start() & noexcept {
     #ifdef SLICE_COUNT
         ++g_starts;
     #endif
         resolve();
         strand* s = sp();
         mark      = s->top();
-        return f().submit_to(this SLICE_OUT_ARG_OP, s);
+        TH_TR return f().submit_to(this SLICE_OUT_ARG_OP, s);
     }
 #endif
 
@@ -696,11 +779,15 @@ struct fn_op : fn_record<Fn::n> {
         return static_cast<fn_op*>(static_cast<record_t*>(k));
     }
     template <class Sig>
-    static erased_handle resume(void* k) noexcept {
+    TH_TC static erased_result resume(void* k) noexcept {
         SLICE_NOTE_STACK(out);
         fn_op* self = self_of(k);
         self->sp()->pop_to(self->mark); // release at completion
+#if TH_MODE == TH_TAIL
+        TH_TR return later<Sig>(self->rcvr);
+#else
         return settle(self->rcvr.template complete<Sig>());
+#endif
     }
     template <class Sig>
     static void* dest(void* k) noexcept {
@@ -725,7 +812,7 @@ struct fn_op : fn_record<Fn::n> {
     static constexpr bool offered =
         !std::same_as<Sig, push_failure_sig> || allocator_reports<env_of_t<R>>
         || index_in<Sig, as_list_t<typename Fn::declared_t>> < size_of<as_list_t<typename Fn::declared_t>>;
-    static erased_handle not_offered(void*) noexcept { std::terminate(); }
+    TH_TC static erased_result not_offered(void*) noexcept { std::terminate(); }
 #ifdef SLICE_PUSH_ABANDON
     static erased_handle abandon(void* k) noexcept {
         fn_op* self = self_of(k);
@@ -787,7 +874,11 @@ struct erase_handles_op {
             return th::get_env(self.rcvr);
         }
         template <class Sig>
-        TH_INLINE static erased_handle resume(erase_handles_op& self) noexcept {
+        TH_TC TH_INLINE static erased_handle resume(erase_handles_op& self) noexcept {
+#if TH_MODE == TH_TAIL
+            static_assert(false,
+                          "erase_handles isn't built in TAIL mode: no handle comes back");
+#endif
             return erased_handle(later<Sig>(self.rcvr));
         }
         TH_INLINE static erased_handle abandon_for(erase_handles_op& self) noexcept {

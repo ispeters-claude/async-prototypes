@@ -12,7 +12,8 @@
 // has to run the handle its receiver returns. If s completes inside its
 // start, the bridge keeps the handle and the adaptor's start returns it, so
 // that an inline completion doesn't nest; a completion that arrives later
-// is run where it arrives, by a loop of the bridge's own.
+// is run where it arrives, by a loop of the bridge's own. In TAIL mode the
+// bridge is the same, and start tail-calls the handle it kept.
 //
 // Not forwarded: the environment. s sees no stop token, scheduler or frame
 // allocator, so whatever it allocates comes from wherever it chooses.
@@ -44,7 +45,8 @@ struct adapt_sender {
                     construct_payload<Sig>(destination_of<R, Sig>(self->rcvr),
                                            std::forward<Xs>(xs)...);
                 }
-                erased_handle next = erased_handle(later<Sig>(self->rcvr));
+                // pick: in TAIL mode, the handle rather than the completion.
+                erased_handle next = erased_handle(pick<Sig>(self->rcvr));
                 if (self->starting) {
                     self->next = next; // start returns it
                 } else {
@@ -72,12 +74,27 @@ struct adapt_sender {
             : rcvr(std::move(r)), inner(stdexec::connect(std::move(s), bridge{this})) {}
         op(op&&) = delete;
 
+#if TH_MODE == TH_TAIL
+        // The bridge is the same in TAIL mode: a C++26 completion is a call
+        // that can't be a tail call, so an inline one is kept, and start
+        // makes the tail call once stdexec::start has returned.
+        TH_TC erased_result start() & noexcept {
+            starting = true;
+            stdexec::start(inner);
+            starting = false;
+            if (!next) {
+                return {}; // s hasn't completed yet
+            }
+            TH_TR return erased_handle::invoke(next);
+        }
+#else
         erased_handle start() & noexcept {
             starting = true;
             stdexec::start(inner);
             starting = false;
             return next; // null if s hasn't completed yet
         }
+#endif
     };
 
     template <class R>

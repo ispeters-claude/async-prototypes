@@ -54,7 +54,7 @@ static void measure_sync(T&&) {}
 #define CALL_S(expr) text(expr)
 
 static const char* mode_name() {
-    static const char* modes[] = {"EAGER", "ERASED", "TYPED", "VARIANT"};
+    static const char* modes[] = {"EAGER", "ERASED", "TYPED", "VARIANT", "TAIL"};
     static const char* dests[] = {"CHAIN", "ONCE", "RECORD", "OUT"};
     static char        buf[64];
     std::snprintf(buf,

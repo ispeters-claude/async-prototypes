@@ -102,15 +102,15 @@ using pinned_value_sigs = completion_signatures<set_value_t(pinned)>;
 // returns a `function`, whose descriptor has the entry point.
 #define KV_STRIP(...) __VA_ARGS__
 #ifdef SLICE_DIRECT_ENTRY
-    #define KV_TAG(tag, Iface, name)                                                          \
-        struct Iface;                                                                         \
-        struct tag {                                                                          \
-            using iface = Iface;                                                              \
-            template <class I, class A, class K> /* I is Iface, complete by then */           \
-            TH_INLINE static erased_handle call(const I* o, A* a, K* k SLICE_OUT_PARAM,       \
-                                                strand* sp) noexcept {                        \
-                return o->name##_submit(a, k SLICE_OUT_ARG, sp);                              \
-            }                                                                                 \
+    #define KV_TAG(tag, Iface, name)                                                \
+        struct Iface;                                                               \
+        struct tag {                                                                \
+            using iface = Iface;                                                    \
+            template <class I, class A, class K> /* I is Iface, complete by then */ \
+            TH_TC TH_INLINE static erased_result                                    \
+            call(const I* o, A* a, K* k SLICE_OUT_PARAM, strand* sp) noexcept {     \
+                TH_TR return o->name##_submit(a, k SLICE_OUT_ARG, sp);              \
+            }                                                                       \
         }
 KV_TAG(get_tag, kv_store, get);
 KV_TAG(fetch_tag, kv_store, fetch);
@@ -124,13 +124,14 @@ using fetch5_fn       = direct_function<fetch5_sigs, fetch5_tag, str>;
 using get_or_fn       = direct_function<str_sigs, get_or_tag, str, str>;
 using pinned_fn       = direct_function<pinned_sigs, pinned_tag, str>;
 using pinned_value_fn = direct_function<pinned_value_sigs, pinned_value_tag, str>;
-    #define KV_ENTRY_DECL(name, Fn)                                                           \
-        erased_handle name##_submit(Fn::args_t* args, fn_record<Fn::n>* k SLICE_OUT_PARAM,    \
-                                    strand* sp) const noexcept
-    #define KV_IFACE(name, Fn, params, fwd)                                                   \
-        virtual KV_ENTRY_DECL(name, Fn) = 0;                                                  \
+    #define KV_ENTRY_DECL(name, Fn)                                      \
+        erased_result name##_submit(Fn::args_t*         args,            \
+                                    fn_record<Fn::n>* k SLICE_OUT_PARAM, \
+                                    strand*             sp) const noexcept
+    #define KV_IFACE(name, Fn, params, fwd)        \
+        TH_TC virtual KV_ENTRY_DECL(name, Fn) = 0; \
         TH_INLINE Fn name(KV_STRIP params) const { return Fn(this, KV_STRIP fwd); }
-    #define KV_OVERRIDE(name, Fn, params) KV_ENTRY_DECL(name, Fn) override
+    #define KV_OVERRIDE(name, Fn, params) TH_TC KV_ENTRY_DECL(name, Fn) override
 #else
 using get_fn          = function<get_sigs, str>;
 using fetch_fn        = function<fetch_sigs, str>;
@@ -270,6 +271,24 @@ struct await_slot {
             return settle(mine.template complete<push_failure_sig>());
         }
     }
+#elif TH_MODE == TH_TAIL
+    // Connecting may throw (make isn't noexcept), so it comes before the tail
+    // call. In a branch of either(), pick_start_later connects and returns
+    // the handle that starts.
+    template <class Make>
+    TH_TC TH_INLINE no_operation start(Make make, Rcvr r) noexcept {
+        auto& o = connect(make, std::move(r));
+        TH_TR return th::start(o);
+    }
+    template <class Make>
+    TH_TC TH_INLINE no_operation start_later(Make make, Rcvr r) noexcept {
+        auto& o = connect(make, std::move(r));
+        TH_TR return th::start_later(o);
+    }
+    template <class Make>
+    TH_INLINE auto pick_start_later(Make make, Rcvr r) noexcept {
+        return th::pick_start_later(connect(make, std::move(r)));
+    }
 #else
     // At the start of a body: the call is the body's first transfer of
     // control, so starting it is a plain call.
@@ -281,6 +300,10 @@ struct await_slot {
     template <class Make>
     TH_INLINE auto start_later(Make make, Rcvr r) noexcept {
         return th::start_later(connect(make, std::move(r)));
+    }
+    template <class Make>
+    TH_INLINE auto pick_start_later(Make make, Rcvr r) noexcept {
+        return start_later(make, std::move(r));
     }
 #endif
     TH_INLINE void reset() noexcept {
@@ -313,8 +336,8 @@ struct await_rcvr : operation_handle<await_rcvr<Op, Which>, Op> {
     }
     TH_INLINE static auto env_for(Op& self) noexcept { return th::get_env(self.rcvr); }
     template <class Sig>
-    TH_INLINE static auto resume(Op& self) noexcept {
-        return self.template on<Which, Sig>();
+    TH_TC TH_INLINE static auto resume(Op& self) noexcept {
+        TH_TR return self.template on<Which, Sig>();
     }
     // The awaited call is abandoned: its `function` goes, as when it
     // completes, and the body is abandoned in turn. A body here has nothing
@@ -330,6 +353,23 @@ struct await_rcvr : operation_handle<await_rcvr<Op, Which>, Op> {
 // and the caller's curried arguments.
 // A body that waits at once pushes itself whole on the strand and starts.
 // The caller pops it without destroying it, so it must be dead at completion.
+#if TH_MODE == TH_TAIL
+template <class Body, class R, class... As>
+TH_TC TH_INLINE no_operation push_and_start(R rcvr, As... as) noexcept {
+    static_assert(std::is_trivially_destructible_v<Body> || dead_at_completion<Body>);
+    void* p = frame_allocator_of(rcvr)->push(sizeof(Body), alignof(Body));
+    auto* b = ::new (p) Body(std::move(rcvr), as...);
+    TH_TR return b->start();
+}
+// A body that always completes before it would have to wait: in TAIL mode a
+// Body on the machine stack would be gone before its completion's tail call,
+// so such a body is written as a static function of its parts, with the
+// receiver by value (Body::start_parts).
+template <class Body, class R, class... As>
+TH_TC TH_INLINE no_operation run_here(R rcvr, As... as) noexcept {
+    TH_TR return Body::start_parts(std::move(rcvr), as...);
+}
+#else
 template <class Body, class R, class... As>
 TH_INLINE auto push_and_start(R rcvr, As... as) SLICE_PUSH_NOEXCEPT {
     static_assert(std::is_trivially_destructible_v<Body> || dead_at_completion<Body>);
@@ -345,6 +385,7 @@ TH_INLINE auto run_here(R rcvr, As... as) noexcept {
     Body b(std::move(rcvr), as...);
     return b.start();
 }
+#endif
 
 // submit runs the body's own submit if it has one (it completes on some
 // paths before waiting), runs it here if it always completes inline, and
@@ -374,6 +415,21 @@ struct body_sender {
         return std::apply(
             [&](Args... as) { return ::new (p) Body<R>(std::move(rcvr), as...); }, args);
     }
+#if TH_MODE == TH_TAIL
+    // In TAIL mode the entry point hands over the parts by value (see
+    // th::submits_by_parts): the arguments are pointers.
+    using parts_t = std::tuple<Args...>;
+    template <class R>
+    TH_TC TH_INLINE static no_operation submit_parts(R rcvr, Args... as) noexcept {
+        if constexpr (requires { Body<R>::submit(std::move(rcvr), as...); }) {
+            TH_TR return Body<R>::submit(std::move(rcvr), as...);
+        } else if constexpr (requires { Body<R>::completes_inline; }) {
+            TH_TR return run_here<Body<R>>(std::move(rcvr), as...);
+        } else {
+            TH_TR return push_and_start<Body<R>>(std::move(rcvr), as...);
+        }
+    }
+#endif
     template <class R>
     TH_INLINE auto submit(R rcvr) && SLICE_PUSH_NOEXCEPT {
         // Expanded in place rather than through std::apply, whose lambda Clang
@@ -435,20 +491,67 @@ struct mem_body {
                 } else {
                     ::new (destination_of<R, sig>(rcvr)) value_t();
                 }
-                return later<sig>(rcvr);
+                TH_TR return later<sig>(rcvr);
             } else {
                 return either(
                     v != nullptr,
                     [&] {
                         ::new (destination_of<R, set_value_t(str)>(rcvr)) str(*v);
-                        return later<set_value_t(str)>(rcvr);
+                        TH_TR return later<set_value_t(str)>(rcvr);
                     },
                     [&] {
                         ::new (destination_of<R, set_error_t(not_found)>(rcvr)) not_found{};
-                        return later<set_error_t(not_found)>(rcvr);
+                        TH_TR return later<set_error_t(not_found)>(rcvr);
                     });
             }
         }
+#if TH_MODE == TH_TAIL
+        // now(), as a static function of the parts: inline, the op is a local
+        // of submit, gone before the completion's tail call.
+        TH_TC TH_INLINE static no_operation
+        now_parts(R rcvr, const mem_store* self, str* key) noexcept {
+            const str* v = self->lookup(*key);
+            if constexpr (!Fetch) {
+                using sig = set_value_t(value_t);
+                if (v) {
+                    ::new (destination_of<R, sig>(rcvr)) value_t(*v);
+                } else {
+                    ::new (destination_of<R, sig>(rcvr)) value_t();
+                }
+                TH_TR return later_from<sig>(std::move(rcvr));
+            } else {
+                if (v != nullptr) {
+                    ::new (destination_of<R, set_value_t(str)>(rcvr)) str(*v);
+                    TH_TR return later_from<set_value_t(str)>(std::move(rcvr));
+                }
+                ::new (destination_of<R, set_error_t(not_found)>(rcvr)) not_found{};
+                TH_TR return later_from<set_error_t(not_found)>(std::move(rcvr));
+            }
+        }
+        TH_TC static erased_result execute(void* p) noexcept {
+            op* o = static_cast<op*>(p);
+            TH_TR return now_parts(R(o->rcvr), o->self, o->key);
+        }
+        TH_TC TH_INLINE static no_operation
+        submit(R rcvr, const mem_store* s, str* k) noexcept {
+            if (s->deferred) {
+                void* p = frame_allocator_of(rcvr)->push(sizeof(op), alignof(op));
+                auto* o = ::new (p) op(std::move(rcvr), s, k);
+                o->work = erased_handle(&execute, static_cast<void*>(o));
+                g_loop.push(o);
+                return {};
+            }
+            TH_TR return now_parts(std::move(rcvr), s, k);
+        }
+        TH_TC TH_INLINE auto start() & noexcept {
+            if (self->deferred) {
+                this->work = erased_handle(&execute, static_cast<void*>(this));
+                g_loop.push(this);
+                return no_operation{};
+            }
+            TH_TR return now_parts(R(rcvr), self, key);
+        }
+#else
         static erased_handle execute(void* p) noexcept { return settle(static_cast<op*>(p)->now()); }
 
         // Inline, the leaf keeps nothing and runs here; deferred, it keeps
@@ -470,7 +573,7 @@ struct mem_body {
                 });
         }
 
-        TH_INLINE auto start() & noexcept {
+        TH_TC TH_INLINE auto start() & noexcept {
             return either(
                 self->deferred,
                 [&] {
@@ -480,6 +583,7 @@ struct mem_body {
                 },
                 [&] { return now(); });
         }
+#endif
     };
 };
 template <class R>
@@ -541,14 +645,35 @@ struct cache_get_op {
     cache_get_op(R r, const cache* s, str* k) noexcept : rcvr(std::move(r)), self(s), key(k) {}
     cache_get_op(cache_get_op&&) = delete;
 
-    TH_INLINE auto start() & noexcept {
+#if TH_MODE == TH_TAIL
+    TH_TC TH_INLINE auto start() & noexcept {
+        auto* hit = ::new (destination_of<R, vsig>(rcvr)) value_t(self->find(*key));
+        if (hit->has_value()) {
+            TH_TR return later<vsig>(rcvr);
+        }
+        std::destroy_at(hit); // `hit`'s scope ends
+        TH_TR return miss();
+    }
+    TH_TC TH_INLINE static no_operation submit(R rcvr, const cache* s, str* k) noexcept {
+        auto* hit = ::new (destination_of<R, vsig>(rcvr)) value_t(s->find(*k));
+        if (hit->has_value()) {
+            TH_TR return later_from<vsig>(std::move(rcvr));
+        }
+        std::destroy_at(hit);
+        void* p =
+            frame_allocator_of(rcvr)->push(sizeof(cache_get_op), alignof(cache_get_op));
+        auto* b = ::new (p) cache_get_op(std::move(rcvr), s, k);
+        TH_TR return b->miss();
+    }
+#else
+    TH_TC TH_INLINE auto start() & noexcept {
         auto* hit = ::new (destination_of<R, vsig>(rcvr)) value_t(self->find(*key));
         return either(
             hit->has_value(),
             [&] { return later<vsig>(rcvr); },
             [&] {
                 std::destroy_at(hit); // `hit`'s scope ends
-                return miss();
+                TH_TR return miss();
             });
     }
     // A hit keeps nothing; a miss pushes the frame for its wait.
@@ -565,9 +690,10 @@ struct cache_get_op {
                 });
             });
     }
-    TH_INLINE auto miss() noexcept {
+#endif
+    TH_TC TH_INLINE auto miss() noexcept {
         value = static_cast<value_t*>(destination_of<R, vsig>(rcvr));
-        return call.start([&] { return self->backing->get(str(*key)); }, ar(this));
+        TH_TR return call.start([&] { return self->backing->get(str(*key)); }, ar(this));
     }
 
     // Anything but the value passes through to the caller.
@@ -580,14 +706,14 @@ struct cache_get_op {
         }
     }
     template <int, class Sig>
-    TH_INLINE auto on() noexcept {
+    TH_TC TH_INLINE auto on() noexcept {
         call.reset();
         if constexpr (same_as<Sig, vsig>) {
             if (*value) {
                 self->insert(*key, **value);
             }
         }
-        return later<Sig>(rcvr);
+        TH_TR return later<Sig>(rcvr);
     }
 };
 
@@ -611,17 +737,18 @@ struct pass_op {
     pass_op(R r, const Iface* i, str* k) noexcept : rcvr(std::move(r)), inner(i), key(k) {}
     pass_op(pass_op&&) = delete;
 
-    TH_INLINE auto start() & noexcept {
-        return call.start([&] { return (inner->*Member)(std::move(*key)); }, ar(this));
+    TH_TC TH_INLINE auto start() & noexcept {
+        TH_TR return call.start([&] { return (inner->*Member)(std::move(*key)); },
+                                ar(this));
     }
     template <int, class Sig>
     TH_INLINE void* dest() noexcept {
         return destination_of<R, Sig>(rcvr);
     }
     template <int, class Sig>
-    TH_INLINE auto on() noexcept {
+    TH_TC TH_INLINE auto on() noexcept {
         call.reset();
-        return later<Sig>(rcvr);
+        TH_TR return later<Sig>(rcvr);
     }
 };
 
@@ -701,8 +828,9 @@ struct tier_fetch_op {
     tier_fetch_op(R r, const two_tier* s, str* k) noexcept : rcvr(std::move(r)), self(s), key(k) {}
     tier_fetch_op(tier_fetch_op&&) = delete;
 
-    TH_INLINE auto start() & noexcept {
-        return first.start([&] { return self->primary->fetch(str(*key)); }, a1(this));
+    TH_TC TH_INLINE auto start() & noexcept {
+        TH_TR return first.start([&] { return self->primary->fetch(str(*key)); },
+                                 a1(this));
     }
     template <int W, class Sig>
     TH_INLINE void* dest() noexcept {
@@ -713,19 +841,19 @@ struct tier_fetch_op {
         }
     }
     template <int W, class Sig>
-    TH_INLINE auto on() noexcept {
+    TH_TC TH_INLINE auto on() noexcept {
         if constexpr (W == 0) {
             first.reset();
             if constexpr (same_as<Sig, set_error_t(not_found)>) {
                 std::destroy_at(&caught.value);
-                return second.start_later([&] { return self->secondary->fetch(std::move(*key)); },
-                                          a2(this));
+                TH_TR return second.start_later(
+                    [&] { return self->secondary->fetch(std::move(*key)); }, a2(this));
             } else {
-                return later<Sig>(rcvr);
+                TH_TR return later<Sig>(rcvr);
             }
         } else {
             second.reset();
-            return later<Sig>(rcvr);
+            TH_TR return later<Sig>(rcvr);
         }
     }
 };
@@ -757,9 +885,9 @@ struct tier_get_op {
     tier_get_op(R r, const two_tier* s, str* k) noexcept : rcvr(std::move(r)), self(s), key(k) {}
     tier_get_op(tier_get_op&&) = delete;
 
-    TH_INLINE auto start() & noexcept {
+    TH_TC TH_INLINE auto start() & noexcept {
         v = static_cast<value_t*>(destination_of<R, vsig>(rcvr));
-        return first.start([&] { return self->primary->get(str(*key)); }, a1(this));
+        TH_TR return first.start([&] { return self->primary->get(str(*key)); }, a1(this));
     }
     template <int W, class Sig>
     TH_INLINE void* dest() noexcept {
@@ -770,23 +898,32 @@ struct tier_get_op {
         }
     }
     template <int W, class Sig>
-    TH_INLINE auto on() noexcept {
+    TH_TC TH_INLINE auto on() noexcept {
         if constexpr (W == 0 && !same_as<Sig, vsig>) {
             first.reset();
-            return later<Sig>(rcvr);
+            TH_TR return later<Sig>(rcvr);
         } else if constexpr (W == 0) {
             first.reset();
+#if TH_MODE == TH_TAIL
+            if (v->has_value()) {
+                TH_TR return later<vsig>(rcvr);
+            }
+            std::destroy_at(v); // `v`'s scope ends
+            TH_TR return second.start_later(
+                [this] { return self->secondary->get(std::move(*key)); }, a2(this));
+#else
             return either(
                 v->has_value(),
                 [&] { return later<vsig>(rcvr); },
                 [&] {
                     std::destroy_at(v); // `v`'s scope ends
-                    return second.start_later(
+                    TH_TR return second.start_later(
                         [&] { return self->secondary->get(std::move(*key)); }, a2(this));
                 });
+#endif
         } else {
             second.reset();
-            return later<Sig>(rcvr);
+            TH_TR return later<Sig>(rcvr);
         }
     }
 };
@@ -830,8 +967,9 @@ struct get_or_op {
         : rcvr(std::move(r)), self(s), key(k), fallback(f) {}
     get_or_op(get_or_op&&) = delete;
 
-    TH_INLINE auto start() & noexcept {
-        return call.start([&] { return self->backing->fetch(std::move(*key)); }, ar(this));
+    TH_TC TH_INLINE auto start() & noexcept {
+        TH_TR return call.start([&] { return self->backing->fetch(std::move(*key)); },
+                                ar(this));
     }
     template <int, class Sig>
     TH_INLINE void* dest() noexcept {
@@ -842,14 +980,14 @@ struct get_or_op {
         }
     }
     template <int, class Sig>
-    TH_INLINE auto on() noexcept {
+    TH_TC TH_INLINE auto on() noexcept {
         call.reset();
         if constexpr (same_as<Sig, set_error_t(not_found)>) {
             std::destroy_at(&caught.value);
             ::new (destination_of<R, vsig>(rcvr)) str(std::move(*fallback));
-            return later<vsig>(rcvr);
+            TH_TR return later<vsig>(rcvr);
         } else {
-            return later<Sig>(rcvr);
+            TH_TR return later<Sig>(rcvr);
         }
     }
 };
@@ -881,7 +1019,7 @@ struct mem5_op {
         if constexpr (has_payload<Sig>) {
             construct_payload<Sig>(destination_of<R, Sig>(rcvr), std::forward<Xs>(xs)...);
         }
-        return later<Sig>(rcvr);
+        TH_TR return later<Sig>(rcvr);
     }
     // str fetch(str key) const {
     //   switch (classify(key)) {
@@ -890,7 +1028,7 @@ struct mem5_op {
     //     default: co_return data_.at(key);
     //   }
     // }
-    TH_INLINE auto start() & noexcept {
+    TH_TC TH_INLINE auto start() & noexcept {
         auto it   = self->data.find(*key);
         int  kind = it != self->data.end() ? 0
                     : *key == str("k-timeout") ? 1
@@ -911,6 +1049,30 @@ struct mem5_op {
             }
         });
     }
+#if TH_MODE == TH_TAIL
+    // start(), as a static function of the parts (see run_here).
+    TH_TC TH_INLINE static no_operation
+    start_parts(R rcvr, const mem5_store* self, str* key) noexcept {
+        auto it = self->data.find(*key);
+        if (it != self->data.end()) {
+            ::new (destination_of<R, set_value_t(str)>(rcvr)) str(it->second);
+            TH_TR return later_from<set_value_t(str)>(std::move(rcvr));
+        }
+        if (*key == str("k-timeout")) {
+            ::new (destination_of<R, set_error_t(timed_out)>(rcvr)) timed_out{5};
+            TH_TR return later_from<set_error_t(timed_out)>(std::move(rcvr));
+        }
+        if (*key == str("k-corrupt")) {
+            ::new (destination_of<R, set_error_t(corrupt)>(rcvr)) corrupt{1};
+            TH_TR return later_from<set_error_t(corrupt)>(std::move(rcvr));
+        }
+        if (*key == str("k-stop")) {
+            TH_TR return later_from<set_stopped_t()>(std::move(rcvr));
+        }
+        ::new (destination_of<R, set_error_t(not_found)>(rcvr)) not_found{};
+        TH_TR return later_from<set_error_t(not_found)>(std::move(rcvr));
+    }
+#endif
 };
 
 class pass5_store final : public kv5_store {
@@ -948,16 +1110,27 @@ struct pinned_fetch_op {
     str* key;
     pinned_fetch_op(R r, const pinned_mem*, str* k) noexcept : rcvr(std::move(r)), key(k) {}
     pinned_fetch_op(pinned_fetch_op&&) = delete;
-    TH_INLINE auto start() & noexcept {
+#if TH_MODE == TH_TAIL
+    TH_TC TH_INLINE static no_operation
+    start_parts(R rcvr, const pinned_mem*, str* key) noexcept {
+        if (*key == str("k1")) {
+            ::new (destination_of<R, set_value_t(pinned)>(rcvr)) pinned(42);
+            TH_TR return later_from<set_value_t(pinned)>(std::move(rcvr));
+        }
+        ::new (destination_of<R, set_error_t(not_found)>(rcvr)) not_found{};
+        TH_TR return later_from<set_error_t(not_found)>(std::move(rcvr));
+    }
+#endif
+    TH_TC TH_INLINE auto start() & noexcept {
         return either(
             *key == str("k1"),
             [&] {
                 ::new (destination_of<R, set_value_t(pinned)>(rcvr)) pinned(42);
-                return later<set_value_t(pinned)>(rcvr);
+                TH_TR return later<set_value_t(pinned)>(rcvr);
             },
             [&] {
                 ::new (destination_of<R, set_error_t(not_found)>(rcvr)) not_found{};
-                return later<set_error_t(not_found)>(rcvr);
+                TH_TR return later<set_error_t(not_found)>(rcvr);
             });
     }
 };
@@ -982,8 +1155,9 @@ struct pinned_get_or_op {
         : rcvr(std::move(r)), self(s), key(k) {}
     pinned_get_or_op(pinned_get_or_op&&) = delete;
 
-    TH_INLINE auto start() & noexcept {
-        return call.start([&] { return self->backing->fetch(std::move(*key)); }, ar(this));
+    TH_TC TH_INLINE auto start() & noexcept {
+        TH_TR return call.start([&] { return self->backing->fetch(std::move(*key)); },
+                                ar(this));
     }
     template <int, class Sig>
     TH_INLINE void* dest() noexcept {
@@ -994,14 +1168,14 @@ struct pinned_get_or_op {
         }
     }
     template <int, class Sig>
-    TH_INLINE auto on() noexcept {
+    TH_TC TH_INLINE auto on() noexcept {
         call.reset();
         if constexpr (same_as<Sig, set_error_t(not_found)>) {
             std::destroy_at(&caught.value);
             ::new (destination_of<R, vsig>(rcvr)) pinned(7);
-            return later<vsig>(rcvr);
+            TH_TR return later<vsig>(rcvr);
         } else {
-            return later<Sig>(rcvr);
+            TH_TR return later<Sig>(rcvr);
         }
     }
 };
@@ -1076,7 +1250,7 @@ struct slice_root_rcvr : operation_handle<slice_root_rcvr<Sigs, Env>, slice_root
         return self.storage.address();
     }
     template <class Sig>
-    TH_INLINE static no_operation resume(state_t& self) noexcept {
+    TH_TC TH_INLINE static no_operation resume(state_t& self) noexcept {
         self.which = int(index_in<Sig, typename state_t::list>);
         return {};
     }

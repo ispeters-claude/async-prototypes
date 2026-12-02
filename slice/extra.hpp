@@ -47,12 +47,37 @@ struct slow5_op : task {
     slow5_op(slow5_op&&) = delete;
 
     template <class Sig, class... Xs>
-    TH_INLINE auto finish(Xs&&... xs) noexcept {
+    TH_TC TH_INLINE auto finish(Xs&&... xs) noexcept {
         if constexpr (has_payload<Sig>) {
             construct_payload<Sig>(destination_of<R, Sig>(rcvr), std::forward<Xs>(xs)...);
         }
-        return later<Sig>(rcvr);
+        TH_TR return later<Sig>(rcvr);
     }
+#if TH_MODE == TH_TAIL
+    TH_TC static erased_result execute(void* p) noexcept {
+        auto& o = *static_cast<slow5_op*>(p);
+        ++o.self->ran;
+        if (get_stop_token(th::get_env(o.rcvr)).stop_requested()) {
+            ++o.self->stops_seen;
+            TH_TR return o.template finish<set_stopped_t()>();
+        }
+        auto it = o.self->data.find(*o.key);
+        if (it != o.self->data.end()) {
+            ::new (destination_of<R, set_value_t(str)>(o.rcvr)) str(it->second);
+            TH_TR return later<set_value_t(str)>(o.rcvr);
+        }
+        ::new (destination_of<R, set_error_t(not_found)>(o.rcvr)) not_found{};
+        TH_TR return later<set_error_t(not_found)>(o.rcvr);
+    }
+    TH_TC TH_INLINE static no_operation
+    submit(R rcvr, const slow5_store* s, str* k) noexcept {
+        void* p = frame_allocator_of(rcvr)->push(sizeof(slow5_op), alignof(slow5_op));
+        auto* o = ::new (p) slow5_op(std::move(rcvr), s, k);
+        o->work = erased_handle(&execute, static_cast<void*>(o));
+        s->queue->push(o);
+        return {};
+    }
+#else
     static erased_handle execute(void* p) noexcept {
         auto& o = *static_cast<slow5_op*>(p);
         ++o.self->ran;
@@ -76,6 +101,7 @@ struct slow5_op : task {
             return no_operation{};
         });
     }
+#endif
 };
 inline fetch5_fn slow5_store::fetch(str key) const {
     return fetch5_fn(
@@ -126,8 +152,8 @@ struct retry_op {
         : rcvr(std::move(r)), self(s), key(k) {}
     retry_op(retry_op&&) = delete;
 
-    TH_INLINE auto start() & noexcept {
-        return call.start([&] { return self->inner->fetch(str(*key)); }, ar(this));
+    TH_TC TH_INLINE auto start() & noexcept {
+        TH_TR return call.start([&] { return self->inner->fetch(str(*key)); }, ar(this));
     }
     template <int, class Sig>
     TH_INLINE void* dest() noexcept {
@@ -140,14 +166,14 @@ struct retry_op {
         }
     }
     template <int, class Sig>
-    TH_INLINE auto on() noexcept {
+    TH_TC TH_INLINE auto on() noexcept {
         call.reset();
         if constexpr (same_as<tag_of_t<Sig>, set_error_t>) {
             ++self->retries;
-            return call.start_later([&] { return self->inner->fetch(str(*key)); },
-                                    ar(this));
+            TH_TR return call.start_later([&] { return self->inner->fetch(str(*key)); },
+                                          ar(this));
         } else {
-            return later<Sig>(rcvr);
+            TH_TR return later<Sig>(rcvr);
         }
     }
 };
@@ -184,6 +210,21 @@ struct flaky5_op {
 
     // if (failures_left_ > 0) { --failures_left_; throw timed_out{1}; }
     // co_return co_await inner_->fetch(std::move(key));
+#if TH_MODE == TH_TAIL
+    TH_TC TH_INLINE static no_operation
+    submit(R rcvr, const flaky5_store* s, str* k) noexcept {
+        if (s->failures_left > 0) {
+            --s->failures_left;
+            ::new (destination_of<R, set_error_t(timed_out)>(rcvr)) timed_out{1};
+            TH_TR return later_from<set_error_t(timed_out)>(std::move(rcvr));
+        }
+        void* p = frame_allocator_of(rcvr)->push(sizeof(flaky5_op), alignof(flaky5_op));
+        auto* b = ::new (p) flaky5_op(std::move(rcvr), s, k);
+        // b by value: this frame is gone when the call runs.
+        TH_TR return b->call.start(
+            [b] { return b->self->inner->fetch(std::move(*b->key)); }, ar(b));
+    }
+#else
     TH_INLINE static auto
     submit(R rcvr, const flaky5_store* s, str* k) SLICE_PUSH_NOEXCEPT {
         return either_pushing(
@@ -201,17 +242,19 @@ struct flaky5_op {
                 });
             });
     }
-    TH_INLINE auto start() & noexcept {
-        return call.start([&] { return self->inner->fetch(std::move(*key)); }, ar(this));
+#endif
+    TH_TC TH_INLINE auto start() & noexcept {
+        TH_TR return call.start([&] { return self->inner->fetch(std::move(*key)); },
+                                ar(this));
     }
     template <int, class Sig>
     TH_INLINE void* dest() noexcept {
         return destination_of<R, Sig>(rcvr);
     }
     template <int, class Sig>
-    TH_INLINE auto on() noexcept {
+    TH_TC TH_INLINE auto on() noexcept {
         call.reset();
-        return later<Sig>(rcvr);
+        TH_TR return later<Sig>(rcvr);
     }
 };
 inline fetch5_fn flaky5_store::fetch(str key) const {
@@ -281,6 +324,20 @@ struct search_op {
     search_op(search_op&&) = delete;
 
     // A null node and a match answer without waiting, and push nothing.
+#if TH_MODE == TH_TAIL
+    TH_TC TH_INLINE static no_operation
+    submit(R rcvr, const tree_search* s, const node** at) noexcept {
+        ++s->visits;
+        const node* here = *at;
+        if (here == nullptr || here->value == s->target) {
+            ::new (destination_of<R, vsig>(rcvr)) const node*(here);
+            TH_TR return later_from<vsig>(std::move(rcvr));
+        }
+        void* p = frame_allocator_of(rcvr)->push(sizeof(search_op), alignof(search_op));
+        auto* b = ::new (p) search_op(std::move(rcvr), s, here);
+        TH_TR return b->descend();
+    }
+#else
     TH_INLINE static auto
     submit(R rcvr, const tree_search* s, const node** at) SLICE_PUSH_NOEXCEPT {
         ++s->visits;
@@ -298,10 +355,11 @@ struct search_op {
                 });
             });
     }
-    TH_INLINE auto start() & noexcept { return descend(); }
-    TH_INLINE auto descend() noexcept {
+#endif
+    TH_TC TH_INLINE auto start() & noexcept { TH_TR return descend(); }
+    TH_TC TH_INLINE auto descend() noexcept {
         found = static_cast<const node**>(destination_of<R, vsig>(rcvr));
-        return left.start([&] { return self->search(n->left); }, a1(this));
+        TH_TR return left.start([&] { return self->search(n->left); }, a1(this));
     }
     template <int W, class Sig>
     TH_INLINE void* dest() noexcept {
@@ -312,9 +370,16 @@ struct search_op {
         }
     }
     template <int W, class Sig>
-    TH_INLINE auto on() noexcept {
+    TH_TC TH_INLINE auto on() noexcept {
         if constexpr (W == 0 && same_as<Sig, vsig>) {
             left.reset();
+#if TH_MODE == TH_TAIL
+            if (*found != nullptr) {
+                TH_TR return later<vsig>(rcvr);
+            }
+            TH_TR return right.start_later([this] { return self->search(n->right); },
+                                           a2(this));
+#else
             return either(
                 *found != nullptr,
                 [&] { return later<vsig>(rcvr); },
@@ -322,12 +387,13 @@ struct search_op {
                     return right.start_later([&] { return self->search(n->right); },
                                              a2(this));
                 });
+#endif
         } else if constexpr (W == 0) {
             left.reset();
-            return later<Sig>(rcvr);
+            TH_TR return later<Sig>(rcvr);
         } else {
             right.reset();
-            return later<Sig>(rcvr);
+            TH_TR return later<Sig>(rcvr);
         }
     }
 };
@@ -367,6 +433,16 @@ struct read_op {
     int*                                                fd;
     read_op(R r, const reader*, int* f) noexcept : rcvr(std::move(r)), fd(f) {}
     read_op(read_op&&) = delete;
+#if TH_MODE == TH_TAIL
+    TH_TC TH_INLINE static no_operation
+    start_parts(R rcvr, const reader*, int* fd) noexcept {
+        using sig = set_value_t(int, std::size_t);
+        construct_payload<sig>(destination_of<R, sig>(rcvr),
+                               *fd == 3 ? 0 : 104,
+                               *fd == 3 ? std::size_t(100) : std::size_t(7));
+        TH_TR return later_from<sig>(std::move(rcvr));
+    }
+#endif
     TH_INLINE auto start() & noexcept {
         using sig = set_value_t(int, std::size_t);
         // fd 3 reads 100 bytes; any other fails with error 104 after 7.
@@ -396,8 +472,8 @@ struct read_or_zero_op {
         : rcvr(std::move(r)), self(s), fd(f) {}
     read_or_zero_op(read_or_zero_op&&) = delete;
 
-    TH_INLINE auto start() & noexcept {
-        return call.start([&] { return self->read(*fd); }, ar(this));
+    TH_TC TH_INLINE auto start() & noexcept {
+        TH_TR return call.start([&] { return self->read(*fd); }, ar(this));
     }
     template <int, class Sig>
     TH_INLINE void* dest() noexcept {
@@ -408,16 +484,16 @@ struct read_or_zero_op {
         }
     }
     template <int, class Sig>
-    TH_INLINE auto on() noexcept {
+    TH_TC TH_INLINE auto on() noexcept {
         call.reset();
         if constexpr (same_as<Sig, in>) {
             int         ec = got.value.template get<0>();
             std::size_t n  = got.value.template get<1>();
             std::destroy_at(&got.value);
             ::new (destination_of<R, out>(rcvr)) std::size_t(ec == 0 ? n : 0);
-            return later<out>(rcvr);
+            TH_TR return later<out>(rcvr);
         } else {
-            return later<Sig>(rcvr);
+            TH_TR return later<Sig>(rcvr);
         }
     }
 };

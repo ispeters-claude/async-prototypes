@@ -51,7 +51,7 @@ struct waiting_rcvr : operation_handle<waiting_rcvr<Sigs>, waiting_state<Sigs>> 
         return self.storage.address();
     }
     template <class Sig>
-    static no_operation resume(state_t& self) noexcept {
+    TH_TC static no_operation resume(state_t& self) noexcept {
         self.which        = int(index_in<Sig, typename state_t::list>);
         self.completed_on = std::this_thread::get_id();
         std::lock_guard lock(self.mutex); // notified under the lock: see task_queue

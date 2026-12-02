@@ -1,4 +1,4 @@
-# The slice: the asynchronous calling convention end to end (2026-11-28)
+# The slice: the asynchronous calling convention end to end (2026-11-28; tail returns 2026-12-02)
 
 One thin end-to-end slice of the asynchronous calling convention, built on
 one `operation_handle` strategy: typed handles, with VARIANT's `choice` as
@@ -87,6 +87,7 @@ Most important first.
 | 28 | Does the retpoline measurement change the choice of 4A? | With retpolines 4A takes 25% to 38% longer than 3A, which the ruling for 4A predates. A platform that pays for indirect calls could choose 3A under one ABI per platform, and a mixed form isn't built (59; R13). |
 | 29 | Where does a fork's strand come from (W-141)? | `own_strand`, applied by hand at each `when_all` child with a slab size chosen by hand, works across three threads. Whether `when_all` does it, what a detached child gets and how big a first slab is aren't designed (74, 76). |
 | 30 | What does `abandon` do at a `when_all`? | Nothing built: the other children would have to finish or be stopped first (51, 54). |
+| 31 | Can guaranteed tail calls (Robert Leahy's tail returns) replace the returned handle across `function` (W-165)? | Built as TAIL mode with his GCC prototype. Everything passes with the same copies, moves and frames; the machine stack is flat both ways; a call costs a few instructions less, with the same indirect branches, so the floor stays two a layer; statically composed chains build up to six times faster than VARIANT's and make a fraction of the code. Getting there took static functions of their parts wherever something local would have crossed the tail call (78 to 84; R14). |
 
 ### About the bench, not the design
 
@@ -262,7 +263,8 @@ direct-style source, given in `kv.hpp` beside it. The rules:
 ## Building
 
 `cmake --workflow --preset gcc-debug` builds and runs everything with the
-rest of the repository. `ctest -R '^slice\.'` runs just these, 105 tests:
+rest of the repository. `ctest -R '^slice\.'` runs just these, 105 tests
+(and 14 more in TAIL mode where the compiler has tail returns: 78):
 the checks in all 32 configurations (four modes by four destination
 designs, with receivers stored or inlined); the checks and `checks_fail`
 in each build that reports a failed push, allocates in `connect` or lets
@@ -293,6 +295,12 @@ DEFS="-DTH_INLINE_RECEIVERS=1 -DTH_SET_VALUE_CPO=1" MODES=3 FIREWALLS=0 ./build_
 ./adapt.sh g++
 g++ -std=c++23 -O1 -g -fsanitize=thread -DTH_MODE=3 -DSTORES_NO_YARD -isystem "$STDEXEC" \
   checks_extra.cpp stores.cpp -o checks_extra && ./checks_extra
+# TAIL (78 to 84), with $GCC_TR the g++ of Robert Leahy's GCC commit:
+CONFIGS="3:0 4:0 3:0:1 4:0:1 3:2 4:2" ./cg.sh "$GCC_TR" 1000
+DEFS="-DSLICE_NO_LIVE_FLAGS -DSLICE_ARGS_BY_REF -DSLICE_DIRECT_ENTRY" CONFIGS="3:0 4:0" ./cg.sh "$GCC_TR" 1000
+CONFIGS="3:0 4:0" ./time.sh "$GCC_TR"; MODES="3 4" FIREWALLS=0 ./build_time.sh "$GCC_TR"
+"$GCC_TR" -std=c++23 -O2 -DTH_MODE=4 -DSLICE_STACK_DEPTH -isystem "$STDEXEC" \
+  stack_depth.cpp stores.cpp -o stack_depth && ./stack_depth
 ```
 
 The build switches, each off by default, so that the default build's
@@ -310,6 +318,7 @@ counts are the ones above:
 | `SLICE_PUSH_ABANDON` | A failed push abandons the call | 54 |
 | `TH_SET_VALUE_CPO=1` | The defaulted completion function | 67, 68 |
 | `SLICE_STACK_DEPTH` | For `stack_depth.cpp` | 62 |
+| `TH_MODE=4` | TAIL: deliveries are guaranteed tail calls (needs Robert Leahy's GCC; the default build only) | 78 to 84 |
 
 Measured with GCC 13.3 and Clang 18.1, libstdc++, at `-O2 -DNDEBUG`,
 statically linked, on x86-64. The callees are in their own translation
@@ -1442,6 +1451,136 @@ builds (`eager_pass`), so the base isn't 38's and 44's:
     queries, and a caller changing the allocator for part of a call
     (`write_env`).
 
+### Tail returns (TAIL mode, 2026-12-02)
+
+Robert Leahy's proposal for guaranteed tail calls (`tail_return`, with
+`tail_callable` functions), prototyped in GCC as `[[gnu::tail_return]]` and
+`[[gnu::tail_callable]]`
+([gcc-mirror/gcc@799f83b](https://github.com/gcc-mirror/gcc/commit/799f83bb9d3d03fb834accb279b446443bc50816),
+x86-64 only), could do what the returned handle does: keep a delivery made
+from inside another from nesting. `typed-handle/`'s TAIL mode (branch
+`tail-returns`, findings 35 to 40 of its README) tested that in statically
+composed code. Here it is carried across `function`: every delivery from
+inside another, every erased entry point and every resume function is a
+guaranteed tail call, and nothing comes back but `no_operation`. The
+headers take `typed-handle/`'s TAIL changes; the destinations, the async
+stack, release at completion and the bodies' logic are unchanged.
+
+Built with that commit on GCC trunk (`17.0.0 20261128`), without
+sanitizer runtimes. Every number in this section is from that compiler,
+for both modes, so they differ from the rest of this README (GCC 13.3).
+VARIANT's counts were measured from `slice` (ab2682b) and from this
+change, and are identical. TAIL is built for the default configuration
+only: no failed-push reporting, no allocation in `connect`, no defaulted
+completion function, and no `erase_handles`, which would have no handle to
+erase (each `#error`s or fails a `static_assert`).
+
+78. **What it took, beyond `typed-handle/`'s list.** About 60 functions
+    marked `tail_callable` and 90 returns marked as tail returns in
+    `function.hpp`, `kv.hpp`, `extra.hpp`, `fork.hpp`, `adapt.hpp` and
+    `stack.hpp`, and 21 places written differently for TAIL mode. Every
+    new kind is something local that would have crossed the tail call:
+    - *The factory's sender.* It's a local of the entry point. Passed by
+      value it would have to be trivially copyable, because the x86-64
+      ABI passes any other class by the address of a copy in the
+      caller's frame; GCC reported that as "inlining failed ... function
+      body can be overwritten at link time", not as a tail-return error.
+      `std::tuple` isn't trivially copyable, so a body's sender hands
+      over its parts (`parts_t`, `submit_parts(rcvr, parts...)`), and any
+      other sender is connected on the strand before the tail call
+      (`connect_pushed`), which then starts it.
+    - *A body on the machine stack.* A leaf that answers inline, a cache
+      hit and a `completes_inline` body are locals of the entry point,
+      gone before their completion's tail call. Each is written as a
+      static function of its parts with the receiver by value
+      (`now_parts`, `start_parts`), and completes through `later_from`,
+      which passes the handle rather than the receiver.
+    - *A closure over a local.* `flaky5`'s call captured its frame
+      pointer by reference; GCC rejected it, and it captures by value.
+    - *Branches*, as in `typed-handle/`: where a branch's work isn't a
+      handle, it's written out as `if`s (seven places).
+
+    The C++26 adaptor needed nothing new: its bridge already keeps an
+    inline completion, and `start` tail-calls it once `stdexec::start`
+    has returned.
+
+79. **Everything passes, and costs the same in copies, moves and
+    frames.** The checks in all four destination designs with receivers
+    stored and inlined, the reduced build, `checks_extra` (threads, forks
+    on their own strands, a stop request, the P4014R2 examples) and
+    `adapt_bench`. Every scenario's key and value copies and moves, frame
+    bytes, slabs and heap allocations match VARIANT's exactly.
+
+80. **The machine stack is flat on the way in as well as out** (bytes
+    per pass-through layer, between depths 1, 8 and 40, `stack_depth.cpp`):
+
+    | | VARIANT | TAIL |
+    |---|---|---|
+    | The slice, on the way in | 96 | 0 |
+    | … reduced (46) | 48 | 0 |
+    | … at `-O0` | 560 | 0 |
+    | The slice, on the way out | 0 | 0 |
+
+    With this GCC as with GCC 13, an entry point's call of the next isn't
+    a sibling call in VARIANT (62); TAIL makes it one by guarantee. Clang
+    already did it unasked (62).
+
+81. **A call costs a few instructions less, with the same indirect
+    branches.** Instructions and indirect branches per call, `CHAIN`,
+    receivers stored:
+
+    | Scenario | VARIANT | TAIL | reduced: VARIANT | reduced: TAIL |
+    |---|---|---|---|---|
+    | `get_hit` | 326 / 7 | 324 / 7 | 308 / 7 | 297 / 7 |
+    | `get_miss` | 580 / 13 | 529 / 13 | 472 / 11 | 453 / 11 |
+    | `tier_secondary` | 744 / 18 | 727 / 18 | 616 / 15 | 598 / 15 |
+    | `pass1_value` | 479 / 11 | 464 / 11 | 401 / 10 | 385 / 10 |
+    | `pass8_value` | 1,515 / 39 | 1,479 / 39 | 1,073 / 31 | 1,036 / 31 |
+    | `pass40_value` | 6,624 / 167 | 6,492 / 167 | 4,518 / 127 | 4,385 / 127 |
+    | `generic_then` | 230 / 4 | 210 / 4 | 230 / 4 | 210 / 4 |
+
+    Every scenario is cheaper or equal, in every design measured (`CHAIN`
+    and `RECORD`, stored and inlined): by 0 to 53 instructions a call,
+    about 3 of them per layer (a layer is 148 against 145 instructions,
+    96 against 93 reduced) and about 12 a call besides, which the root's
+    loop no longer spends (reading). Indirect branches per call are the same except in
+    two scenarios (`tier_get_secondary` one fewer, the reduced
+    `five_value` one more). Reduced with `RECORD`, a layer has two
+    indirect branches in both modes: tail calls keep the floor reading 10
+    found, and don't lower it. A tail call turns an indirect call and its return
+    into an indirect jump; the indirection is the erasure's.
+
+82. **In time it's as fast or faster** (`time.sh`, two runs each, best of
+    seven, ns per call): `pass40_value` 817 and 955 against 1,155 and
+    1,219; `pass8_value` 148 and 150 against 162 and 166; `get_miss` 49
+    and 61 against 58 and 58; the others within the VM's noise. Reading,
+    not measured: VARIANT's 40 layers nest 3.8 KB of calls on the way in
+    and return through them, more returns than a processor's return-address
+    stack predicts, and TAIL makes no returns.
+
+83. **Statically composed code builds several times faster and makes a
+    fraction of the code.** `build_time.cpp`'s chain of `then`s whose
+    functions may throw, so that two outcomes meet at every level, no
+    firewall unless shown (build seconds, bytes of the chain's code,
+    instructions and indirect branches per run):
+
+    | Depth | VARIANT | VARIANT, `erase_handles` every 4 | TAIL |
+    |---|---|---|---|
+    | 8 | 3.9 s, 1,822 B, 97 / 0 | 3.6 s, 1,745 B, 136 / 2 | 3.4 s, 548 B, 42 / 0 |
+    | 16 | 7.2 s, 3,885 B, 168 / 0 | 4.6 s, 3,394 B, 244 / 4 | 5.7 s, 790 B, 58 / 0 |
+    | 32 | 98 s, 8,440 B, 311 / 0 | 10.3 s, 2,043 B, 460 / 8 | 16.2 s, 1,116 B, 90 / 0 |
+    | 64 | stopped after 19 min | 70 s, 1,454 B, 892 / 16 | 100 s, 3,281 B, 360 / 0 |
+
+    One run each, on a VM shared with nothing else while it ran. No
+    handle type threads through the chain in TAIL, so nothing grows with
+    depth but the code itself; at depth 64 GCC stops inlining part of it
+    (360 instructions). This is `typed-handle/`'s finding 40 at scale.
+
+84. **The stores' object code is 1.2% to 1.5% larger** (`stores.cpp`
+    without the yardstick: 31,418 B against 30,960 stored, 30,823 against
+    30,444 inlined): the static functions of parts duplicate a little of
+    the bodies they stand for.
+
 ## Reading
 
 1. **The decision tree's third step comes out "yes": 4A.** Chaining
@@ -1587,6 +1726,25 @@ builds (`eager_pass`), so the base isn't 38's and 44's:
     the address instead of a function, behind the same table: that mixed
     form isn't built.
 
+14. **Tail calls do the handle's job across `function` at no cost, and
+    shrink VARIANT's build-time problem, but remove no indirect branch.**
+    Everything the returned handle bought is kept (79, 80), a call gets a
+    little cheaper (81), and statically composed code stops carrying
+    handle types (83), which is what `erase_handles` (19, 20) and the
+    choice of VARIANT over TYPED (question 4) were working around; at
+    depth 64 a firewall still builds faster. The
+    floor of two indirect branches a layer is the erasure's, not the
+    protocol's way back, so R10's question about the way out becomes one
+    about an indirect jump rather than a return to a loop. The obstacles
+    are all of one kind: something local would cross the tail call, the
+    sender, a body run on the machine stack, a receiver (78). A compiler
+    lowering bodies (D4471) would produce the static functions of parts
+    as mechanically as it produces the bodies; for a sender written by
+    hand they're a new rule to learn. Not shown: any compiler but GCC
+    with Robert's commit, any target but x86-64, or what happens when
+    generic code meets a receiver that isn't `tail_callable` (see
+    `typed-handle/`'s README) (inference throughout).
+
 ## What it doesn't show
 
 - A `task` whose awaits avoid exceptions for typed errors, by adapting
@@ -1616,3 +1774,6 @@ builds (`eager_pass`), so the base isn't 38's and 44's:
   allocating one per deep call.
 - Code size of the bodies, MSVC, other architectures, Clang's CFI with LTO,
   and a machine that isn't a shared VM.
+- TAIL mode with Clang (which has no tail returns), under sanitizers, with
+  any of the switches for a failed push, allocation in `connect` or the
+  defaulted completion function, or with `erase_handles` (78).

@@ -19,7 +19,7 @@ totals() {  # Ir Bi from a Callgrind output file
 
 printf '%-8s %5s %8s %8s %8s %10s %6s\n' mode depth firewall build_s text_B Ir/run Bi/run
 for m in ${MODES:-2 3}; do
-  mode=$(echo EAGER ERASED TYPED VARIANT | cut -d' ' -f$((m + 1)))
+  mode=$(echo EAGER ERASED TYPED VARIANT TAIL | cut -d' ' -f$((m + 1)))
   for depth in ${DEPTHS:-8 16 32 64}; do
     for fw in ${FIREWALLS:-0 8 4}; do
       start=$(date +%s.%N)

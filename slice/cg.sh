@@ -4,6 +4,7 @@
 #
 #   ./cg.sh [CXX [N]]          e.g. ./cg.sh g++ 1000
 #   CONFIGS="3:0 2:1:1" ./cg.sh  only these TH_MODE:SLICE_DEST[:TH_INLINE_RECEIVERS]
+#                                (TAIL, 4, needs Robert Leahy's GCC: see the README)
 #   SCENARIOS="get_hit get_miss" ./cg.sh    only these
 #
 #   C26_ALLOC=1 ./cg.sh       the C++26 baselines allocate from the strand
@@ -32,7 +33,7 @@ first=1
 for c in $CONFIGS; do
   m=${c%%:*}; d=${c#*:}; i=0
   case $d in *:*) i=${d#*:}; d=${d%%:*} ;; esac
-  mode=$(echo EAGER ERASED TYPED VARIANT | cut -d' ' -f$((m + 1)))
+  mode=$(echo EAGER ERASED TYPED VARIANT TAIL | cut -d' ' -f$((m + 1)))
   dest=$(echo CHAIN ONCE RECORD OUT | cut -d' ' -f$((d + 1)))
   # The callees in their own translation unit, without LTO.
   "$CXX" -std=c++23 -O2 -DNDEBUG -static -DTH_MODE=$m -DSLICE_DEST=$d \

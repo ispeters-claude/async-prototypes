@@ -112,8 +112,16 @@ struct schedule_sender {
 
         // Run from the queue: complete, then settle what the completion hands
         // back, so that a typed chain runs inline here.
-        static erased_handle execute(void* p) noexcept {
+        TH_TC static erased_result execute(void* p) noexcept {
             auto& self = *static_cast<op*>(p);
+#if TH_MODE == TH_TAIL
+            if constexpr (!unstoppable<stop_token_of_t<R>>) {
+                if (get_stop_token(th::get_env(self.rcvr)).stop_requested()) {
+                    TH_TR return th::set_stopped(self.rcvr);
+                }
+            }
+            TH_TR return th::set_value(self.rcvr);
+#else
             if constexpr (unstoppable<stop_token_of_t<R>>) {
                 return settle(th::set_value(self.rcvr));
             } else {
@@ -122,9 +130,10 @@ struct schedule_sender {
                     [&] { return th::set_stopped(self.rcvr); },
                     [&] { return th::set_value(self.rcvr); }));
             }
+#endif
         }
 
-        TH_INLINE no_operation start() & noexcept {
+        TH_TC TH_INLINE no_operation start() & noexcept {
             this->work = erased_handle(&execute, static_cast<void*>(this));
             queue->push(this);
             return {};
@@ -236,9 +245,9 @@ struct continues_on_op {
 
         // Remember which completion arrived, then hop.
         template <class Sig>
-        TH_INLINE static auto resume(continues_on_op& self) noexcept {
+        TH_TC TH_INLINE static auto resume(continues_on_op& self) noexcept {
             self.which = int(index_in<Sig, child_list>);
-            return start_later(self.hop);
+            TH_TR return start_later(self.hop);
         }
     };
 
@@ -267,12 +276,12 @@ struct continues_on_op {
         }
 
         template <class Sig>
-        TH_INLINE static auto resume(continues_on_op& self) noexcept {
+        TH_TC TH_INLINE static auto resume(continues_on_op& self) noexcept {
             if constexpr (std::same_as<Sig, set_value_t()>) {
-                return self.deliver();
+                TH_TR return self.deliver();
             } else {
                 self.drop(); // the child's payload won't be delivered
-                return later<Sig>(self.rcvr);
+                TH_TR return later<Sig>(self.rcvr);
             }
         }
     };
@@ -289,8 +298,51 @@ struct continues_on_op {
           hop(th::connect(th::schedule(sch), hop_rcvr(this))) {}
     continues_on_op(continues_on_op&&) = delete;
 
-    TH_INLINE auto start() & noexcept { return th::start(child); }
+    TH_TC TH_INLINE auto start() & noexcept { TH_TR return th::start(child); }
 
+#if TH_MODE == TH_TAIL
+    // by_index's branches would have to return handles, and a decayed copy
+    // is constructed before its completion, so the dispatch is written out as
+    // member functions, which can make the tail calls themselves.
+    template <std::size_t I = 0>
+    TH_TC TH_INLINE no_operation deliver() noexcept {
+        if constexpr (I + 1 == n) {
+            TH_TR return deliver_one<I>();
+        } else {
+            if (which == int(I)) {
+                TH_TR return deliver_one<I>();
+            }
+            TH_TR return deliver<I + 1>();
+        }
+    }
+    template <std::size_t I>
+    TH_TC TH_INLINE no_operation deliver_one() noexcept {
+        using Sig = nth_t<I, child_list>;
+        if constexpr (!decays<Sig>) {
+            TH_TR return later<Sig>(rcvr);
+        } else {
+            using D  = decayed_t<Sig>;
+            auto put = [this] {
+                apply_payload<Sig>(staged.address(), [this](auto&&... as) {
+                    construct_payload<D>(destination_of<R, D>(rcvr),
+                                         static_cast<decltype(as)&&>(as)...);
+                });
+            };
+            if constexpr (noexcept(put())) {
+                put();
+            } else {
+                try {
+                    put();
+                } catch (...) {
+                    ::new (destination_of<R, set_error_t(std::exception_ptr)>(rcvr))
+                        std::exception_ptr(std::current_exception());
+                    TH_TR return later<set_error_t(std::exception_ptr)>(rcvr);
+                }
+            }
+            TH_TR return later<D>(rcvr);
+        }
+    }
+#else
     TH_INLINE auto deliver() noexcept {
         return by_index<n>(which, [this]<std::size_t I>() {
             using Sig = nth_t<I, child_list>;
@@ -304,6 +356,7 @@ struct continues_on_op {
             }
         });
     }
+#endif
 
     void drop() noexcept {
         for_each_index<n>([&]<std::size_t I>() {
@@ -392,8 +445,8 @@ struct starts_on_op {
         }
 
         template <class Sig>
-        TH_INLINE static auto resume(starts_on_op& self) noexcept {
-            return later<Sig>(self.rcvr);
+        TH_TC TH_INLINE static auto resume(starts_on_op& self) noexcept {
+            TH_TR return later<Sig>(self.rcvr);
         }
     };
 
@@ -421,11 +474,11 @@ struct starts_on_op {
         }
 
         template <class Sig>
-        TH_INLINE static auto resume(starts_on_op& self) noexcept {
+        TH_TC TH_INLINE static auto resume(starts_on_op& self) noexcept {
             if constexpr (std::same_as<Sig, set_value_t()>) {
-                return start_later(self.child);
+                TH_TR return start_later(self.child);
             } else {
-                return later<Sig>(self.rcvr);
+                TH_TR return later<Sig>(self.rcvr);
             }
         }
     };
@@ -442,7 +495,7 @@ struct starts_on_op {
           hop(th::connect(th::schedule(s), hop_rcvr(this))) {}
     starts_on_op(starts_on_op&&) = delete;
 
-    TH_INLINE auto start() & noexcept { return th::start(hop); }
+    TH_TC TH_INLINE auto start() & noexcept { TH_TR return th::start(hop); }
 };
 
 template <class Sch, class Child>
@@ -542,7 +595,7 @@ struct sync_wait_rcvr : operation_handle<sync_wait_rcvr<Sigs>, sync_wait_state<S
 
     // Record which completion arrived, then let the loop's run() return.
     template <class Sig>
-    TH_INLINE static no_operation resume(state_t& self) noexcept {
+    TH_TC TH_INLINE static no_operation resume(state_t& self) noexcept {
         self.which = int(index_in<Sig, typename state_t::list>);
         self.loop.finish();
         return {};

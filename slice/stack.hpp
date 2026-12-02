@@ -51,6 +51,14 @@ inline constexpr bool push_throws = false;
 #if defined(SLICE_PUSH_THROWS) + defined(SLICE_PUSH_RETURNS) + defined(SLICE_PUSH_ABANDON) > 1
     #error "one way of reporting a failed push at a time"
 #endif
+// TAIL mode is built for the default configuration only: a push that can't
+// fail, frames allocated at start, no defaulted completion function.
+#if TH_MODE == TH_TAIL &&                                           \
+    (defined(SLICE_PUSH_THROWS) || defined(SLICE_PUSH_RETURNS) ||   \
+     defined(SLICE_PUSH_ABANDON) || defined(SLICE_ALLOC_CONNECT) || \
+     defined(SLICE_PUSH_POLICY) || (defined(TH_SET_VALUE_CPO) && TH_SET_VALUE_CPO))
+    #error "TAIL mode isn't built with this configuration"
+#endif
 
 // What a failed push is reported as where it's reported by type.
 struct stack_exhaustion : std::bad_alloc {
@@ -279,7 +287,15 @@ TH_INLINE strand* frame_allocator_of(const R& r) noexcept {
 }
 
 // either(), for a branch that pushes: where a push can fail, the failure
-// passes through to the entry point that reports it.
+// passes through to the entry point that reports it. In TAIL mode the
+// branches return handles, as either()'s do (no TAIL build lets a push
+// throw).
+#if TH_MODE == TH_TAIL
+template <class F, class G>
+TH_TC TH_INLINE no_operation either_pushing(bool first, F f, G g) noexcept {
+    TH_TR return either(first, f, g);
+}
+#else
 template <class F, class G>
 TH_INLINE auto either_pushing(bool first, F f, G g) SLICE_PUSH_NOEXCEPT
     -> common_handle_t<std::invoke_result_t<F>, std::invoke_result_t<G>> {
@@ -288,5 +304,6 @@ TH_INLINE auto either_pushing(bool first, F f, G g) SLICE_PUSH_NOEXCEPT
     }
     return g();
 }
+#endif
 
 } // namespace th

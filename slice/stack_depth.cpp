@@ -24,7 +24,7 @@ template <class F>
 
 int main() {
     world              w;
-    static const char* modes[] = {"EAGER", "ERASED", "TYPED", "VARIANT"};
+    static const char* modes[] = {"EAGER", "ERASED", "TYPED", "VARIANT", "TAIL"};
     std::printf("%s\n%-22s %8s %8s\n", modes[TH_MODE], "call", "in", "out");
 #define ASYNC(name, expr) \
     measure(name, [&] { run_slice(expr, [](auto&) {}); })
