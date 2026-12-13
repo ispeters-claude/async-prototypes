@@ -365,6 +365,21 @@ foreach(mode 0 3 4 4t)
     add_test(NAME slice.checks_affine.${mode} COMMAND ${target})
 endforeach()
 
+# The stop-callback leaf: stopped before and after start, racing its start
+# from another thread, and inside when_any in a loop, with stack depth.
+foreach(mode 0 3 4 4t)
+    set(target async_prototypes.slice.checks_stop.${mode})
+    add_executable(${target})
+    target_sources(${target} PRIVATE checks_stop.cpp)
+    slice_mode_definitions(${target} ${mode})
+    target_link_libraries(${target} PRIVATE async_prototypes.stdexec.5afe072)
+    add_test(NAME slice.checks_stop.${mode} COMMAND ${target})
+    set_tests_properties(
+        slice.checks_stop.${mode}
+        PROPERTIES ENVIRONMENT "ASAN_OPTIONS=detect_stack_use_after_return=0"
+    )
+endforeach()
+
 # The slice is built as C++26, whatever the preset says: its constant-evaluation
 # checks need placement new (P2747) and casts from void* (P2738) in constant
 # expressions.
