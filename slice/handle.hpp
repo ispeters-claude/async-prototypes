@@ -70,7 +70,11 @@
 #if defined(__GNUC__)
     #define TH_INLINE TH_CONSTEXPR inline __attribute__((always_inline))
     #define TH_RUNTIME_INLINE inline __attribute__((always_inline))
+    // Before a lambda's parameters (C++23, P2173): Clang won't otherwise
+    // always inline a visitor that captures the deferrer.
+    #define TH_LAMBDA_INLINE [[gnu::always_inline]]
 #else
+    #define TH_LAMBDA_INLINE
     #define TH_INLINE TH_CONSTEXPR inline
     #define TH_RUNTIME_INLINE inline
 #endif
@@ -939,7 +943,7 @@ TH_INLINE loop_step<Head> step_(X x, D d) noexcept {
     } else if constexpr ((std::same_as<X, Seen> || ...) || stops_here<X, D>) {
         return loop_step<Head>(erased_handle(x)); // another cycle, or no deferrer: leave
     } else if constexpr (is_choice<X>) {
-        return x.visit([d](auto alt) noexcept -> loop_step<Head> {
+        return x.visit([d] TH_LAMBDA_INLINE (auto alt) noexcept -> loop_step<Head> {
             return step_<Head, D, Seen..., X>(alt, d);
         });
     } else {
@@ -977,7 +981,9 @@ TH_INLINE erased_handle follow_(H h, D d) noexcept {
         return loop_<D, Seen...>(h, d);
     } else if constexpr (is_choice<H>) {
         return h.visit(
-            [d](auto alt) noexcept -> erased_handle { return follow_<D, Seen..., H>(alt, d); });
+            [d] TH_LAMBDA_INLINE (auto alt) noexcept -> erased_handle {
+                return follow_<D, Seen..., H>(alt, d);
+            });
     } else {
         return follow_<D, Seen..., H>(step_once(h, d), d);
     }
