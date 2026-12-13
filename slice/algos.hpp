@@ -243,9 +243,9 @@ struct then_op {
             using eptr_sig = set_error_t(exception_ptr);
             bool ok        = true;
             if constexpr (std::is_void_v<U>) {
-                try {
+                TH_TRY {
                     std::move(f)(std::forward<Xs>(xs)...);
-                } catch (...) {
+                } TH_CATCH_ALL {
                     ::new (destination_of<R, eptr_sig>(rcvr))
                         exception_ptr(std::current_exception());
                     ok = false;
@@ -256,9 +256,9 @@ struct then_op {
                     [&] { return later<eptr_sig>(rcvr); });
             } else {
                 uninit<U> result;
-                try {
+                TH_TRY {
                     ::new (&result.value) U(std::move(f)(std::forward<Xs>(xs)...));
-                } catch (...) {
+                } TH_CATCH_ALL {
                     ::new (destination_of<R, eptr_sig>(rcvr))
                         exception_ptr(std::current_exception());
                     ok = false;
@@ -296,9 +296,9 @@ struct then_op {
             return later<Out>(rcvr);
         } else {
             bool ok = true;
-            try {
+            TH_TRY {
                 construct_payload_from<Out>(dest(), call);
-            } catch (...) {
+            } TH_CATCH_ALL {
                 ::new (destination_of<R, set_error_t(exception_ptr)>(rcvr))
                     exception_ptr(std::current_exception());
                 ok = false;
@@ -518,9 +518,9 @@ struct let_op {
             return start_later(*make());
         } else {
             Op2* s = nullptr;
-            try {
+            TH_TRY {
                 s = make();
-            } catch (...) {
+            } TH_CATCH_ALL {
                 ::new (destination_of<R, set_error_t(exception_ptr)>(rcvr))
                     exception_ptr(std::current_exception());
             }
@@ -956,10 +956,10 @@ struct when_all_op {
                 for_each_index<n>([&]<std::size_t I>() { move_in<I>(); });
                 return later<result_sig>(rcvr);
             } else {
-                try {
+                TH_TRY {
                     for_each_index<n>([&]<std::size_t I>() { move_in<I>(); });
                     return later<result_sig>(rcvr);
-                } catch (...) {
+                } TH_CATCH_ALL {
                     abandon();
                     ::new (destination_of<R, set_error_t(exception_ptr)>(rcvr))
                         exception_ptr(std::current_exception());
@@ -1294,9 +1294,9 @@ struct repeat_until_op {
             return how(child_op.emplace_from(make));
         } else {
             child_op_t* c = nullptr;
-            try {
+            TH_TRY {
                 c = &child_op.emplace_from(make);
-            } catch (...) {
+            } TH_CATCH_ALL {
                 ::new (destination_of<R, set_error_t(exception_ptr)>(rcvr))
                     exception_ptr(std::current_exception());
             }
@@ -1730,9 +1730,9 @@ struct bulk_op {
             return later<Sig>(rcvr);
         } else {
             bool ok = true;
-            try {
+            TH_TRY {
                 calls();
-            } catch (...) {
+            } TH_CATCH_ALL {
                 destroy_payload<Sig>(p); // before the error takes its place
                 ::new (destination_of<R, set_error_t(exception_ptr)>(rcvr))
                     exception_ptr(std::current_exception());
@@ -1862,9 +1862,9 @@ struct into_variant_op {
             return later<out_sig>(rcvr);
         } else {
             bool ok = true;
-            try {
+            TH_TRY {
                 make();
-            } catch (...) {
+            } TH_CATCH_ALL {
                 ::new (destination_of<R, set_error_t(exception_ptr)>(rcvr))
                     exception_ptr(std::current_exception());
                 ok = false;

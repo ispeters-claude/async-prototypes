@@ -402,9 +402,9 @@ struct fn_gen {
             // exists, so there's nothing of this call's to destroy: the
             // arguments are still the caller's, and the caller pops the
             // strand to its mark when it's resumed.
-            try {
+            TH_TRY {
                 return run(std::index_sequence_for<Args...>());
-            } catch (...) {
+            } TH_CATCH_ALL {
                 rcvr_t r{k SLICE_OUT_ARG, sp};
 #if defined(SLICE_PUSH_ABANDON)
                 sp->abandoned = std::current_exception();
@@ -433,9 +433,9 @@ struct fn_gen {
                                rcvr_t{k, sp});
         };
     #if SLICE_ALLOC_CONNECT == 2
-        try {
+        TH_TRY {
             return run(std::index_sequence_for<Args...>());
-        } catch (...) {
+        } TH_CATCH_ALL {
             sp->pending = std::current_exception();
             return nullptr;
         }
@@ -620,11 +620,11 @@ struct fn_op : fn_record<Fn::n> {
         strand* s = sp();
         mark      = s->top();
     #if SLICE_ALLOC_CONNECT == 1
-        try {
+        TH_TRY {
             op_ = f().prepare_to(this, s);
-        } catch (...) {
+        } TH_CATCH_ALL {
             s->pop_to(mark); // what the callee had pushed before it failed
-            throw;
+            TH_RETHROW;
         }
     #else
         op_ = f().prepare_to(this, s);

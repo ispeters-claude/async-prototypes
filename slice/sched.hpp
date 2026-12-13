@@ -779,7 +779,7 @@ auto sync_wait(S&& s) {
                                                std::exception_ptr>) {
                         std::rethrow_exception(e);
                     } else {
-                        throw std::decay_t<decltype(e)>(static_cast<decltype(e)&&>(e));
+                        TH_THROW(std::decay_t<decltype(e)>(static_cast<decltype(e)&&>(e)));
                     }
                 });
             }

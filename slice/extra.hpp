@@ -91,7 +91,7 @@ inline fetch5_fn slow5_store::fetch(str key) const {
 //
 //   str fetch(str key) const {
 //     for (;;) {
-//       try { co_return co_await inner_->fetch(key); }
+//       TH_TRY { co_return co_await inner_->fetch(key); }
 //       catch (...) { ++retries_; }
 //     }
 //   }

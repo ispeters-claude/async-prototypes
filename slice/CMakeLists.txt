@@ -380,6 +380,27 @@ foreach(mode 0 3 4 4t)
     )
 endforeach()
 
+# Constrained builds (Target 7): DEFER's checks without exceptions or RTTI.
+foreach(program checks_defer checks_stop checks_constexpr)
+    set(target async_prototypes.slice.${program}.noexcept)
+    add_executable(${target})
+    target_sources(${target} PRIVATE ${program}.cpp)
+    target_compile_definitions(${target} PRIVATE TH_MODE=4)
+    target_compile_options(
+        ${target}
+        PRIVATE
+            -fno-exceptions
+            -fno-rtti
+            $<$<CXX_COMPILER_ID:GNU>:-fno-sanitize=null,nonnull-attribute,returns-nonnull-attribute>
+    )
+    target_link_libraries(${target} PRIVATE async_prototypes.stdexec.5afe072)
+    add_test(NAME slice.${program}.noexcept COMMAND ${target})
+    set_tests_properties(
+        slice.${program}.noexcept
+        PROPERTIES ENVIRONMENT "ASAN_OPTIONS=detect_stack_use_after_return=0"
+    )
+endforeach()
+
 # The slice is built as C++26, whatever the preset says: its constant-evaluation
 # checks need placement new (P2747) and casts from void* (P2738) in constant
 # expressions.

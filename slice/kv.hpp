@@ -251,9 +251,9 @@ struct await_slot {
     template <class Make>
     erased_handle start(Make make, Rcvr r) noexcept {
         Rcvr mine(r);
-        try {
+        TH_TRY {
             return settle(th::start(connect(make, std::move(r))));
-        } catch (...) {
+        } TH_CATCH_ALL {
             ::new (mine.template destination<push_failure_sig>())
                 std::exception_ptr(std::current_exception());
             return settle(mine.template complete<push_failure_sig>());
@@ -262,9 +262,9 @@ struct await_slot {
     template <class Make>
     erased_handle start_later(Make make, Rcvr r) noexcept {
         Rcvr mine(r);
-        try {
+        TH_TRY {
             return settle(th::start_later(connect(make, std::move(r))));
-        } catch (...) {
+        } TH_CATCH_ALL {
             ::new (mine.template destination<push_failure_sig>())
                 std::exception_ptr(std::current_exception());
             return settle(mine.template complete<push_failure_sig>());
@@ -661,7 +661,7 @@ class pass_store final : public kv_store {
 // an empty answer (get, a middle that filters a value).
 //
 //   str fetch(str key) const {
-//     try { co_return co_await primary_->fetch(key); }
+//     TH_TRY { co_return co_await primary_->fetch(key); }
 //     catch (not_found) { co_return co_await secondary_->fetch(std::move(key)); }
 //   }
 //   value_t get(str key) const {
@@ -799,7 +799,7 @@ struct tier_get_op {
 // through.
 //
 //   str get_or(str key, str fallback) const {
-//     try { co_return co_await backing_->fetch(std::move(key)); }
+//     TH_TRY { co_return co_await backing_->fetch(std::move(key)); }
 //     catch (not_found) { co_return std::move(fallback); }
 //   }
 // ============================================================================
@@ -928,7 +928,7 @@ class pass5_store final : public kv5_store {
 //
 //   pinned fetch(str key) const;              // pinned(42), or not_found
 //   pinned get_or(str key) const {
-//     try { co_return co_await backing_->fetch(std::move(key)); }
+//     TH_TRY { co_return co_await backing_->fetch(std::move(key)); }
 //     catch (not_found) { co_return pinned(7); }
 //   }
 // ============================================================================

@@ -44,6 +44,7 @@
 #include <algorithm>
 #include <cassert>
 #include <concepts>
+#include <exception>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -90,6 +91,21 @@
 #endif
 #ifndef TH_INDETERMINATE
     #define TH_INDETERMINATE
+#endif
+
+// Exceptions, where there are any. With -fno-exceptions every function here
+// is in effect noexcept: a try block runs as a plain block and its handler
+// is unreachable.
+#if defined(__cpp_exceptions)
+    #define TH_TRY try
+    #define TH_CATCH_ALL catch (...)
+    #define TH_RETHROW throw
+    #define TH_THROW(...) throw __VA_ARGS__
+#else
+    #define TH_TRY if (true)
+    #define TH_CATCH_ALL else
+    #define TH_RETHROW std::terminate()
+    #define TH_THROW(...) std::terminate()
 #endif
 
 // How deferred deliveries are made (see later() below). Each program is

@@ -342,16 +342,16 @@ TH_INLINE void construct_payload(void* p, Xs&&... xs) {
         auto*       v     = ::new (p) payload_t<Sig>;
         auto        refs  = std::forward_as_tuple(std::forward<Xs>(xs)...);
         std::size_t built = 0;
-        try {
+        TH_TRY {
             [&]<std::size_t... I>(std::index_sequence<I...>) {
                 ((store_at<arg_t<Sig, I>>(v->template address<I>(),
                                           std::get<I>(std::move(refs))),
                   ++built),
                  ...);
             }(std::make_index_sequence<n>{});
-        } catch (...) {
+        } TH_CATCH_ALL {
             destroy_first(*v, built, std::make_index_sequence<n>{});
-            throw;
+            TH_RETHROW;
         }
     }
 }
@@ -495,9 +495,9 @@ TH_INLINE auto try_complete_with(R& rcvr, Xs&&... xs) noexcept {
         return complete_with<Sig>(rcvr, std::forward<Xs>(xs)...);
     } else {
         bool ok = true;
-        try {
+        TH_TRY {
             construct_payload<Sig>(destination_of<R, Sig>(rcvr), std::forward<Xs>(xs)...);
-        } catch (...) {
+        } TH_CATCH_ALL {
             ::new (destination_of<R, set_error_t(std::exception_ptr)>(rcvr))
                 std::exception_ptr(std::current_exception());
             ok = false;
