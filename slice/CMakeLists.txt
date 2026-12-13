@@ -226,6 +226,28 @@ foreach(inl 0 1)
     target_sources(async_prototypes.slice.checks_extra.${inl} PRIVATE stores.cpp)
 endforeach()
 
+# Small programs run inside static_assert, and again at run time, in EAGER and
+# VARIANT. Under UBSan, GCC 16 inserts null checks on function pointers that it
+# then can't fold in a constant expression, so those three checks are off here.
+foreach(mode 0 3)
+    add_executable(async_prototypes.slice.checks_constexpr.${mode})
+    target_sources(async_prototypes.slice.checks_constexpr.${mode} PRIVATE checks_constexpr.cpp)
+    target_compile_definitions(async_prototypes.slice.checks_constexpr.${mode} PRIVATE TH_MODE=${mode})
+    target_compile_options(
+        async_prototypes.slice.checks_constexpr.${mode}
+        PRIVATE
+            $<$<CXX_COMPILER_ID:GNU>:-fno-sanitize=null,nonnull-attribute,returns-nonnull-attribute>
+    )
+    target_link_libraries(
+        async_prototypes.slice.checks_constexpr.${mode}
+        PRIVATE async_prototypes.stdexec.5afe072
+    )
+    add_test(
+        NAME slice.checks_constexpr.${mode}
+        COMMAND async_prototypes.slice.checks_constexpr.${mode}
+    )
+endforeach()
+
 # The slice is built as C++26, whatever the preset says: its constant-evaluation
 # checks need placement new (P2747) and casts from void* (P2738) in constant
 # expressions.

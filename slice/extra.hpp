@@ -115,7 +115,7 @@ struct retry_op {
     const retry_store*                                   self;
     str*                                                 key;
     // The handler's error, whichever it is: none of them needs destroying.
-    alignas(std::max_align_t) std::byte caught[16];
+    storage_for_t<select_t<set_error_t, fetch5_sigs>> caught;
     await_slot<fetch5_fn, ar> call;
     template <int>
     TH_INLINE auto& awaited() noexcept {
@@ -132,9 +132,8 @@ struct retry_op {
     template <int, class Sig>
     TH_INLINE void* dest() noexcept {
         if constexpr (same_as<tag_of_t<Sig>, set_error_t>) {
-            static_assert(sizeof(payload_t<Sig>) <= sizeof caught &&
-                          std::is_trivially_destructible_v<payload_t<Sig>>);
-            return caught;
+            static_assert(std::is_trivially_destructible_v<payload_t<Sig>>);
+            return caught.template destination<Sig>();
         } else {
             return destination_of<R, Sig>(rcvr);
         }

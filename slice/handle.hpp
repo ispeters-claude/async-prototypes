@@ -47,16 +47,25 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <new>
 #include <tuple>
 #include <type_traits>
 #include <utility>
 
+// constexpr too: everything here may run in a constant expression, and since
+// C++23 a constexpr function needn't always be able to.
 #if defined(__GNUC__)
-    #define TH_INLINE inline __attribute__((always_inline))
+    #define TH_INLINE constexpr inline __attribute__((always_inline))
+    #define TH_RUNTIME_INLINE inline __attribute__((always_inline))
 #else
-    #define TH_INLINE inline
+    #define TH_INLINE constexpr inline
+    #define TH_RUNTIME_INLINE inline
 #endif
+// TH_RUNTIME_INLINE: the same, but never constant-evaluated, for code that
+// finds an object by address arithmetic (container_of, below). Clang
+// instantiates a constexpr function's body as soon as it's named, and these
+// are named while the class they find is still incomplete.
 
 // Storage that is constructed into before it is read, such as the bytes an
 // async stack is carved from. C++26 makes reading an uninitialized automatic
@@ -143,10 +152,10 @@ class operation_handle<Op> {
     TH_INLINE decltype(auto) operator()() const noexcept { return op_->start(); }
 
     // Erasure: {a function for this Op, the operation as data}.
-    operator erased_handle() const noexcept { return {&thunk, static_cast<void*>(op_)}; }
+    constexpr operator erased_handle() const noexcept { return {&thunk, static_cast<void*>(op_)}; }
 
   private:
-    static erased_handle thunk(void* data) noexcept {
+    static constexpr erased_handle thunk(void* data) noexcept {
         return settle(operation_handle(static_cast<Op*>(data)));
     }
 
@@ -188,17 +197,22 @@ class operation_handle<R, Op> {
         return R::template destination_for<Sig>(*op_);
     }
 
-    // Deduced: Op may still be incomplete, and R::env_for names its type.
-    TH_INLINE decltype(auto) get_env() const noexcept
-        requires requires(Op& op) { R::env_for(op); }
+    // The type is env_for's, named rather than deduced from this body: Op
+    // may still be incomplete, and deducing would make Clang instantiate a
+    // constexpr env_for's body, which reaches into Op, at once.
+    // (Through the template's own parameters, so that nothing is looked up
+    // until it's called: R is incomplete here too.)
+    template <class O = Op, class RR = R>
+    TH_INLINE auto get_env() const noexcept -> decltype(RR::env_for(std::declval<O&>()))
+        requires requires(O& op) { RR::env_for(op); }
     {
-        return R::env_for(*op_);
+        return RR::env_for(*op_);
     }
 
     // P3986R1's inlinable_receiver: a child needn't store R when R can be
     // made again from the child's address.
     template <class Child>
-    TH_INLINE static R make_receiver_for(Child* child) noexcept
+    TH_RUNTIME_INLINE static R make_receiver_for(Child* child) noexcept
         requires requires { R::parent_of(child); }
     {
         return R(R::parent_of(child));
@@ -227,7 +241,7 @@ class operation_handle<R, Op> {
     template <class...>
     friend class operation_handle;
 
-    static erased_handle abandon_thunk(void* op) noexcept {
+    static constexpr erased_handle abandon_thunk(void* op) noexcept {
         if constexpr (requires(Op& o) { R::abandon_for(o); }) {
             return settle(R::abandon_for(*static_cast<Op*>(op)));
         } else {
@@ -254,7 +268,7 @@ class operation_handle<R, Tag(Args...)> {
     }
 
     // Erasure: {a function for this R and signature, the operation as data}.
-    operator erased_handle() const noexcept { return {&thunk, op_}; }
+    constexpr operator erased_handle() const noexcept { return {&thunk, op_}; }
 
   private:
     template <class...>
@@ -262,7 +276,7 @@ class operation_handle<R, Tag(Args...)> {
 
     TH_INLINE explicit operation_handle(void* op) noexcept : op_(op) {}
 
-    static erased_handle thunk(void* data) noexcept {
+    static constexpr erased_handle thunk(void* data) noexcept {
         return settle(operation_handle(data));
     }
 
@@ -332,10 +346,10 @@ union choice_storage {
 
     template <std::size_t I, class H>
         requires(I < mid)
-    TH_INLINE constexpr choice_storage(choice_at<I> i, H h) noexcept : low(i, h) {}
+    TH_INLINE choice_storage(choice_at<I> i, H h) noexcept : low(i, h) {}
     template <std::size_t I, class H>
         requires(I >= mid)
-    TH_INLINE constexpr choice_storage(choice_at<I> i, H h) noexcept : high(i, h) {}
+    TH_INLINE choice_storage(choice_at<I> i, H h) noexcept : high(i, h) {}
 
     low_t  low;
     high_t high;
@@ -345,7 +359,7 @@ template <std::size_t Lo, class... Hs>
 union choice_storage<Lo, Lo + 1, Hs...> {
     using type = std::tuple_element_t<Lo, std::tuple<Hs...>>;
 
-    TH_INLINE constexpr choice_storage(choice_at<Lo>, type h) noexcept : value(h) {}
+    TH_INLINE choice_storage(choice_at<Lo>, type h) noexcept : value(h) {}
 
     type value;
 };
@@ -370,15 +384,15 @@ class choice {
   public:
     template <class H>
         requires in_pack<H, Hs...>
-    TH_INLINE constexpr choice(H h) noexcept
+    TH_INLINE choice(H h) noexcept
         : storage_(choice_at<pack_index<H, Hs...>()>{}, h), index_(index_of<H>) {}
 
     template <class... Gs> // from a choice of fewer alternatives
-    TH_INLINE constexpr choice(choice<Gs...> c) noexcept
+    TH_INLINE choice(choice<Gs...> c) noexcept
         : choice(c.visit([](auto h) noexcept { return choice(h); })) {}
 
     template <class F>
-    TH_INLINE constexpr decltype(auto) visit(F f) const noexcept {
+    TH_INLINE decltype(auto) visit(F f) const noexcept {
         return visit_<0, sizeof...(Hs)>(f, storage_);
     }
 
@@ -395,7 +409,7 @@ class choice {
     // Calls f with the alternative whose index is in [Lo, Hi), which node
     // holds, halving the range at each step along with the tree.
     template <std::size_t Lo, std::size_t Hi, class F>
-    TH_INLINE constexpr decltype(auto) visit_(F& f,
+    TH_INLINE decltype(auto) visit_(F& f,
                                               const choice_storage<Lo, Hi, Hs...>& node) const
         noexcept {
         if constexpr (Hi - Lo == 1) {
@@ -686,7 +700,7 @@ TH_INLINE auto by_index(int i, F f) noexcept {
 // base class or sits in a slot, and standard library support would be
 // needed to do this portably.
 template <class Parent, class Child, class At>
-TH_INLINE Parent* container_of(Child* c, At at) noexcept {
+TH_RUNTIME_INLINE Parent* container_of(Child* c, At at) noexcept {
     Parent* stand_in = reinterpret_cast<Parent*>(std::uintptr_t(alignof(Parent)) << 12);
     std::ptrdiff_t offset =
         reinterpret_cast<char*>(at(stand_in)) - reinterpret_cast<char*>(stand_in);
@@ -786,8 +800,12 @@ TH_INLINE auto start(Op& op) noexcept {
     return op.start();
 }
 
+// The type is the sender's connect's, named rather than deduced, so that
+// naming connect doesn't make Clang instantiate the constexpr constructors its
+// body calls, while the operation that will hold the result is incomplete.
 template <class S, class R>
-auto connect(S&& s, R r) noexcept(noexcept(std::forward<S>(s).connect(std::move(r)))) {
+constexpr auto connect(S&& s, R r) noexcept(noexcept(std::forward<S>(s).connect(std::move(r))))
+    -> decltype(std::forward<S>(s).connect(std::move(r))) {
     return std::forward<S>(s).connect(std::move(r));
 }
 template <class S, class R>
@@ -797,24 +815,24 @@ using connect_result_t = decltype(th::connect(std::declval<S>(), std::declval<R>
 template <class T>
 class slot {
   public:
-    slot() noexcept {}
-    ~slot() { reset(); }
+    constexpr slot() noexcept {}
+    constexpr ~slot() { reset(); }
     slot(slot&&) = delete;
-    void* address() noexcept { return &value_; }
-    T&    adopt() noexcept {
+    constexpr void* address() noexcept { return &value_; }
+    constexpr T&    adopt() noexcept {
         engaged_ = true;
         return value_;
     }
-    T&   operator*() noexcept { return value_; }
-    bool has_value() const noexcept { return engaged_; }
-    void reset() noexcept {
+    constexpr T&   operator*() noexcept { return value_; }
+    constexpr bool has_value() const noexcept { return engaged_; }
+    constexpr void reset() noexcept {
         if (engaged_) {
-            value_.~T();
+            std::destroy_at(&value_);
             engaged_ = false;
         }
     }
     template <class F>
-    T& emplace_from(F f) { // for immovable T, from f's result
+    constexpr T& emplace_from(F f) { // for immovable T, from f's result
         reset();
         ::new (&value_) T(f());
         return adopt();

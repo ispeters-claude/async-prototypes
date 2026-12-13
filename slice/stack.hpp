@@ -36,6 +36,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <memory>
 #include <new>
 #include <utility>
 
@@ -104,14 +105,21 @@ class strand {
   public:
     // A strand over storage of n bytes that the owner provides and keeps
     // alive at least as long as the strand.
-    strand(void* storage, std::size_t n) noexcept
+    // In constant evaluation the storage goes unused, and may be null.
+    constexpr strand(void* storage, std::size_t n) noexcept
         : first_{nullptr, static_cast<std::byte*>(storage), n, nullptr},
           cur_(&first_),
           top_(first_.base) {}
     strand(strand&&) = delete;
-    ~strand() {
-        while (cur_ != &first_) {
-            pop_slab();
+    constexpr ~strand() {
+        if consteval {
+            while (cur_ != &first_) {
+                pop_frame();
+            }
+        } else {
+            while (cur_ != &first_) {
+                pop_slab();
+            }
         }
     }
 
@@ -133,6 +141,18 @@ class strand {
     // A frame allocation that failed in a connect, kept for its start.
     std::exception_ptr pending;
 #endif
+
+    // Storage for a frame of type T. In constant evaluation it is a T
+    // allocated on its own, since a constant expression can't construct a T
+    // in bytes; otherwise it is push(sizeof(T), alignof(T)).
+    template <class T>
+    TH_INLINE void* push() SLICE_PUSH_NOEXCEPT {
+        if consteval {
+            return push_frame<T>();
+        } else {
+            return push(sizeof(T), alignof(T));
+        }
+    }
 
     // Storage for a frame of `size` bytes aligned to `align`.
     void* push(std::size_t size, std::size_t align) SLICE_PUSH_NOEXCEPT {
@@ -161,8 +181,20 @@ class strand {
     }
 
     // A mark to pop back to: everything pushed after it goes at once.
-    void* top() const noexcept { return top_; }
-    void  pop_to(void* mark) noexcept {
+    constexpr void* top() const noexcept {
+        if consteval {
+            return cur_;
+        } else {
+            return top_;
+        }
+    }
+    constexpr void pop_to(void* mark) noexcept {
+        if consteval {
+            while (cur_ != static_cast<slab*>(mark)) {
+                pop_frame();
+            }
+            return;
+        }
         auto* m = static_cast<std::byte*>(mark);
         while (m < cur_->base || m > cur_->base + cur_->size) [[unlikely]] {
 #ifdef SLICE_COUNT
@@ -177,9 +209,24 @@ class strand {
     }
 
     // Whether every frame has been popped.
-    bool empty() const noexcept { return cur_ == &first_ && top_ == first_.base; }
+    constexpr bool empty() const noexcept {
+        if consteval {
+            return cur_ == &first_;
+        } else {
+            return cur_ == &first_ && top_ == first_.base;
+        }
+    }
 
   private:
+    // Constant evaluation's frames: each allocated on its own and threaded
+    // onto the slab list, newest first, so a mark is a slab*. A frame's own
+    // object is destroyed by its owner before it's popped, as at run time;
+    // popping frees only its storage.
+    struct frame_node;
+    template <class T>
+    constexpr void* push_frame();
+    constexpr void  pop_frame() noexcept;
+
     struct slab {
         slab*       prev;
         std::byte*  base;
@@ -230,6 +277,29 @@ class strand {
     bool reports_ = false;
 #endif
 };
+
+struct strand::frame_node : slab {
+    void* storage;
+    void (*release)(void*) noexcept;
+};
+template <class T>
+constexpr void* strand::push_frame() {
+    T*          p = std::allocator<T>().allocate(1);
+    frame_node* n = std::allocator<frame_node>().allocate(1);
+    std::construct_at(n);
+    n->prev    = cur_;
+    n->storage = p;
+    n->release = [](void* q) noexcept { std::allocator<T>().deallocate(static_cast<T*>(q), 1); };
+    cur_       = n;
+    return p;
+}
+constexpr void strand::pop_frame() noexcept {
+    auto* n = static_cast<frame_node*>(cur_);
+    cur_    = n->prev;
+    n->release(n->storage);
+    std::destroy_at(n);
+    std::allocator<frame_node>().deallocate(n, 1);
+}
 
 // Whether a failed push is a completion: one more signature on the wire of
 // every `function`.

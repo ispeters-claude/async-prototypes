@@ -217,7 +217,7 @@ struct continues_on_op {
 
         // Inlinable: the child is at a fixed place in continues_on_op.
         template <class C>
-        TH_INLINE static continues_on_op* parent_of(C* c) noexcept {
+        TH_RUNTIME_INLINE static continues_on_op* parent_of(C* c) noexcept {
             return container_of<continues_on_op>(
                 c, [](continues_on_op* p) { return &p->child; });
         }
@@ -251,7 +251,7 @@ struct continues_on_op {
 
         // Inlinable: the child is at a fixed place in continues_on_op.
         template <class C>
-        TH_INLINE static continues_on_op* parent_of(C* c) noexcept {
+        TH_RUNTIME_INLINE static continues_on_op* parent_of(C* c) noexcept {
             return container_of<continues_on_op>(
                 c, [](continues_on_op* p) { return &p->hop; });
         }
@@ -378,7 +378,7 @@ struct starts_on_op {
 
         // Inlinable: the child is at a fixed place in starts_on_op.
         template <class C>
-        TH_INLINE static starts_on_op* parent_of(C* c) noexcept {
+        TH_RUNTIME_INLINE static starts_on_op* parent_of(C* c) noexcept {
             return container_of<starts_on_op>(c,
                                               [](starts_on_op* p) { return &p->child; });
         }
@@ -406,7 +406,7 @@ struct starts_on_op {
 
         // Inlinable: the child is at a fixed place in starts_on_op.
         template <class C>
-        TH_INLINE static starts_on_op* parent_of(C* c) noexcept {
+        TH_RUNTIME_INLINE static starts_on_op* parent_of(C* c) noexcept {
             return container_of<starts_on_op>(c, [](starts_on_op* p) { return &p->hop; });
         }
 

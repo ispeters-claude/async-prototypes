@@ -37,7 +37,7 @@ struct own_strand_op {
 
         // Inlinable: the child is at a fixed place in own_strand_op.
         template <class C>
-        TH_INLINE static own_strand_op* parent_of(C* c) noexcept {
+        TH_RUNTIME_INLINE static own_strand_op* parent_of(C* c) noexcept {
             return container_of<own_strand_op>(
                 c, [](own_strand_op* p) { return &p->child; });
         }

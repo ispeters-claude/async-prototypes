@@ -18,16 +18,29 @@ namespace th {
 
 struct empty_env {};
 
+// A receiver's environment type, from declarations alone: deducing it from
+// get_env's body would make Clang instantiate the constexpr functions that
+// body names, some of which reach into operations still being defined.
 template <class R>
-TH_INLINE auto get_env(const R& r) noexcept {
+struct env_of {
+    using type = empty_env;
+};
+template <class R>
+    requires requires(const R& r) { r.get_env(); }
+struct env_of<R> {
+    using type = decltype(std::declval<const R&>().get_env());
+};
+template <class R>
+using env_of_t = typename env_of<R>::type;
+
+template <class R>
+TH_INLINE env_of_t<R> get_env(const R& r) noexcept {
     if constexpr (requires { r.get_env(); }) {
         return r.get_env();
     } else {
         return empty_env{};
     }
 }
-template <class R>
-using env_of_t = decltype(th::get_env(std::declval<const R&>()));
 
 template <class Q, class V>
 struct prop {

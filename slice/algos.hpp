@@ -90,16 +90,16 @@ struct just_sender {
     };
 
     template <class R>
-    op<R> connect(R rcvr) && noexcept(nothrow) {
+    constexpr op<R> connect(R rcvr) && noexcept(nothrow) {
         return {std::move(rcvr), std::move(vals)};
     }
 };
 template <class... Ts>
-just_sender<set_value_t, std::decay_t<Ts>...> just(Ts&&... ts) {
+constexpr just_sender<set_value_t, std::decay_t<Ts>...> just(Ts&&... ts) {
     return {{std::forward<Ts>(ts)...}};
 }
 template <class E>
-just_sender<set_error_t, std::decay_t<E>> just_error(E&& e) {
+constexpr just_sender<set_error_t, std::decay_t<E>> just_error(E&& e) {
     return {{std::forward<E>(e)}};
 }
 inline just_sender<set_stopped_t> just_stopped() { return {}; }
@@ -179,12 +179,12 @@ struct then_op {
 
         // Inlinable: the child is at a fixed place in then_op.
         template <class C>
-        TH_INLINE static then_op* parent_of(C* c) noexcept {
+        TH_RUNTIME_INLINE static then_op* parent_of(C* c) noexcept {
             return container_of<then_op>(c, [](then_op* p) { return &p->child; });
         }
 
         template <class Sig>
-        static void* destination_for(then_op& self) noexcept {
+        constexpr static void* destination_for(then_op& self) noexcept {
             if constexpr (same_as<tag_of_t<Sig>, Tag>) {
                 return self.held.template destination<Sig>(); // filtered: F needs it
             } else {
@@ -218,7 +218,7 @@ struct then_op {
     storage_for_t<filtered>         held; // the child's payload, whichever it is
     connect_result_t<Child, rcvr_t> child;
 
-    then_op(Child&& c, F fn, R r) noexcept(std::is_nothrow_move_constructible_v<F> &&
+    constexpr then_op(Child&& c, F fn, R r) noexcept(std::is_nothrow_move_constructible_v<F> &&
                                            noexcept(th::connect(std::declval<Child>(),
                                                                 std::declval<rcvr_t>())))
         : f(std::move(fn)),
@@ -325,17 +325,17 @@ struct then_sender {
     }
 
     template <class R>
-    then_op<Tag, Child, F, R> connect(R rcvr) && noexcept(
+    constexpr then_op<Tag, Child, F, R> connect(R rcvr) && noexcept(
         std::is_nothrow_constructible_v<then_op<Tag, Child, F, R>, Child, F, R>) {
         return {std::move(child), std::move(f), std::move(rcvr)};
     }
 };
 template <class Child, class F>
-then_sender<set_value_t, std::decay_t<Child>, std::decay_t<F>> then(Child&& c, F&& f) {
+constexpr then_sender<set_value_t, std::decay_t<Child>, std::decay_t<F>> then(Child&& c, F&& f) {
     return {std::forward<Child>(c), std::forward<F>(f)};
 }
 template <class Child, class F>
-then_sender<set_error_t, std::decay_t<Child>, std::decay_t<F>> upon_error(Child&& c,
+constexpr then_sender<set_error_t, std::decay_t<Child>, std::decay_t<F>> upon_error(Child&& c,
                                                                           F&&     f) {
     return {std::forward<Child>(c), std::forward<F>(f)};
 }
@@ -396,12 +396,12 @@ struct let_op {
 
         // Inlinable: the child is at a fixed place in let_op.
         template <class C>
-        TH_INLINE static let_op* parent_of(C* c) noexcept {
+        TH_RUNTIME_INLINE static let_op* parent_of(C* c) noexcept {
             return container_of<let_op>(c, [](let_op* p) { return &*p->first; });
         }
 
         template <class Sig>
-        static void* destination_for(let_op& self) noexcept {
+        constexpr static void* destination_for(let_op& self) noexcept {
             if constexpr (!same_as<tag_of_t<Sig>, Tag>) {
                 return destination_of<R, Sig>(self.rcvr);
             } else if constexpr (sig_traits<Sig>::has_references) {
@@ -436,12 +436,12 @@ struct let_op {
 
         // Inlinable: the child is at a fixed place in let_op.
         template <class C>
-        TH_INLINE static let_op* parent_of(C* c) noexcept {
-            return container_of<let_op>(c, [](let_op* p) { return p->second; });
+        TH_RUNTIME_INLINE static let_op* parent_of(C* c) noexcept {
+            return container_of<let_op>(c, [](let_op* p) { return &p->second; });
         }
 
         template <class Sig>
-        static void* destination_for(let_op& self) noexcept {
+        constexpr static void* destination_for(let_op& self) noexcept {
             return destination_of<R, Sig>(self.rcvr);
         }
         TH_INLINE static env_of_t<R> env_for(let_op& self) noexcept {
@@ -466,12 +466,9 @@ struct let_op {
     struct sizes;
     template <std::size_t... I>
     struct sizes<std::index_sequence<I...>> {
-        static constexpr std::size_t op_size =
-            std::max({std::size_t(1), sizeof(op2_t<I>)...});
-        static constexpr std::size_t op_align =
-            std::max({std::size_t(1), alignof(op2_t<I>)...});
         using kept_t    = payload_storage<typename step_at<I>::decayed...>;
         using scratch_t = payload_storage<sig_at<I>...>;
+        using second_t  = union_members<op2_t<I>...>;
     };
     using sz = sizes<std::make_index_sequence<n>>;
 
@@ -480,19 +477,19 @@ struct let_op {
     slot<connect_result_t<Child, rcvr1_t>> first;
     typename sz::kept_t    kept; // the decayed arguments, while the second runs
     typename sz::scratch_t scratch;
-    alignas(sz::op_align) std::byte second[sz::op_size];
+    typename sz::second_t  second; // the second child, whichever it is
     int live = -1; // which completion's arguments and second are in place
 
-    let_op(Child&& c, F fn, R r) : f(std::move(fn)), rcvr(std::move(r)) {
+    constexpr let_op(Child&& c, F fn, R r) : f(std::move(fn)), rcvr(std::move(r)) {
         first.emplace_from([&] { return th::connect(std::move(c), rcvr1_t{this}); });
     }
     let_op(let_op&&) = delete;
-    ~let_op() {
+    constexpr ~let_op() {
         // The destructor runs outside any completion, so here, and only here,
         // which arguments are in place has to be remembered.
         for_each_index<n>([&]<std::size_t I>() {
             if (live == int(I)) {
-                std::destroy_at(std::launder(reinterpret_cast<op2_t<I>*>(second)));
+                std::destroy_at(static_cast<op2_t<I>*>(second.template address<I>()));
                 using D = typename step_at<I>::decayed;
                 destroy_payload<D>(kept.template address<D>());
             }
@@ -514,7 +511,7 @@ struct let_op {
             }
             first.reset(); // the first child has completed
             live = int(I);
-            return ::new (static_cast<void*>(second))
+            return ::new (second.template destination<I>())
                 Op2(th::connect(apply_lvalues<D>(kept.template address<D>(), f), rcvr2_t{this}));
         };
         if constexpr (nothrow_next<I>) {
@@ -552,12 +549,12 @@ struct let_sender {
     }
 
     template <class R>
-    let_op<Tag, Child, F, R> connect(R rcvr) && {
+    constexpr let_op<Tag, Child, F, R> connect(R rcvr) && {
         return {std::move(child), std::move(f), std::move(rcvr)};
     }
 };
 template <class Child, class F>
-let_sender<set_value_t, std::decay_t<Child>, std::decay_t<F>> let_value(Child&& c,
+constexpr let_sender<set_value_t, std::decay_t<Child>, std::decay_t<F>> let_value(Child&& c,
                                                                         F&&     f) {
     return {std::forward<Child>(c), std::forward<F>(f)};
 }
@@ -684,7 +681,7 @@ struct when_all_op {
 
         // Inlinable: the child is at a fixed place in when_all_op.
         template <class C>
-        TH_INLINE static when_all_op* parent_of(C* c) noexcept {
+        TH_RUNTIME_INLINE static when_all_op* parent_of(C* c) noexcept {
             return container_of<when_all_op>(
                 c, [](when_all_op* p) { return &p->template part<I>().op; });
         }
@@ -769,7 +766,7 @@ struct when_all_op {
     std::atomic<int> count{int(n)};
     parts_t<std::make_index_sequence<n>> parts;
 
-    when_all_op(std::tuple<Ss...>&& ss, R r)
+    constexpr when_all_op(std::tuple<Ss...>&& ss, R r)
         : rcvr(std::move(r)), parts(std::move(ss), this) {}
     when_all_op(when_all_op&&) = delete;
 
@@ -969,12 +966,12 @@ struct when_all_sender {
     }
 
     template <class R>
-    when_all_op<R, Ss...> connect(R rcvr) && {
+    constexpr when_all_op<R, Ss...> connect(R rcvr) && {
         return {std::move(children), std::move(rcvr)};
     }
 };
 template <class... Ss>
-when_all_sender<std::decay_t<Ss>...> when_all(Ss&&... ss) {
+constexpr when_all_sender<std::decay_t<Ss>...> when_all(Ss&&... ss) {
     return {{std::forward<Ss>(ss)...}};
 }
 
@@ -998,13 +995,13 @@ struct repeat_until_op {
 
         // Inlinable: the child is at a fixed place in repeat_until_op.
         template <class C>
-        TH_INLINE static repeat_until_op* parent_of(C* c) noexcept {
+        TH_RUNTIME_INLINE static repeat_until_op* parent_of(C* c) noexcept {
             return container_of<repeat_until_op>(
                 c, [](repeat_until_op* p) { return &*p->child_op; });
         }
 
         template <class Sig>
-        static void* destination_for(repeat_until_op& self) noexcept {
+        constexpr static void* destination_for(repeat_until_op& self) noexcept {
             if constexpr (same_as<tag_of_t<Sig>, set_value_t>) {
                 return self.flag.template destination<Sig>();
             } else {
@@ -1042,7 +1039,7 @@ struct repeat_until_op {
     storage_for_t<value_list> flag;
     slot<child_op_t>          child_op;
 
-    repeat_until_op(Child&& c, R r) : child(std::move(c)), rcvr(std::move(r)) {}
+    constexpr repeat_until_op(Child&& c, R r) : child(std::move(c)), rcvr(std::move(r)) {}
     repeat_until_op(repeat_until_op&&) = delete;
 
     // Connect a fresh child, then hand back what starting it should be: a
@@ -1116,12 +1113,12 @@ struct repeat_until_sender {
     }
 
     template <class R>
-    repeat_until_op<Child, R> connect(R rcvr) && {
+    constexpr repeat_until_op<Child, R> connect(R rcvr) && {
         return {std::move(child), std::move(rcvr)};
     }
 };
 template <class Child>
-repeat_until_sender<std::decay_t<Child>> repeat_until(Child&& c) {
+constexpr repeat_until_sender<std::decay_t<Child>> repeat_until(Child&& c) {
     return {std::forward<Child>(c)};
 }
 
@@ -1151,10 +1148,13 @@ struct erased_env {
 };
 
 // An optimization barrier: the record's address, as if from another TU.
+// (Constant evaluation has nothing to optimize.)
 template <class P>
 TH_INLINE P opaque(P p) noexcept {
 #if defined(__GNUC__)
-    asm volatile("" : "+r"(p));
+    if !consteval {
+        asm volatile("" : "+r"(p));
+    }
 #endif
     return p;
 }
@@ -1172,7 +1172,7 @@ struct erased_receiver {
     TH_INLINE erased_env get_env() const noexcept { return {k}; }
 
     template <class Sig>
-    void* destination() noexcept {
+    constexpr void* destination() noexcept {
         return static_cast<const boundary_table<n>*>(k->table)
             ->destination[index_in<Sig, list>](k);
     }
@@ -1192,18 +1192,18 @@ struct boundary_base : record {
     using list                     = as_list_t<Sigs>;
     static constexpr std::size_t n = size_of<list>;
 
-    static boundary_base* self_of(void* k) noexcept {
+    constexpr static boundary_base* self_of(void* k) noexcept {
         return static_cast<boundary_base*>(static_cast<record*>(k));
     }
     template <class Sig>
-    static erased_handle resume(void* k) noexcept {
+    constexpr static erased_handle resume(void* k) noexcept {
         return settle(self_of(k)->rcvr.template complete<Sig>());
     }
     template <class Sig>
-    static void* dest(void* k) noexcept {
+    constexpr static void* dest(void* k) noexcept {
         return destination_of<R, Sig>(self_of(k)->rcvr);
     }
-    static inplace_stop_token stop_token_of(void* k) noexcept {
+    static constexpr inplace_stop_token stop_token_of(void* k) noexcept {
         if constexpr (unstoppable<stop_token_of_t<R>>) {
             return {};
         } else {
@@ -1225,7 +1225,7 @@ struct boundary_base : record {
 
     R rcvr; // stored: a base of the operation, so not where a parent would look
 
-    explicit boundary_base(R r) : record{&table_of<boundary_base>}, rcvr(std::move(r)) {}
+    constexpr explicit boundary_base(R r) : record{&table_of<boundary_base>}, rcvr(std::move(r)) {}
     boundary_base(boundary_base&&) = delete;
 };
 
@@ -1238,14 +1238,14 @@ struct boundary_op : boundary_base<completions_of_t<Child, erased_env>, R> {
 
     child_op_t child;
 
-    boundary_op(Child&& c, R r)
+    constexpr boundary_op(Child&& c, R r)
         : boundary_base<sigs, R>(std::move(r)),
           child(th::connect(
               std::move(c),
               erased_receiver<sigs>{opaque<record*>(static_cast<record*>(this))})) {}
 
     // The callee's start, as if called through an entry in another TU.
-    [[gnu::noinline]] static erased_handle start_child(child_op_t* c) noexcept {
+    [[gnu::noinline]] constexpr static erased_handle start_child(child_op_t* c) noexcept {
         return settle(th::start(*c));
     }
     TH_INLINE erased_handle start() & noexcept { return start_child(opaque(&child)); }
@@ -1306,12 +1306,12 @@ struct boundary_sender {
     }
 
     template <class R>
-    boundary_op<Child, R> connect(R rcvr) && {
+    constexpr boundary_op<Child, R> connect(R rcvr) && {
         return {std::move(child), std::move(rcvr)};
     }
 };
 template <class Child>
-boundary_sender<std::decay_t<Child>> erase_boundary(Child&& c) {
+constexpr boundary_sender<std::decay_t<Child>> erase_boundary(Child&& c) {
     return {std::forward<Child>(c)};
 }
 
@@ -1325,7 +1325,7 @@ struct root_state {
 
     root_state()             = default;
     root_state(root_state&&) = delete;
-    ~root_state() {
+    constexpr ~root_state() {
         for_each_index<size_of<list>>([&]<std::size_t I>() {
             if (which == int(I)) {
                 using Sig = nth_t<I, list>;
@@ -1335,7 +1335,7 @@ struct root_state {
     }
 
     template <class Sig>
-    bool has() const noexcept {
+    constexpr bool has() const noexcept {
         if constexpr ((index_in<Sig, list>) < size_of<list>) {
             return which == int(index_in<Sig, list>);
         } else {
@@ -1343,7 +1343,7 @@ struct root_state {
         }
     }
     template <class Sig>
-    payload_t<Sig>& get() noexcept {
+    constexpr payload_t<Sig>& get() noexcept {
         return *static_cast<payload_t<Sig>*>(storage.template address<Sig>());
     }
     bool stopped() const noexcept { return has<set_stopped_t()>(); }
@@ -1363,7 +1363,7 @@ struct root_rcvr : operation_handle<root_rcvr<Sigs, Token>, root_state<Sigs, Tok
     using state_t = root_state<Sigs, Token>;
     using base_t  = operation_handle<root_rcvr, state_t>;
 
-    explicit root_rcvr(state_t* s) noexcept : base_t(s) {}
+    constexpr explicit root_rcvr(state_t* s) noexcept : base_t(s) {}
     root_rcvr(root_rcvr&&) noexcept = default;
     root_rcvr(const root_rcvr&)     = delete;
 
@@ -1379,7 +1379,7 @@ struct root_rcvr : operation_handle<root_rcvr<Sigs, Token>, root_state<Sigs, Tok
     }
 
     template <class Sig>
-    static void* destination_for(root_state<Sigs, Token>& self) noexcept {
+    constexpr static void* destination_for(root_state<Sigs, Token>& self) noexcept {
         return self.storage.template destination<Sig>();
     }
 
@@ -1398,7 +1398,7 @@ using root_env_t =
 // use(state). Everything here completes inline; nothing waits. The root's
 // environment has a stop token if one is given.
 template <class S, class Use, class Token = never_stop_token>
-void run_root(S&& s, Use use, Token token = {}) {
+constexpr void run_root(S&& s, Use use, Token token = {}) {
     using Sigs = completions_of_t<S, root_env_t<Token>>;
     root_state<Sigs, Token> st;
     st.token = token;
@@ -1435,7 +1435,7 @@ struct bulk_op {
 
         // Inlinable: the child is at a fixed place in bulk_op.
         template <class C>
-        TH_INLINE static bulk_op* parent_of(C* c) noexcept {
+        TH_RUNTIME_INLINE static bulk_op* parent_of(C* c) noexcept {
             return container_of<bulk_op>(c, [](bulk_op* p) { return &p->child; });
         }
 
@@ -1565,7 +1565,7 @@ struct into_variant_op {
 
         // Inlinable: the child is at a fixed place in into_variant_op.
         template <class C>
-        TH_INLINE static into_variant_op* parent_of(C* c) noexcept {
+        TH_RUNTIME_INLINE static into_variant_op* parent_of(C* c) noexcept {
             return container_of<into_variant_op>(
                 c, [](into_variant_op* p) { return &p->child; });
         }

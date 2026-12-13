@@ -225,9 +225,9 @@ using wire_sigs_t = typename wire_sigs<Sigs>::type;
 // completed instead, to the receiver the frame was for. (A macro, so that
 // the builds in which a push can't return null keep the code they had.)
 #ifdef SLICE_PUSH_RETURNS
-template <class R, class Then>
-TH_INLINE auto with_frame(R& rcvr, std::size_t size, std::size_t align, Then then) noexcept {
-    void* p = frame_allocator_of(rcvr)->push(size, align);
+template <class T, class R, class Then>
+TH_INLINE auto with_frame(R& rcvr, Then then) noexcept {
+    void* p = frame_allocator_of(rcvr)->template push<T>();
     return either(
         p != nullptr,
         [&] { return then(p); },
@@ -237,11 +237,11 @@ TH_INLINE auto with_frame(R& rcvr, std::size_t size, std::size_t align, Then the
         });
 }
     #define SLICE_WITH_FRAME(rcvr, T, p, ...) \
-        return with_frame(rcvr, sizeof(T), alignof(T), [&](void* p) __VA_ARGS__)
+        return with_frame<T>(rcvr, [&](void* p) __VA_ARGS__)
 #else
     #define SLICE_WITH_FRAME(rcvr, T, p, ...)                              \
         do {                                                               \
-            void* p = frame_allocator_of(rcvr)->push(sizeof(T), alignof(T)); \
+            void* p = frame_allocator_of(rcvr)->template push<T>();          \
             __VA_ARGS__                                                    \
         } while (false)
 #endif
@@ -286,7 +286,7 @@ struct owned_op {
 
         // Inlinable: the child is at a fixed place in owned_op.
         template <class C>
-        TH_INLINE static owned_op* parent_of(C* c) noexcept {
+        TH_RUNTIME_INLINE static owned_op* parent_of(C* c) noexcept {
             return container_of<owned_op>(c, [](owned_op* p) { return &p->child; });
         }
 
@@ -353,11 +353,11 @@ auto prepare(S&& sndr, R rcvr) {
         strand* sp = frame_allocator_of(rcvr);
         using op_t = connect_result_t<S, R>;
         if constexpr (std::is_trivially_destructible_v<op_t> || dead_at_completion<op_t>) {
-            return ::new (sp->push(sizeof(op_t), alignof(op_t)))
+            return ::new (sp->template push<op_t>())
                 op_t(th::connect(std::forward<S>(sndr), std::move(rcvr)));
         } else {
             using own_t = owned_op<std::decay_t<S>, R>;
-            return ::new (sp->push(sizeof(own_t), alignof(own_t)))
+            return ::new (sp->template push<own_t>())
                 own_t(std::forward<S>(sndr), std::move(rcvr));
         }
     }
@@ -692,25 +692,25 @@ struct fn_op : fn_record<Fn::n> {
 #endif
     }
 
-    static fn_op* self_of(void* k) noexcept {
+    static constexpr fn_op* self_of(void* k) noexcept {
         return static_cast<fn_op*>(static_cast<record_t*>(k));
     }
     template <class Sig>
-    static erased_handle resume(void* k) noexcept {
+    static constexpr erased_handle resume(void* k) noexcept {
         SLICE_NOTE_STACK(out);
         fn_op* self = self_of(k);
         self->sp()->pop_to(self->mark); // release at completion
         return settle(self->rcvr.template complete<Sig>());
     }
     template <class Sig>
-    static void* dest(void* k) noexcept {
+    static constexpr void* dest(void* k) noexcept {
 #if SLICE_DEST == SLICE_DEST_ONCE
         return self_of(k)->saved[index_in<Sig, list>];
 #else
         return destination_of<R, Sig>(self_of(k)->rcvr);
 #endif
     }
-    static inplace_stop_token stop_token_of(void* k) noexcept {
+    static constexpr inplace_stop_token stop_token_of(void* k) noexcept {
         if constexpr (unstoppable<stop_token_of_t<R>>) {
             return {};
         } else {
@@ -774,7 +774,7 @@ struct erase_handles_op {
 
         // Inlinable: the child is at a fixed place in erase_handles_op.
         template <class C>
-        TH_INLINE static erase_handles_op* parent_of(C* c) noexcept {
+        TH_RUNTIME_INLINE static erase_handles_op* parent_of(C* c) noexcept {
             return container_of<erase_handles_op>(
                 c, [](erase_handles_op* p) { return &p->child; });
         }

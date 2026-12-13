@@ -210,19 +210,21 @@ struct no_payload {};
 template <class Sig>
 using member_t = std::conditional_t<has_payload<Sig>, payload_t<Sig>, no_payload>;
 
-// One union member per signature, nested: the member for a signature is a
-// real object of its payload's type, so constructing there through a void*
-// is allowed in a constant expression, as it isn't into bytes.
+// Storage for one object at a time, of any of these types: one union member
+// per type, nested. Each member is a real object of its type, so
+// constructing there through a void* is allowed in a constant expression,
+// as it isn't into bytes. Payload storage is one; an operation that connects
+// one of several children in place is another.
 template <class... Ts>
-union payload_members;
+union union_members;
 template <>
-union payload_members<> {
-    constexpr payload_members() noexcept {}
+union union_members<> {
+    constexpr union_members() noexcept {}
 };
 template <class T, class... Ts>
-union payload_members<T, Ts...> {
-    constexpr payload_members() noexcept {}
-    constexpr ~payload_members() {}
+union union_members<T, Ts...> {
+    constexpr union_members() noexcept {}
+    constexpr ~union_members() {}
 
     // The I-th member's address, to construct there. A constant expression
     // can't reach into a nested union that has no active member, so there
@@ -230,7 +232,7 @@ union payload_members<T, Ts...> {
     // in the storage then: a destination is asked for before its payload is
     // constructed, and after any earlier payload has been destroyed.
     template <std::size_t I>
-    TH_INLINE constexpr void* destination() noexcept {
+    TH_INLINE void* destination() noexcept {
         if constexpr (I == 0) {
             return &head;
         } else {
@@ -242,7 +244,7 @@ union payload_members<T, Ts...> {
     }
     // The I-th member's address, where a payload is alive.
     template <std::size_t I>
-    TH_INLINE constexpr void* address() noexcept {
+    TH_INLINE void* address() noexcept {
         if constexpr (I == 0) {
             return &head;
         } else {
@@ -251,7 +253,7 @@ union payload_members<T, Ts...> {
     }
 
     T                     head;
-    payload_members<Ts...> tail;
+    union_members<Ts...> tail;
 };
 
 // Storage for one payload at a time, of any of these signatures. Which one
@@ -263,12 +265,12 @@ class payload_storage {
   public:
     // Where Sig's payload is to be constructed.
     template <class Sig>
-    TH_INLINE constexpr void* destination() noexcept {
+    TH_INLINE void* destination() noexcept {
         return members_.template destination<index_of<Sig>()>();
     }
     // Where Sig's payload is, once it's been constructed.
     template <class Sig>
-    TH_INLINE constexpr void* address() noexcept {
+    TH_INLINE void* address() noexcept {
         return members_.template address<index_of<Sig>()>();
     }
 
@@ -280,7 +282,7 @@ class payload_storage {
         return i;
     }
 
-    payload_members<member_t<Sigs>...> members_;
+    union_members<member_t<Sigs>...> members_;
 };
 template <class List>
 struct storage_for;

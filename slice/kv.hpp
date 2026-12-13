@@ -210,15 +210,15 @@ inline local_queue g_loop;
 template <class T>
 class bare_slot {
   public:
-    bare_slot() noexcept {}
-    ~bare_slot() {}
+    constexpr bare_slot() noexcept {}
+    constexpr ~bare_slot() {}
     bare_slot(bare_slot&&) = delete;
-    T& operator*() noexcept { return value_; }
+    constexpr T& operator*() noexcept { return value_; }
     template <class F>
     TH_INLINE T& emplace_from(F f) {
         return *::new (&value_) T(f());
     }
-    TH_INLINE void reset() noexcept { value_.~T(); }
+    TH_INLINE void reset() noexcept { std::destroy_at(&value_); }
 
   private:
     union {
@@ -302,7 +302,7 @@ struct await_rcvr : operation_handle<await_rcvr<Op, Which>, Op> {
 
     // Inlinable: the child is at a fixed place in Op.
     template <class C>
-    TH_INLINE static Op* parent_of(C* c) noexcept {
+    TH_RUNTIME_INLINE static Op* parent_of(C* c) noexcept {
         return container_of<Op>(c,
                                 [](Op* p) { return &*p->template awaited<Which>().op; });
     }
@@ -370,7 +370,7 @@ struct body_sender {
     template <class R>
     Body<R>* prepare(R rcvr) && {
         static_assert(std::is_trivially_destructible_v<Body<R>> || dead_at_completion<Body<R>>);
-        void* p = frame_allocator_of(rcvr)->push(sizeof(Body<R>), alignof(Body<R>));
+        void* p = frame_allocator_of(rcvr)->template push<Body<R>>();
         return std::apply(
             [&](Args... as) { return ::new (p) Body<R>(std::move(rcvr), as...); }, args);
     }
