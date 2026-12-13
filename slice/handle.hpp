@@ -91,8 +91,8 @@ class operation_handle<> {
     constexpr operation_handle() noexcept = default;
     constexpr operation_handle(fn_t fn, void* data) noexcept : fn_(fn), data_(data) {}
 
-    explicit         operator bool() const noexcept { return fn_ != nullptr; }
-    operation_handle operator()() const noexcept { return fn_(data_); }
+    constexpr explicit         operator bool() const noexcept { return fn_ != nullptr; }
+    constexpr operation_handle operator()() const noexcept { return fn_(data_); }
 
     friend bool operator==(operation_handle, operation_handle) = default;
 
@@ -301,6 +301,41 @@ inline constexpr bool is_choice<choice<Hs...>> = true;
 template <class... Seen, class H>
 TH_INLINE erased_handle settle_(H h) noexcept;
 
+// A choice's alternatives as a balanced tree of unions: the node for [Lo, Hi)
+// holds the nodes for its two halves, and a leaf holds one alternative. Each
+// alternative is a member, not bytes reinterpreted, so a choice is a literal
+// type; and reaching an alternative halves the range at each step, as
+// visiting does, so the depth of instantiation grows with the logarithm of
+// the number of alternatives.
+template <std::size_t I>
+using choice_at = std::integral_constant<std::size_t, I>;
+
+template <std::size_t Lo, std::size_t Hi, class... Hs>
+union choice_storage {
+    static constexpr std::size_t mid = Lo + (Hi - Lo) / 2;
+    using low_t                      = choice_storage<Lo, mid, Hs...>;
+    using high_t                     = choice_storage<mid, Hi, Hs...>;
+
+    template <std::size_t I, class H>
+        requires(I < mid)
+    TH_INLINE constexpr choice_storage(choice_at<I> i, H h) noexcept : low(i, h) {}
+    template <std::size_t I, class H>
+        requires(I >= mid)
+    TH_INLINE constexpr choice_storage(choice_at<I> i, H h) noexcept : high(i, h) {}
+
+    low_t  low;
+    high_t high;
+};
+template <std::size_t Lo, class... Hs>
+    requires(Lo + 1 <= sizeof...(Hs))
+union choice_storage<Lo, Lo + 1, Hs...> {
+    using type = std::tuple_element_t<Lo, std::tuple<Hs...>>;
+
+    TH_INLINE constexpr choice_storage(choice_at<Lo>, type h) noexcept : value(h) {}
+
+    type value;
+};
+
 // The smallest unsigned type that can index N alternatives.
 template <std::size_t N>
 using choice_index_t = std::conditional_t<
@@ -321,20 +356,19 @@ class choice {
   public:
     template <class H>
         requires in_pack<H, Hs...>
-    TH_INLINE choice(H h) noexcept : index_(index_of<H>) {
-        ::new (storage_) H(h);
-    }
+    TH_INLINE constexpr choice(H h) noexcept
+        : storage_(choice_at<pack_index<H, Hs...>()>{}, h), index_(index_of<H>) {}
 
     template <class... Gs> // from a choice of fewer alternatives
-    TH_INLINE choice(choice<Gs...> c) noexcept
+    TH_INLINE constexpr choice(choice<Gs...> c) noexcept
         : choice(c.visit([](auto h) noexcept { return choice(h); })) {}
 
     template <class F>
-    TH_INLINE decltype(auto) visit(F f) const noexcept {
-        return visit_<0, sizeof...(Hs)>(f);
+    TH_INLINE constexpr decltype(auto) visit(F f) const noexcept {
+        return visit_<0, sizeof...(Hs)>(f, storage_);
     }
 
-    operator erased_handle() const noexcept {
+    constexpr operator erased_handle() const noexcept {
         return visit([](auto h) noexcept -> erased_handle { return h; });
     }
 
@@ -344,26 +378,26 @@ class choice {
     template <class H>
     static constexpr index_t index_of = index_t(pack_index<H, Hs...>());
 
-    // Calls f with the alternative whose index is in [Lo, Hi), halving the
-    // range at each step, so the depth of instantiation grows with the
-    // logarithm of the number of alternatives, not with the number itself.
+    // Calls f with the alternative whose index is in [Lo, Hi), which node
+    // holds, halving the range at each step along with the tree.
     template <std::size_t Lo, std::size_t Hi, class F>
-    TH_INLINE decltype(auto) visit_(F& f) const noexcept {
+    TH_INLINE constexpr decltype(auto) visit_(F& f,
+                                              const choice_storage<Lo, Hi, Hs...>& node) const
+        noexcept {
         if constexpr (Hi - Lo == 1) {
-            using H = std::tuple_element_t<Lo, std::tuple<Hs...>>;
-            return f(*std::launder(reinterpret_cast<const H*>(storage_)));
+            return f(node.value);
         } else {
             constexpr std::size_t mid = Lo + (Hi - Lo) / 2;
             if (index_ < mid) {
-                return visit_<Lo, mid>(f);
+                return visit_<Lo, mid>(f, node.low);
             }
-            return visit_<mid, Hi>(f);
+            return visit_<mid, Hi>(f, node.high);
         }
     }
 
     // A tagged union by hand: GCC 13 optimizes std::variant less well here.
-    alignas(Hs...) unsigned char storage_[std::max({sizeof(Hs)...})];
-    index_t index_;
+    choice_storage<0, sizeof...(Hs), Hs...> storage_;
+    index_t                                 index_;
 };
 
 // ---- Cycles of known types ------------------------------------------------
