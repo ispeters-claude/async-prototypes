@@ -178,15 +178,15 @@ struct pinned_defaulting {
 // ---- deferred work, standing in for an event loop -----------------------
 // One thread; no lock. Whoever drains it is the bottom of the machine stack.
 struct local_queue {
-    task*  head = nullptr;
-    task** tail = &head;
-    void   push(task* t) noexcept {
+    work_item*  head = nullptr;
+    work_item** tail = &head;
+    void   push(work_item* t) noexcept {
         t->next = nullptr;
         *tail   = t;
         tail    = &t->next;
     }
     void drain() noexcept {
-        while (task* t = head) {
+        while (work_item* t = head) {
             head = t->next;
             if (!head) {
                 tail = &head;
@@ -413,7 +413,7 @@ class mem_store final : public kv_store {
 template <bool Fetch>
 struct mem_body {
     template <class R>
-    struct op : task {
+    struct op : work_item {
         [[no_unique_address]] receiver_member_t<R, op> rcvr;
         const mem_store* self;
         str*             key;

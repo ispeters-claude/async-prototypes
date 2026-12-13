@@ -42,8 +42,8 @@ struct resource_scope {
 // ---- The queue ------------------------------------------------------------
 // An item: what to run, and the queue's link. An operation state that waits
 // in a queue derives from it.
-struct task {
-    task*         next = nullptr;
+struct work_item {
+    work_item*    next = nullptr;
     erased_handle work;
 };
 
@@ -58,7 +58,7 @@ struct task {
 // before the waiter can return.
 class task_queue {
   public:
-    void push(task* t) noexcept {
+    void push(work_item* t) noexcept {
         std::lock_guard lock(mutex_);
         t->next = nullptr;
         *tail_  = t;
@@ -66,10 +66,10 @@ class task_queue {
         cv_.notify_one();
     }
 
-    task* pop() noexcept {
+    work_item* pop() noexcept {
         std::unique_lock lock(mutex_);
         cv_.wait(lock, [&] { return head_ != nullptr || finishing_; });
-        task* t = head_;
+        work_item* t = head_;
         if (t != nullptr) {
             head_ = t->next;
             if (head_ == nullptr) {
@@ -96,13 +96,13 @@ class task_queue {
 #endif
 #if TH_MODE == TH_DEFER
         trampoline driver(context);
-        while (task* t = pop()) {
+        while (work_item* t = pop()) {
             erased_handle work = t->work;
             driver.run(work);
         }
 #else
         (void)context;
-        while (task* t = pop()) {
+        while (work_item* t = pop()) {
             erased_handle work = t->work;
             th::run(work);
         }
@@ -112,8 +112,8 @@ class task_queue {
   private:
     std::mutex              mutex_;
     std::condition_variable cv_;
-    task*                   head_      = nullptr;
-    task**                  tail_      = &head_;
+    work_item*                   head_      = nullptr;
+    work_item**                  tail_      = &head_;
     bool                    finishing_ = false;
 };
 
@@ -133,7 +133,7 @@ struct basic_schedule_sender {
     }
 
     template <class R>
-    struct op : task {
+    struct op : work_item {
         [[no_unique_address]] receiver_member_t<R, op> rcvr;
         Queue* queue;
 
@@ -241,7 +241,7 @@ class serial_executor {
     };
     scheduler get_scheduler() noexcept { return {this}; }
 
-    void push(task* t) noexcept {
+    void push(work_item* t) noexcept {
         bool start;
         {
             std::lock_guard lock(mutex_);
@@ -257,9 +257,9 @@ class serial_executor {
     }
 
   private:
-    task* pop() noexcept {
+    work_item* pop() noexcept {
         std::lock_guard lock(mutex_);
-        task*           t = head_;
+        work_item*           t = head_;
         if (t != nullptr) {
             head_ = t->next;
             if (head_ == nullptr) {
@@ -281,7 +281,7 @@ class serial_executor {
             trampoline driver(&self);
 #endif
             for (int i = 0; i < self.batch_; ++i) {
-                task* t = self.pop();
+                work_item* t = self.pop();
                 if (t == nullptr) {
                     return {}; // inactive: the next push starts a drain
                 }
@@ -300,10 +300,10 @@ class serial_executor {
 
     queue_scheduler under_;
     int             batch_;
-    task            drain_;
+    work_item            drain_;
     std::mutex      mutex_;
-    task*           head_   = nullptr;
-    task**          tail_   = &head_;
+    work_item*           head_   = nullptr;
+    work_item**          tail_   = &head_;
     bool            active_ = false;
 };
 

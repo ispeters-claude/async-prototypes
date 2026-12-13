@@ -37,7 +37,7 @@ class slow5_store final : public kv5_store {
 };
 
 template <class R>
-struct slow5_op : task {
+struct slow5_op : work_item {
     [[no_unique_address]] receiver_member_t<R, slow5_op> rcvr;
     const slow5_store*                                   self;
     str*                                                 key;
