@@ -1,12 +1,18 @@
 // Coroutines under the deferral protocol: results, and machine-stack depth
 // by N for a task awaiting an inline sender and a task awaiting tasks (the
-// coroutine round trip), driven by the protocol and resumed foreignly.
-// DEFER only; CORO_S1 and CORO_S2 select symmetric transfer.
+// coroutine round trip), driven by the protocol and resumed foreignly; and
+// awaits of senders that complete on a pool's thread, racing the awaiter's
+// suspension, with and without work left over (run under ThreadSanitizer
+// too). DEFER only; CORO_S1 and CORO_S2 select symmetric transfer.
 #include "coro.hpp"
+#include "sched.hpp"
+
+#include <atomic>
 
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <stdexcept>
 
 namespace {
@@ -63,6 +69,53 @@ struct value_leaf {
         return {std::move(r), v};
     }
 };
+
+// Completes with its value on a pool's thread; if leftover, its start also
+// leaves the driver some work of its own, which counts itself.
+std::atomic<long> g_leftovers{0};
+struct pool_leaf {
+    thread_pool* pool;
+    long         v;
+    bool         leftover;
+    template <class Env>
+    static consteval auto get_completion_signatures() {
+        return completion_signatures<set_value_t(long)>();
+    }
+    template <class R>
+    struct op : work_item {
+        R            rcvr;
+        long         v;
+        bool         leftover;
+        thread_pool* pool;
+        op(R r, long x, bool l, thread_pool* p) noexcept
+            : rcvr(std::move(r)), v(x), leftover(l), pool(p) {}
+        op(op&&) = delete;
+
+        static erased_handle count(TH_ERASED_PARAMS()) noexcept {
+            g_leftovers.fetch_add(1, std::memory_order_relaxed);
+            return {};
+        }
+        erased_handle start() & noexcept {
+            construct_payload<set_value_t(long)>(destination_of<R, set_value_t(long)>(rcvr), v);
+            this->work = later<set_value_t(long)>(rcvr);
+            bool l     = leftover; // *this may be gone once pushed
+            pool->get_scheduler().queue->push(this);
+            return l ? erased_handle(&count, nullptr) : erased_handle{};
+        }
+    };
+    template <class R>
+    op<R> connect(R r) && noexcept {
+        return op<R>(std::move(r), v, leftover, pool);
+    }
+};
+
+task<long> sum_pool(thread_pool* pool, long n, bool leftover) {
+    long s = 0;
+    for (long i = 0; i < n; ++i) {
+        s += co_await pool_leaf{pool, i, leftover};
+    }
+    co_return s;
+}
 
 task<long> sum_senders(long n) {
     long s = 0;
@@ -129,6 +182,28 @@ static bool check_foreign(long n) {
     return ok;
 }
 
+// n awaits completed on a pool's thread; the root completes there too.
+static bool check_pool(long n, bool leftover) {
+    auto              pool = std::make_unique<thread_pool>(2);
+    std::atomic<bool> done{false};
+    long              got = -1;
+    g_leftovers.store(0);
+    auto s = then(sum_pool(pool.get(), n, leftover), [&](long v) noexcept {
+        got = v;
+        done.store(true, std::memory_order_release);
+    });
+    root_task<decltype(s)> t(std::move(s));
+    t.start();
+    while (!done.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    pool.reset(); // join: the root completes on a worker, after the flag
+    bool ok = got == n * (n - 1) / 2 && g_leftovers.load() == (leftover ? n : 0);
+    std::printf("%-34s %s\n",
+                leftover ? "pool completions, work left over" : "pool completions", ok ? "ok" : "FAIL");
+    return ok;
+}
+
 int main(int argc, char** argv) {
     std::printf("coroutines: S1 %s, S2 %s%s\n", CORO_S1 ? "on" : "off", CORO_S2 ? "on" : "off",
 #ifdef TH_MUSTTAIL
@@ -150,6 +225,8 @@ int main(int argc, char** argv) {
         ok = check_value(what, sum_tasks(n), n * (n - 1) / 2, true) && ok;
         ok = check_foreign(n) && ok;
     }
+    ok = check_pool(cap < 10000 ? cap : 10000, false) && ok;
+    ok = check_pool(cap < 10000 ? cap : 10000, true) && ok;
     ok = check_value("exception through a task", catcher(), 1, false) && ok;
     {
         root_task<task<long>> t(stops());
