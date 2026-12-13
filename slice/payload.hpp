@@ -142,8 +142,8 @@ using stored_t =
 
 template <class T>
 union uninit {
-    uninit() noexcept {}
-    ~uninit() {}
+    constexpr uninit() noexcept {}
+    constexpr ~uninit() {}
     T value;
 };
 
@@ -152,22 +152,22 @@ union uninit {
 template <class... Ts>
 class values {
   public:
-    values() noexcept {} // constructs no element
+    constexpr values() noexcept {} // constructs no element
     values(values&&) = delete;
-    ~values() { destroy(std::index_sequence_for<Ts...>{}); }
+    constexpr ~values() { destroy(std::index_sequence_for<Ts...>{}); }
 
     template <std::size_t I>
-    auto& get() noexcept {
+    constexpr auto& get() noexcept {
         return std::get<I>(elems_).value;
     }
     template <std::size_t I>
-    void* address() noexcept {
+    constexpr void* address() noexcept {
         return std::addressof(std::get<I>(elems_).value);
     }
 
   private:
     template <std::size_t... I>
-    void destroy(std::index_sequence<I...>) noexcept {
+    constexpr void destroy(std::index_sequence<I...>) noexcept {
         (std::destroy_at(std::addressof(get<I>())), ...);
     }
     std::tuple<uninit<Ts>...> elems_;
@@ -205,17 +205,82 @@ inline constexpr std::size_t payload_size = size_align<payload_t<Sig>>::size;
 template <class Sig>
 inline constexpr std::size_t payload_align = size_align<payload_t<Sig>>::align;
 
+// What a payload_storage holds for a signature that carries nothing.
+struct no_payload {};
+template <class Sig>
+using member_t = std::conditional_t<has_payload<Sig>, payload_t<Sig>, no_payload>;
+
+// One union member per signature, nested: the member for a signature is a
+// real object of its payload's type, so constructing there through a void*
+// is allowed in a constant expression, as it isn't into bytes.
+template <class... Ts>
+union payload_members;
+template <>
+union payload_members<> {
+    constexpr payload_members() noexcept {}
+};
+template <class T, class... Ts>
+union payload_members<T, Ts...> {
+    constexpr payload_members() noexcept {}
+    constexpr ~payload_members() {}
+
+    // The I-th member's address, to construct there. A constant expression
+    // can't reach into a nested union that has no active member, so there
+    // the nested unions on the way are activated first. Nothing may be alive
+    // in the storage then: a destination is asked for before its payload is
+    // constructed, and after any earlier payload has been destroyed.
+    template <std::size_t I>
+    TH_INLINE constexpr void* destination() noexcept {
+        if constexpr (I == 0) {
+            return &head;
+        } else {
+            if consteval {
+                std::construct_at(&tail);
+            }
+            return tail.template destination<I - 1>();
+        }
+    }
+    // The I-th member's address, where a payload is alive.
+    template <std::size_t I>
+    TH_INLINE constexpr void* address() noexcept {
+        if constexpr (I == 0) {
+            return &head;
+        } else {
+            return tail.template address<I - 1>();
+        }
+    }
+
+    T                     head;
+    payload_members<Ts...> tail;
+};
+
 // Storage for one payload at a time, of any of these signatures. Which one
 // is there is the business of whoever uses it: usually the completion that
-// arrives says so.
+// arrives says so. Each signature has its own address, as a union member of
+// its payload's type; they all start where the storage does.
 template <class... Sigs>
 class payload_storage {
   public:
-    void* address() noexcept { return bytes_; }
+    // Where Sig's payload is to be constructed.
+    template <class Sig>
+    TH_INLINE constexpr void* destination() noexcept {
+        return members_.template destination<index_of<Sig>()>();
+    }
+    // Where Sig's payload is, once it's been constructed.
+    template <class Sig>
+    TH_INLINE constexpr void* address() noexcept {
+        return members_.template address<index_of<Sig>()>();
+    }
 
   private:
-    alignas(std::max({std::size_t(1), payload_align<Sigs>...}))
-        std::byte bytes_[std::max({std::size_t(1), payload_size<Sigs>...})];
+    template <class Sig>
+    static consteval std::size_t index_of() noexcept {
+        constexpr std::size_t i = pack_index<Sig, Sigs...>();
+        static_assert(i < sizeof...(Sigs), "no storage for this signature");
+        return i;
+    }
+
+    payload_members<member_t<Sigs>...> members_;
 };
 template <class List>
 struct storage_for;

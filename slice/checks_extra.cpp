@@ -48,7 +48,7 @@ struct waiting_rcvr : operation_handle<waiting_rcvr<Sigs>, waiting_state<Sigs>> 
     TH_INLINE static root_env env_for(state_t& self) noexcept { return {self.sp}; }
     template <class Sig>
     TH_INLINE static void* destination_for(state_t& self) noexcept {
-        return self.storage.address();
+        return self.storage.template destination<Sig>();
     }
     template <class Sig>
     static no_operation resume(state_t& self) noexcept {

@@ -186,7 +186,7 @@ struct then_op {
         template <class Sig>
         static void* destination_for(then_op& self) noexcept {
             if constexpr (same_as<tag_of_t<Sig>, Tag>) {
-                return self.held.address(); // filtered: F needs it
+                return self.held.template destination<Sig>(); // filtered: F needs it
             } else {
                 return destination_of<R, Sig>(self.rcvr); // passed through
             }
@@ -279,7 +279,7 @@ struct then_op {
     TH_INLINE auto invoke() noexcept {
         using U    = apply_result_t<F, Sig>;
         using Out  = result_sig_t<set_value_t, U>;
-        void* p    = held.address();
+        void* p    = held.template address<Sig>();
         auto  call = [&]() -> decltype(auto) {
             return apply_payload<Sig>(p, std::move(f));
         };
@@ -405,9 +405,10 @@ struct let_op {
             if constexpr (!same_as<tag_of_t<Sig>, Tag>) {
                 return destination_of<R, Sig>(self.rcvr);
             } else if constexpr (sig_traits<Sig>::has_references) {
-                return self.scratch.address(); // addresses, copied in next()
-            } else {
-                return self.kept.address(); // kept: F's sender may borrow it
+                return self.scratch.template destination<Sig>(); // addresses, copied in next()
+            } else { // kept: F's sender may borrow it
+                using D = typename step_at<index_in<Sig, filtered>>::decayed;
+                return self.kept.template destination<D>();
             }
         }
 
@@ -492,7 +493,8 @@ struct let_op {
         for_each_index<n>([&]<std::size_t I>() {
             if (live == int(I)) {
                 std::destroy_at(std::launder(reinterpret_cast<op2_t<I>*>(second)));
-                destroy_payload<typename step_at<I>::decayed>(kept.address());
+                using D = typename step_at<I>::decayed;
+                destroy_payload<D>(kept.template address<D>());
             }
         });
     }
@@ -506,14 +508,14 @@ struct let_op {
         using Op2 = op2_t<I>;
         auto make = [&] {
             if constexpr (sig_traits<Sig>::has_references) { // copy before the
-                apply_payload<Sig>(scratch.address(), [&](auto&&... as) { // child goes
-                    construct_payload<D>(kept.address(), as...);
+                apply_payload<Sig>(scratch.template address<Sig>(), [&](auto&&... as) { // child goes
+                    construct_payload<D>(kept.template destination<D>(), as...);
                 });
             }
             first.reset(); // the first child has completed
             live = int(I);
             return ::new (static_cast<void*>(second))
-                Op2(th::connect(apply_lvalues<D>(kept.address(), f), rcvr2_t{this}));
+                Op2(th::connect(apply_lvalues<D>(kept.template address<D>(), f), rcvr2_t{this}));
         };
         if constexpr (nothrow_next<I>) {
             return start_later(*make());
@@ -526,7 +528,7 @@ struct let_op {
                     exception_ptr(std::current_exception());
             }
             if (!s && live == int(I)) { // F or connect threw: drop the arguments
-                destroy_payload<D>(kept.address());
+                destroy_payload<D>(kept.template address<D>());
                 live = -1;
             }
             return either(
@@ -691,11 +693,13 @@ struct when_all_op {
         static void* destination_for(when_all_op& self) noexcept {
             if constexpr (same_as<tag_of_t<Sig>, set_error_t>) {
                 // staged: several may fail
-                return self.template part<I>().errors.address();
+                return self.template part<I>().errors.template destination<Sig>();
             } else if constexpr (direct<Sig>) {
                 return self.template element<offset<I>>(); // into our parent's storage
+            } else if constexpr (has_payload<Sig>) {
+                return self.template part<I>().values.template destination<Sig>();
             } else {
-                return self.template part<I>().values.address();
+                return nullptr; // nothing to stage
             }
         }
 
@@ -816,7 +820,7 @@ struct when_all_op {
     void move_in() {
         using V = value_sig<I>;
         if constexpr (!direct<V>) {
-            void* staged = part<I>().values.address();
+            void* staged = part<I>().values.template address<V>();
             [&]<std::size_t... J>(std::index_sequence<J...>) {
                 apply_payload<V>(staged, [&](auto&&... as) {
                     (::new (element<offset<I> + J>())
@@ -840,7 +844,7 @@ struct when_all_op {
                 std::destroy_at(
                     static_cast<std::decay_t<arg_t<V, 0>>*>(element<offset<I>>()));
             } else {
-                destroy_payload<V>(part<I>().values.address());
+                destroy_payload<V>(part<I>().values.template address<V>());
             }
         });
     }
@@ -889,7 +893,7 @@ struct when_all_op {
             }
             using Sig    = nth_t<J, List>;
             using E      = std::decay_t<arg_t<Sig, 0>>;
-            void* staged = part<I>().errors.address();
+            void* staged = part<I>().errors.template address<Sig>();
             apply_payload<Sig>(staged, [&](auto&& e) {
                 ::new (destination_of<R, set_error_t(E)>(rcvr))
                     E(static_cast<decltype(e)&&>(e));
@@ -907,7 +911,8 @@ struct when_all_op {
             }
             for_each_index<size_of<List>>([&]<std::size_t J>() {
                 if (part<I>().error_index == int(J)) {
-                    destroy_payload<nth_t<J, List>>(part<I>().errors.address());
+                    using Sig = nth_t<J, List>;
+                    destroy_payload<Sig>(part<I>().errors.template address<Sig>());
                 }
             });
         });
@@ -1001,7 +1006,7 @@ struct repeat_until_op {
         template <class Sig>
         static void* destination_for(repeat_until_op& self) noexcept {
             if constexpr (same_as<tag_of_t<Sig>, set_value_t>) {
-                return self.flag.address();
+                return self.flag.template destination<Sig>();
             } else {
                 return destination_of<R, Sig>(self.rcvr);
             }
@@ -1015,10 +1020,10 @@ struct repeat_until_op {
         TH_INLINE static auto resume(repeat_until_op& self) noexcept {
             if constexpr (same_as<tag_of_t<Sig>, set_value_t>) {
                 bool done =
-                    apply_payload<Sig>(self.flag.address(), [](auto&& b) noexcept {
+                    apply_payload<Sig>(self.flag.template address<Sig>(), [](auto&& b) noexcept {
                         return static_cast<bool>(b);
                     });
-                destroy_payload<Sig>(self.flag.address());
+                destroy_payload<Sig>(self.flag.template address<Sig>());
                 return self.again(done);
             } else {
                 self.child_op.reset();
@@ -1323,7 +1328,8 @@ struct root_state {
     ~root_state() {
         for_each_index<size_of<list>>([&]<std::size_t I>() {
             if (which == int(I)) {
-                destroy_payload<nth_t<I, list>>(storage.address());
+                using Sig = nth_t<I, list>;
+                destroy_payload<Sig>(storage.template address<Sig>());
             }
         });
     }
@@ -1338,7 +1344,7 @@ struct root_state {
     }
     template <class Sig>
     payload_t<Sig>& get() noexcept {
-        return *static_cast<payload_t<Sig>*>(storage.address());
+        return *static_cast<payload_t<Sig>*>(storage.template address<Sig>());
     }
     bool stopped() const noexcept { return has<set_stopped_t()>(); }
     bool failed() const noexcept {
@@ -1374,7 +1380,7 @@ struct root_rcvr : operation_handle<root_rcvr<Sigs, Token>, root_state<Sigs, Tok
 
     template <class Sig>
     static void* destination_for(root_state<Sigs, Token>& self) noexcept {
-        return self.storage.address();
+        return self.storage.template destination<Sig>();
     }
 
     template <class Sig>
@@ -1567,7 +1573,7 @@ struct into_variant_op {
         template <class Sig>
         static void* destination_for(into_variant_op& self) noexcept {
             if constexpr (same_as<tag_of_t<Sig>, set_value_t>) {
-                return self.staged.address();
+                return self.staged.template destination<Sig>();
             } else {
                 return destination_of<R, Sig>(self.rcvr);
             }
@@ -1599,7 +1605,7 @@ struct into_variant_op {
     template <class Sig>
     TH_INLINE auto wrap() noexcept {
         constexpr std::size_t I    = index_in<Sig, value_list>;
-        void*                 p    = staged.address();
+        void*                 p    = staged.template address<Sig>();
         auto                  make = [&] {
             apply_payload<Sig>(p, [&](auto&&... as) {
                 ::new (destination_of<R, out_sig>(rcvr))

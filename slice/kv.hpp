@@ -1073,7 +1073,7 @@ struct slice_root_rcvr : operation_handle<slice_root_rcvr<Sigs, Env>, slice_root
 #endif
     template <class Sig>
     TH_INLINE static void* destination_for(state_t& self) noexcept {
-        return self.storage.address();
+        return self.storage.template destination<Sig>();
     }
     template <class Sig>
     TH_INLINE static no_operation resume(state_t& self) noexcept {

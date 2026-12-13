@@ -225,7 +225,7 @@ struct continues_on_op {
         template <class Sig>
         static void* destination_for(continues_on_op& self) noexcept {
             if constexpr (decays<Sig>) {
-                return self.staged.address();
+                return self.staged.template destination<Sig>();
             } else {
                 return destination_of<R, Sig>(self.rcvr);
             }
@@ -297,7 +297,7 @@ struct continues_on_op {
             if constexpr (!decays<Sig>) {
                 return later<Sig>(rcvr);
             } else {
-                return apply_payload<Sig>(staged.address(), [this](auto&&... as) {
+                return apply_payload<Sig>(staged.template address<Sig>(), [this](auto&&... as) {
                     return try_complete_with<decayed_t<Sig>>(
                         rcvr, static_cast<decltype(as)&&>(as)...);
                 });
@@ -310,7 +310,7 @@ struct continues_on_op {
             using Sig = nth_t<I, child_list>;
             if (which == int(I)) {
                 if constexpr (decays<Sig>) {
-                    destroy_payload<Sig>(staged.address());
+                    destroy_payload<Sig>(staged.template address<Sig>());
                 } else if constexpr (has_payload<Sig>) {
                     destroy_payload<Sig>(destination_of<R, Sig>(rcvr));
                 }
@@ -517,7 +517,8 @@ struct sync_wait_state {
     ~sync_wait_state() {
         for_each_index<size_of<list>>([&]<std::size_t I>() {
             if (which == int(I)) {
-                destroy_payload<nth_t<I, list>>(storage.address());
+                using Sig = nth_t<I, list>;
+                destroy_payload<Sig>(storage.template address<Sig>());
             }
         });
     }
@@ -537,7 +538,7 @@ struct sync_wait_rcvr : operation_handle<sync_wait_rcvr<Sigs>, sync_wait_state<S
     }
     template <class Sig>
     static void* destination_for(sync_wait_state<Sigs>& self) noexcept {
-        return self.storage.address();
+        return self.storage.template destination<Sig>();
     }
 
     // Record which completion arrived, then let the loop's run() return.
@@ -571,7 +572,7 @@ auto sync_wait(S&& s) {
     st.loop.run();
 
     if (st.which == int(index_in<value_sig, list>)) {
-        return apply_payload<value_sig>(st.storage.address(), [](auto&&... as) {
+        return apply_payload<value_sig>(st.storage.template address<value_sig>(), [](auto&&... as) {
             return result(std::in_place, static_cast<decltype(as)&&>(as)...);
         });
     }
@@ -579,7 +580,7 @@ auto sync_wait(S&& s) {
         using Sig = nth_t<I, list>;
         if constexpr (std::same_as<tag_of_t<Sig>, set_error_t>) {
             if (st.which == int(I)) {
-                apply_payload<Sig>(st.storage.address(), [](auto&& e) {
+                apply_payload<Sig>(st.storage.template address<Sig>(), [](auto&& e) {
                     if constexpr (std::same_as<std::decay_t<decltype(e)>,
                                                std::exception_ptr>) {
                         std::rethrow_exception(e);
