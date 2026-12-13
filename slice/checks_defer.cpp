@@ -179,6 +179,99 @@ static bool check_erased_loop(int n) {
 }
 #endif
 
+namespace th {
+
+// Completes inline with set_value_t(int), or set_stopped_t() if v < 0.
+struct vleaf {
+    int id = 0;
+    int v  = 0;
+
+    template <class Env>
+    static consteval auto get_completion_signatures() {
+        return completion_signatures<set_value_t(int), set_stopped_t()>();
+    }
+    template <class R>
+    struct op {
+        R   rcvr;
+        int id, v;
+        TH_INLINE auto start() & noexcept {
+            touch();
+            g_trace.push_back(id);
+            return either(
+                v >= 0,
+                [this] {
+                    construct_payload<set_value_t(int)>(
+                        destination_of<R, set_value_t(int)>(rcvr), v);
+                    return later<set_value_t(int)>(rcvr);
+                },
+                [this] { return later<set_stopped_t()>(rcvr); });
+        }
+    };
+    template <class R>
+    op<R> connect(R r) && noexcept {
+        return {std::move(r), id, v};
+    }
+};
+
+} // namespace th
+
+#if TH_MODE != TH_EAGER // EAGER: see check_loop
+// A 10-child when_all, run n times by a loop of known types: every child
+// starts once per trip, and the stack doesn't grow with n.
+static bool check_when_all(int n) {
+    int k = 0;
+    g_trace.clear();
+    mark_top();
+    task t(repeat_until(then(when_all(leaf{1}, leaf{2}, leaf{3}, leaf{4}, leaf{5}, leaf{6},
+                                      leaf{7}, leaf{8}, leaf{9}, leaf{10}),
+                             [&] { return ++k == n; })));
+    t.start();
+    bool ok = t.done() && k == n && long(g_trace.size()) == 10L * n;
+    for (long i = 0; ok && i < long(g_trace.size()); ++i) {
+        ok = g_trace[i] == int(i % 10) + 1; // each trip starts the children in order
+    }
+    std::printf("when_all x10: %7d trips,   stack %8ld B: %s\n", n, depth(), ok ? "ok" : "FAIL");
+    return ok;
+}
+#endif
+
+// when_any: the first child to complete with a value wins.
+static bool check_when_any() {
+    bool ok = true;
+    {
+        // Child 1 wins inline: in every mode the later children aren't started.
+        g_trace.clear();
+        task t(when_any(vleaf{1, 41}, vleaf{2, 7}, vleaf{3, 8}));
+        t.start();
+        bool r = t.done() && t.st.template has<set_value_t(int)>() &&
+                 t.st.template get<set_value_t(int)>() == 41 && g_trace == std::vector<int>{1};
+        std::printf("when_any, first wins inline: %s\n", r ? "ok" : "FAIL");
+        ok = ok && r;
+    }
+    {
+        // Child 1 stops, child 2 wins: child 3 isn't started.
+        g_trace.clear();
+        task t(when_any(vleaf{1, -1}, vleaf{2, 42}, vleaf{3, 8}));
+        t.start();
+        bool r = t.done() && t.st.template has<set_value_t(int)>() &&
+                 t.st.template get<set_value_t(int)>() == 42 &&
+                 g_trace == std::vector<int>{1, 2};
+        std::printf("when_any, second wins: %s\n", r ? "ok" : "FAIL");
+        ok = ok && r;
+    }
+    {
+        // Every child stops: when_any stops.
+        g_trace.clear();
+        task t(when_any(vleaf{1, -1}, vleaf{2, -1}));
+        t.start();
+        bool r = t.done() && t.st.template has<set_stopped_t()>() &&
+                 g_trace == std::vector<int>{1, 2};
+        std::printf("when_any, all stop: %s\n", r ? "ok" : "FAIL");
+        ok = ok && r;
+    }
+    return ok;
+}
+
 int main(int argc, char** argv) {
     static const char* modes[] = {"EAGER", "ERASED", "TYPED", "VARIANT", "DEFER"};
 #ifdef TH_MUSTTAIL
@@ -198,6 +291,14 @@ int main(int argc, char** argv) {
         ok = check_erased_loop(int(n)) && ok;
 #endif
     }
+    ok = check_when_any() && ok;
+#if TH_MODE != TH_EAGER
+    for (long n : {1L, 1000L, 1000000L}) {
+        if (n <= cap) {
+            ok = check_when_all(int(n)) && ok;
+        }
+    }
+#endif
     std::printf("defer checks: %s\n", ok ? "all pass" : "FAIL");
     return ok ? 0 : 1;
 }

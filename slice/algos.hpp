@@ -765,6 +765,17 @@ struct when_all_op {
     std::atomic<int> state{none};
     std::atomic<int> count{int(n)};
     parts_t<std::make_index_sequence<n>> parts;
+#if TH_MODE == TH_DEFER
+    template <std::size_t I>
+    using start_t = operation_handle<connect_result_t<child_t<I>, rcvr_t<I>>>;
+    template <class>
+    struct launch_type;
+    template <std::size_t... I>
+    struct launch_type<std::index_sequence<I...>> {
+        using type = par<placement::back, start_t<I>...>;
+    };
+    typename launch_type<std::make_index_sequence<n>>::type launch;
+#endif
 
     constexpr when_all_op(std::tuple<Ss...>&& ss, R r)
         : rcvr(std::move(r)), parts(std::move(ss), this) {}
@@ -795,9 +806,18 @@ struct when_all_op {
                 ::new (result) payload_t<result_sig>; // constructs no element
             }
         }
-        // A fork: run what each child but the last hands back.
+#if TH_MODE == TH_DEFER
+        // Start every child; erased leftovers go to the back of the driver's
+        // list, and the last child is started in tail position.
+        return [&]<std::size_t... I>(std::index_sequence<I...>) {
+            return launch(start_t<I>(&part<I>().op)...);
+        }(std::make_index_sequence<n>{});
+#else
+        // A fork: run what each child but the last hands back, each in a
+        // nested driver.
         for_each_index<n - 1>([&]<std::size_t I>() { th::run(th::start(part<I>().op)); });
         return th::start(part<n - 1>().op);
+#endif
     }
 
     void fail(int i) noexcept {
@@ -972,6 +992,229 @@ struct when_all_sender {
 };
 template <class... Ss>
 constexpr when_all_sender<std::decay_t<Ss>...> when_all(Ss&&... ss) {
+    return {{std::forward<Ss>(ss)...}};
+}
+
+// ---- when_any ---------------------------------------------------------------
+// Completes as its first child to complete with a value or an error does,
+// asks the others to stop, and waits for all of them; if every child stops,
+// it completes with set_stopped. Each child stages its own payload, since two
+// may complete at once; the winner's is moved to the parent's destination
+// when the last child arrives. Payloads must move without throwing.
+//
+// The launch is par_until: a child that wins inline spares later children
+// their starts. The launch counts in the join (count starts at n + 1), so
+// the parent can't complete while the launch is still reading the operation.
+// Outside DEFER the launch runs each child in a nested driver, as when_all
+// does.
+template <class Env, class... Ss>
+struct when_any_types {
+    using env_t = when_all_env_t<Env>;
+    template <class S>
+    using sigs        = completions_of_t<S, env_t>;
+    using completions = concat_t<sigs<Ss>..., completion_signatures<set_stopped_t()>>;
+};
+
+template <class R, class... Ss>
+struct when_any_op {
+    using types                    = when_any_types<env_of_t<R>, Ss...>;
+    static constexpr std::size_t n = sizeof...(Ss);
+    template <std::size_t I>
+    using child_t = std::tuple_element_t<I, std::tuple<Ss...>>;
+    template <std::size_t I>
+    using list_of = as_list_t<typename types::template sigs<child_t<I>>>;
+
+    template <std::size_t I>
+    struct rcvr_t : operation_handle<rcvr_t<I>, when_any_op> {
+        using base_t = operation_handle<rcvr_t, when_any_op>;
+        using base_t::base_t;
+
+      private:
+        friend base_t;
+
+        template <class C>
+        TH_RUNTIME_INLINE static when_any_op* parent_of(C* c) noexcept {
+            return container_of<when_any_op>(
+                c, [](when_any_op* p) { return &p->template part<I>().op; });
+        }
+
+        template <class Sig>
+        constexpr static void* destination_for(when_any_op& self) noexcept {
+            return self.template part<I>().staged.template destination<Sig>();
+        }
+
+        TH_INLINE static when_all_env_t<env_of_t<R>> env_for(when_any_op& self) noexcept {
+            return {when_all_env_prop{self.stop_source.get_token()},
+                    th::get_env(self.rcvr)};
+        }
+
+        template <class Sig>
+        TH_INLINE static auto resume(when_any_op& self) noexcept {
+            if constexpr (!same_as<Sig, set_stopped_t()>) {
+                if (!self.won.exchange(true, std::memory_order_acq_rel)) {
+                    self.winner                         = int(I);
+                    self.template part<I>().which = int(index_in<Sig, list_of<I>>);
+                    self.stop_source.request_stop();
+                } else {
+                    destroy_payload<Sig>(self.template part<I>().staged.template address<Sig>());
+                }
+            }
+            return self.arrive(1);
+        }
+    };
+
+    template <std::size_t I>
+    struct part_t {
+        connect_result_t<child_t<I>, rcvr_t<I>> op;
+        storage_for_t<list_of<I>>               staged;
+        int                                     which = -1; // the winner's signature
+
+        part_t(child_t<I>&& s, when_any_op* self)
+            : op(th::connect(std::move(s), rcvr_t<I>{self})) {}
+    };
+    template <class>
+    struct parts_t;
+    template <std::size_t... I>
+    struct parts_t<std::index_sequence<I...>> : part_t<I>... {
+        parts_t(std::tuple<Ss...>&& ss, when_any_op* self)
+            : part_t<I>(std::get<I>(std::move(ss)), self)... {}
+    };
+
+    using parent_token = stop_token_of_t<R>;
+    static_assert(unstoppable<parent_token> || same_as<parent_token, inplace_stop_token>,
+                  "only inplace_stop_token is forwarded");
+    struct forward_stop {
+        when_any_op* op;
+        void         operator()() noexcept { op->stop_source.request_stop(); }
+    };
+    using on_stop_t = inplace_stop_callback<forward_stop>;
+    struct no_callback {
+        void reset() noexcept {}
+    };
+
+    // What arrive can hand back: nothing yet, or any completion of ours.
+    template <class List>
+    struct arrive_type;
+    template <class... Sigs>
+    struct arrive_type<type_list<Sigs...>> {
+        using type = common_handle_t<no_operation, later_t<Sigs, R>...>;
+    };
+    using arrive_t = typename arrive_type<as_list_t<typename types::completions>>::type;
+
+    [[no_unique_address]] receiver_member_t<R, when_any_op> rcvr;
+    inplace_stop_source stop_source;
+    [[no_unique_address]] std::
+        conditional_t<unstoppable<parent_token>, no_callback, slot<on_stop_t>> on_stop;
+    std::atomic<bool> won{false};
+    int               winner = -1;
+    std::atomic<int>  count{int(n) + 1}; // the children, and the launch
+    parts_t<std::make_index_sequence<n>> parts;
+#if TH_MODE == TH_DEFER
+    template <std::size_t I>
+    using start_t = operation_handle<connect_result_t<child_t<I>, rcvr_t<I>>>;
+    template <class>
+    struct launch_type;
+    template <std::size_t... I>
+    struct launch_type<std::index_sequence<I...>> {
+        using type = par_until<placement::back, when_any_op, start_t<I>...>;
+    };
+    typename launch_type<std::make_index_sequence<n>>::type launch;
+#endif
+
+    when_any_op(std::tuple<Ss...>&& ss, R r) : rcvr(std::move(r)), parts(std::move(ss), this) {}
+    when_any_op(when_any_op&&) = delete;
+
+    template <std::size_t I>
+    part_t<I>& part() noexcept {
+        return parts;
+    }
+
+    TH_INLINE auto start() & noexcept {
+        if constexpr (!unstoppable<parent_token>) {
+            on_stop.emplace_from([&] {
+                return on_stop_t(get_stop_token(th::get_env(rcvr)), forward_stop{this});
+            });
+        }
+#if TH_MODE == TH_DEFER
+        return [&]<std::size_t... I>(std::index_sequence<I...>) {
+            return launch(this, start_t<I>(&part<I>().op)...);
+        }(std::make_index_sequence<n>{});
+#else
+        int skipped = 0;
+        for_each_index<n>([&]<std::size_t I>() {
+            if (decided()) {
+                ++skipped;
+            } else {
+                th::run(th::start(part<I>().op));
+            }
+        });
+        return launched(skipped + 1);
+#endif
+    }
+
+    // par_until's questions: has a child won, and the launch is done.
+    TH_INLINE bool     decided() const noexcept { return won.load(std::memory_order_acquire); }
+    TH_INLINE arrive_t launched(int k) noexcept { return arrive(k); }
+
+    // Child I's payload, of its J'th signature, moved to our parent.
+    template <std::size_t I, std::size_t J = 0>
+    TH_INLINE arrive_t deliver() noexcept {
+        using List = list_of<I>;
+        if constexpr (J == size_of<List>) {
+            __builtin_unreachable();
+        } else {
+            if (part<I>().which != int(J)) {
+                return deliver<I, J + 1>();
+            }
+            using Sig = nth_t<J, List>;
+            if constexpr (has_payload<Sig>) {
+                void* staged = part<I>().staged.template address<Sig>();
+                apply_payload<Sig>(staged, [&](auto&&... as) noexcept {
+                    construct_payload<Sig>(destination_of<R, Sig>(rcvr),
+                                           static_cast<decltype(as)&&>(as)...);
+                });
+                destroy_payload<Sig>(staged);
+            }
+            return later<Sig>(rcvr);
+        }
+    }
+    template <std::size_t I = 0>
+    TH_INLINE arrive_t deliver_from(int i) noexcept {
+        if constexpr (I + 1 == n) {
+            return deliver<I>();
+        } else {
+            return i == int(I) ? deliver<I>() : deliver_from<I + 1>(i);
+        }
+    }
+
+    TH_INLINE arrive_t arrive(int k) noexcept {
+        if (count.fetch_sub(k, std::memory_order_acq_rel) != k) {
+            return no_operation{};
+        }
+        on_stop.reset(); // before completing: the parent may destroy *this
+        if (winner < 0) {
+            return later<set_stopped_t()>(rcvr);
+        }
+        return deliver_from(winner);
+    }
+};
+
+template <class... Ss>
+struct when_any_sender {
+    std::tuple<Ss...> children;
+
+    template <class Env>
+    static consteval auto get_completion_signatures() {
+        return typename when_any_types<Env, Ss...>::completions();
+    }
+
+    template <class R>
+    when_any_op<R, Ss...> connect(R rcvr) && {
+        return {std::move(children), std::move(rcvr)};
+    }
+};
+template <class... Ss>
+when_any_sender<std::decay_t<Ss>...> when_any(Ss&&... ss) {
     return {{std::forward<Ss>(ss)...}};
 }
 

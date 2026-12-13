@@ -302,6 +302,23 @@ foreach(mode 0 3 4 4t)
     )
 endforeach()
 
+# The deferral protocol's measured scenarios (cg_defer.sh), as a short run.
+foreach(mode 0 3 4 4t)
+    add_executable(async_prototypes.slice.bench_defer.${mode})
+    target_sources(async_prototypes.slice.bench_defer.${mode} PRIVATE bench_defer.cpp)
+    slice_mode_definitions(async_prototypes.slice.bench_defer.${mode} ${mode})
+    target_link_libraries(
+        async_prototypes.slice.bench_defer.${mode}
+        PRIVATE async_prototypes.stdexec.5afe072
+    )
+    foreach(scenario rt4 gate_alone gate_handoff)
+        add_test(
+            NAME slice.bench_defer.${mode}.${scenario}
+            COMMAND async_prototypes.slice.bench_defer.${mode} ${scenario} 100
+        )
+    endforeach()
+endforeach()
+
 # The slice is built as C++26, whatever the preset says: its constant-evaluation
 # checks need placement new (P2747) and casts from void* (P2738) in constant
 # expressions.

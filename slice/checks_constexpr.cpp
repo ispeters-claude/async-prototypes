@@ -5,6 +5,9 @@
 // the optimizer makes of them. Receivers are stored: an inlined receiver finds
 // its parent by address arithmetic (container_of), which a constant
 // expression doesn't allow.
+// Everything the protocol's inline functions do may run in a constant
+// expression here (handle.hpp, TH_CONSTEXPR_ALL).
+#define TH_CONSTEXPR_ALL 1
 #include "algos.hpp"
 
 #include <cstdio>

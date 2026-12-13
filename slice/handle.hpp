@@ -53,13 +53,24 @@
 #include <type_traits>
 #include <utility>
 
-// constexpr too: everything here may run in a constant expression, and since
-// C++23 a constexpr function needn't always be able to.
+// With TH_CONSTEXPR_ALL, constexpr too, so that everything here can run in a
+// constant expression; since C++23 a constexpr function needn't always be
+// able to. Off by default: Clang instantiates a constexpr function's body as
+// soon as it's named, so following a chain from inside a start whose type is
+// being deduced instantiates the whole chain at once, and some compositions
+// then reach into an operation that is still being defined (repeat_until over
+// then(when_all), for one). GCC builds them either way. The constant-
+// evaluation checks turn it on.
+#ifdef TH_CONSTEXPR_ALL
+    #define TH_CONSTEXPR constexpr
+#else
+    #define TH_CONSTEXPR
+#endif
 #if defined(__GNUC__)
-    #define TH_INLINE constexpr inline __attribute__((always_inline))
+    #define TH_INLINE TH_CONSTEXPR inline __attribute__((always_inline))
     #define TH_RUNTIME_INLINE inline __attribute__((always_inline))
 #else
-    #define TH_INLINE constexpr inline
+    #define TH_INLINE TH_CONSTEXPR inline
     #define TH_RUNTIME_INLINE inline
 #endif
 // TH_RUNTIME_INLINE: the same, but never constant-evaluated, for code that
@@ -393,6 +404,101 @@ class seq {
     };
 };
 
+template <placement P>
+TH_INLINE void defer_at(deferrer& d, deferral& n) noexcept {
+    if constexpr (P == placement::back) {
+        d.push_back(n);
+    } else {
+        d.push_front(n);
+    }
+}
+
+// par<P>: start every child now; whatever a child leaves erased runs later,
+// deferred at P. Each child but the last is followed inline, here; the last
+// is started in tail position, and nothing touches *this after it, so the
+// step is a fold with each child's index in the instruction pointer. The
+// storage: a node per child but the last, and the children's start handles.
+template <placement P, class... Hs>
+class par {
+    static constexpr std::size_t n = sizeof...(Hs);
+    static_assert(n >= 1);
+
+  public:
+    constexpr par() noexcept {}
+
+    TH_INLINE deferring_handle<par> operator()(Hs... hs) noexcept {
+        std::construct_at(&hs_, hs...);
+        return deferring_handle<par>(this);
+    }
+
+    TH_INLINE auto defer(deferrer& d) noexcept {
+        [&]<std::size_t... I>(std::index_sequence<I...>) {
+            (launch<I>(d), ...);
+        }(std::make_index_sequence<n - 1>{});
+        return std::get<n - 1>(hs_);
+    }
+
+  private:
+    template <std::size_t I>
+    TH_INLINE void launch(deferrer& d) noexcept {
+        erased_handle e = settle(std::get<I>(hs_), d);
+        if (e) {
+            nodes_[I].then = e;
+            defer_at<P>(d, nodes_[I]);
+        }
+    }
+
+    deferral nodes_[n > 1 ? n - 1 : 1];
+    union {
+        std::tuple<Hs...> hs_;
+    };
+};
+
+// par_until<P>: as par, but a child is started only while owner->decided()
+// is false, so that an earlier child that settles the result inline (as in
+// when_any) spares the rest their starts. The launch counts in the owner's
+// join: when it's done, it calls owner->launched(k), with k one for itself
+// plus one for each child it didn't start, and carries on with what that
+// returns. Without that, the owner could complete in the middle of the
+// launch, while it's still reading *this. So every child is followed inline
+// here, the last too.
+template <placement P, class Owner, class... Hs>
+class par_until {
+    static constexpr std::size_t n = sizeof...(Hs);
+
+  public:
+    constexpr par_until() noexcept {}
+
+    TH_INLINE deferring_handle<par_until> operator()(Owner* owner, Hs... hs) noexcept {
+        owner_ = owner;
+        std::construct_at(&hs_, hs...);
+        return deferring_handle<par_until>(this);
+    }
+
+    TH_INLINE auto defer(deferrer& d) noexcept {
+        int skipped = 0;
+        [&]<std::size_t... I>(std::index_sequence<I...>) {
+            ((owner_->decided() ? void(++skipped) : launch<I>(d)), ...);
+        }(std::make_index_sequence<n>{});
+        return owner_->launched(skipped + 1);
+    }
+
+  private:
+    template <std::size_t I>
+    TH_INLINE void launch(deferrer& d) noexcept {
+        erased_handle e = settle(std::get<I>(hs_), d);
+        if (e) {
+            nodes_[I].then = e;
+            defer_at<P>(d, nodes_[I]);
+        }
+    }
+
+    Owner*   owner_ = nullptr;
+    deferral nodes_[n];
+    union {
+        std::tuple<Hs...> hs_;
+    };
+};
 #endif
 
 template <class O>
