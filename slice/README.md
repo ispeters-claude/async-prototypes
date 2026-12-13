@@ -36,16 +36,18 @@ things are.
 | File | What |
 |---|---|
 | `handle.hpp` | `deferrer`, `trampoline`, `deferring_handle`, and the vocabulary: `seq`, `par`, `par_until`; `TH_ERASED_PARAMS`, `TH_SETTLE`, `TH_CONTINUE` for erased handles' functions in every mode; `TH_CONSTEXPR_ALL`; `TH_TRY` and friends |
+| `stop_source.hpp` | DEFER's `inplace_stop_source`, token and callback: stdexec's, except that a callback may return a handle, which the stop request defers to the requester's driver |
 | `gate.hpp` | `serial_gate` and `locked(gate, child)`: a contended release is `seq<back>(W, R)` in DEFER, a nested driver elsewhere |
 | `algos.hpp` | `when_all` launches through `par<back>` in DEFER; `when_any`, through `par_until<back>` |
 | `sched.hpp` | drains with context tokens; `serial_executor`; `affine(child, sch)` |
 | `coro.hpp` | `task<T>` for DEFER (resumption records, the foreign path, S1 and S2) and the C++26-style `sym_task<T>` |
-| `stop.hpp` | `stop_leaf`, which completes from a stop callback |
+| `stop.hpp` | `stop_leaf`, which completes from a stop callback (in DEFER, by returning its completion) |
 | `checks_defer.cpp` | gate cascades, loops, a 10-child when_all, when_any: order and stack depth by N |
 | `checks_coro.cpp`, `checks_affine.cpp`, `checks_stop.cpp` | coroutines; the executor and affine (also under ThreadSanitizer); the stop leaf |
 | `checks_constexpr.cpp` | small programs in `static_assert` (with `TH_CONSTEXPR_ALL`), and again at run time |
-| `bench_defer.cpp`, `cg_defer.sh` | rt4's delivery and a gate's releases, counted alone |
-| `bench_coro.cpp`, `cg_coro.sh` | task awaits task |
+| `bench_defer.cpp`, `cg_defer.sh` | rt4's delivery, a gate's releases, a stop request on a tree of `when_all`s, and `when_any` racing a stop leaf, counted alone |
+| `bench_coro.cpp`, `cg_coro.sh` | task awaits task, and a task awaits `just`, against `sym_task` and stdexec's `std::execution::task` |
+| `ptx_check.cpp`, `ptx_check.sh` | a closed typed chain and an erased boundary built for nvptx64 with Clang's CUDA support |
 
 The checks run in CMake as `slice.checks_defer.*`, `slice.checks_coro.*`,
 `slice.checks_affine.*`, `slice.checks_stop.*`, `slice.checks_constexpr.*`
