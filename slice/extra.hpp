@@ -53,19 +53,22 @@ struct slow5_op : work_item {
         }
         return later<Sig>(rcvr);
     }
+    // One TH_CONTINUE: GCC at -O2 merges two into a shared return and then
+    // can't make either a tail call.
     static erased_handle execute(TH_ERASED_PARAMS(p)) noexcept {
         auto& o = *static_cast<slow5_op*>(p);
         ++o.self->ran;
+        erased_handle e;
         if (get_stop_token(th::get_env(o.rcvr)).stop_requested()) {
             ++o.self->stops_seen;
-            erased_handle e = TH_SETTLE(o.template finish<set_stopped_t()>());
-            TH_CONTINUE(e);
+            e = TH_SETTLE(o.template finish<set_stopped_t()>());
+        } else {
+            auto it = o.self->data.find(*o.key);
+            e       = TH_SETTLE(either(
+                it != o.self->data.end(),
+                [&] { return o.template finish<set_value_t(str)>(it->second); },
+                [&] { return o.template finish<set_error_t(not_found)>(not_found{}); }));
         }
-        auto          it = o.self->data.find(*o.key);
-        erased_handle e  = TH_SETTLE(either(
-            it != o.self->data.end(),
-            [&] { return o.template finish<set_value_t(str)>(it->second); },
-            [&] { return o.template finish<set_error_t(not_found)>(not_found{}); }));
         TH_CONTINUE(e);
     }
     // It always waits, so it always pushes itself.
