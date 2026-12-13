@@ -92,7 +92,7 @@ struct result {
 // completion.
 template <class S, class Drive>
 result run_waiting(S&& s, Drive drive) {
-    alignas(std::max_align_t) std::byte stack[4096];
+    TH_INDETERMINATE alignas(std::max_align_t) std::byte stack[4096];
     strand                              sp(stack, sizeof stack);
     using Sigs = completions_of_t<S, root_env>;
     waiting_state<Sigs> st(&sp);

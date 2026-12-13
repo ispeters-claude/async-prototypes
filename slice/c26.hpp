@@ -351,7 +351,7 @@ struct root_rcvr {
 // here completes inline, so there's no loop to drain.
 template <class Make>
 TH_INLINE void run_root(Make make, std::string* text, int* which) {
-    alignas(std::max_align_t) std::byte stack[4096];
+    TH_INDETERMINATE alignas(std::max_align_t) std::byte stack[4096];
     th::strand                          sp(stack, sizeof stack);
     root_state                          st{&sp, -1, text};
     {

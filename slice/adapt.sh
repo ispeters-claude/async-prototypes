@@ -14,7 +14,7 @@ totals() {
   awk '/^events:/ { for (i = 2; i <= NF; i++) col[$i] = i - 1 }
        /^totals:/ { print $(col["Ir"] + 1), $(col["Bi"] + 1) }' "$1"
 }
-"$CXX" -std=c++23 -O2 -DNDEBUG -static -DTH_MODE=3 -DTH_INLINE_RECEIVERS=${INLINE:-0} ${DEFS:-} \
+"$CXX" -std=${STD:-c++26} -O2 -DNDEBUG -static -DTH_MODE=3 -DTH_INLINE_RECEIVERS=${INLINE:-0} ${DEFS:-} \
   -isystem "$STDEXEC" -I"$DIR" "$DIR/adapt_bench.cpp" -o "$OUT/bench"
 printf '%-18s %10s %6s\n' scenario Ir/call Bi/call
 for s in fn_native fn_adapted fn_native_int fn_adapted_int root_native_int root_adapted_int; do

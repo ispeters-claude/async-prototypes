@@ -23,7 +23,7 @@ for m in ${MODES:-2 3}; do
   for depth in ${DEPTHS:-8 16 32 64}; do
     for fw in ${FIREWALLS:-0 8 4}; do
       start=$(date +%s.%N)
-      if ! "$CXX" -std=c++23 -O2 -DNDEBUG -static -ftemplate-depth=4096 -DTH_MODE=$m \
+      if ! "$CXX" -std=${STD:-c++26} -O2 -DNDEBUG -static -ftemplate-depth=4096 -DTH_MODE=$m \
         -DDEPTH=$depth -DFIREWALL=$fw ${DEFS:-} -isystem "$STDEXEC" -I"$DIR" "$DIR/build_time.cpp" \
         -o "$OUT/bt" >"$OUT/log" 2>&1; then
         printf '%-8s %5d %8d %8s\n' "$mode" "$depth" "$fw" "fails: $(grep -m1 -o 'error: .*' "$OUT/log" | cut -c1-60)"

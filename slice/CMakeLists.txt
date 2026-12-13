@@ -225,3 +225,9 @@ foreach(inl 0 1)
     endforeach()
     target_sources(async_prototypes.slice.checks_extra.${inl} PRIVATE stores.cpp)
 endforeach()
+
+# The slice is built as C++26, whatever the preset says: its constant-evaluation
+# checks need placement new (P2747) and casts from void* (P2738) in constant
+# expressions.
+get_property(slice_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+set_target_properties(${slice_targets} PROPERTIES CXX_STANDARD 26 CXX_STANDARD_REQUIRED ON)

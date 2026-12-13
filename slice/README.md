@@ -276,22 +276,22 @@ By hand, with `$STDEXEC` stdexec's `include` directory at
 [5afe072](https://github.com/NVIDIA/stdexec/commit/5afe072bc89627cf5e0b960ee588ee28259fca33):
 
 ```sh
-g++ -std=c++23 -O1 -fsanitize=address,undefined -DSLICE_COUNT -isystem "$STDEXEC" \
+g++ -std=c++26 -O1 -fsanitize=address,undefined -DSLICE_COUNT -isystem "$STDEXEC" \
   -DTH_MODE=3 -DSLICE_DEST=0 -DTH_INLINE_RECEIVERS=1 checks.cpp stores.cpp -o checks && ./checks
 ./cg.sh g++ 1000; ./cg.sh clang++ 1000      # STDEXEC defaults to a preset's copy
 CONFIGS="3:0:0 3:0:1" ./cg.sh g++ 1000       # TH_MODE:SLICE_DEST:TH_INLINE_RECEIVERS
 ./time.sh g++ 500000; ./build_time.sh g++
 C26_ALLOC=1 SCENARIOS="tk_pass8_value fn_pass8_value" CONFIGS=3:0 ./cg.sh g++ 1000
-g++ -std=c++23 -O1 -DSLICE_COUNT -DTH_MODE=3 -DC26_ALLOC=0 -isystem "$STDEXEC" \
+g++ -std=c++26 -O1 -DSLICE_COUNT -DTH_MODE=3 -DC26_ALLOC=0 -isystem "$STDEXEC" \
   checks_c26.cpp stores.cpp c26_stores.cpp -o checks_c26 && ./checks_c26 && ./checks_c26 fail
-g++ -std=c++23 -O1 -DSLICE_COUNT -DTH_MODE=3 -DSLICE_PUSH_THROWS -isystem "$STDEXEC" \
+g++ -std=c++26 -O1 -DSLICE_COUNT -DTH_MODE=3 -DSLICE_PUSH_THROWS -isystem "$STDEXEC" \
   checks_fail.cpp stores.cpp -o checks_fail && ./checks_fail
 ./sync_size.sh g++; ./sync_size.sh clang++
 DEFS="-DSLICE_DIRECT_ENTRY -DSLICE_ARGS_BY_REF -DSLICE_NO_LIVE_FLAGS" CONFIGS=3:0:1 \
   SCENARIOS="pass1_value pass8_value" ./cg.sh g++ 1000
 DEFS="-DTH_INLINE_RECEIVERS=1 -DTH_SET_VALUE_CPO=1" MODES=3 FIREWALLS=0 ./build_time.sh g++
 ./adapt.sh g++
-g++ -std=c++23 -O1 -g -fsanitize=thread -DTH_MODE=3 -DSTORES_NO_YARD -isystem "$STDEXEC" \
+g++ -std=c++26 -O1 -g -fsanitize=thread -DTH_MODE=3 -DSTORES_NO_YARD -isystem "$STDEXEC" \
   checks_extra.cpp stores.cpp -o checks_extra && ./checks_extra
 ```
 

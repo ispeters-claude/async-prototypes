@@ -58,6 +58,20 @@
     #define TH_INLINE inline
 #endif
 
+// Storage that is constructed into before it is read, such as the bytes an
+// async stack is carved from. C++26 makes reading an uninitialized automatic
+// variable erroneous rather than undefined, and GCC implements that by
+// filling such variables when they're declared; [[indeterminate]] opts out.
+// Without it, GCC 16 zeroes a root's 4 KB stack on every call.
+#if defined(__has_cpp_attribute)
+    #if __has_cpp_attribute(indeterminate)
+        #define TH_INDETERMINATE [[indeterminate]]
+    #endif
+#endif
+#ifndef TH_INDETERMINATE
+    #define TH_INDETERMINATE
+#endif
+
 // How deferred deliveries are made (see later() below). Each program is
 // built with one mode.
 #define TH_EAGER 0   // deliver at once, nesting calls, as C++26 does

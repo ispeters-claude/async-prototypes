@@ -15,7 +15,7 @@ CONFIGS=${CONFIGS:-"3:0 3:1 3:2 3:3"}
 for c in $CONFIGS; do
   m=${c%%:*}; d=${c#*:}; i=0
   case $d in *:*) i=${d#*:}; d=${d%%:*} ;; esac
-  "$CXX" -std=c++23 -O2 -DNDEBUG -DTH_MODE=$m -DSLICE_DEST=$d -DTH_INLINE_RECEIVERS=$i -DC26_ALLOC=${C26_ALLOC:-0} \
+  "$CXX" -std=${STD:-c++26} -O2 -DNDEBUG -DTH_MODE=$m -DSLICE_DEST=$d -DTH_INLINE_RECEIVERS=$i -DC26_ALLOC=${C26_ALLOC:-0} \
     -isystem "$STDEXEC" -I"$DIR" "$DIR/bench.cpp" "$DIR/stores.cpp" \
     "$DIR/bench_c26.cpp" "$DIR/c26_stores.cpp" -o "$OUT/bench"
   echo "== $c"

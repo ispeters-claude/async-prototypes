@@ -73,7 +73,7 @@ static void measure_sync(T&&) {}
 // child process.
 template <class Make>
 static std::string probe(Make make, long fail_at) {
-    alignas(std::max_align_t) std::byte stack[4096];
+    TH_INDETERMINATE alignas(std::max_align_t) std::byte stack[4096];
     th::strand                          sp(stack, sizeof stack);
     std::string                         text  = "(nothing)";
     root_state                          st{&sp, -1, &text};

@@ -1088,7 +1088,7 @@ struct slice_root_rcvr : operation_handle<slice_root_rcvr<Sigs, Env>, slice_root
 // before anything is connected (capped, or told to report failures).
 template <class Env, class S, class Use, class Prepare>
 void run_slice_in(S&& s, Use use, Prepare prepare) {
-    alignas(std::max_align_t) std::byte stack[4096];
+    TH_INDETERMINATE alignas(std::max_align_t) std::byte stack[4096];
     strand                              sp(stack, sizeof stack);
     prepare(sp);
     using Sigs = completions_of_t<S, Env>;
