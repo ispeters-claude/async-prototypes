@@ -447,41 +447,41 @@ TH_INLINE void defer_at(deferrer& d, deferral& n) noexcept {
 // deferred at P. Each child but the last is followed inline, here; the last
 // is started in tail position, and nothing touches *this after it, so the
 // step is a fold with each child's index in the instruction pointer. The
-// storage: a node per child but the last, and the children's start handles.
-template <placement P, class... Hs>
+// storage: a node per child but the last, and the owner, which makes child
+// I's start handle when asked (owner->template child<I>()): it's at a fixed
+// place in the owner, so storing it would only copy what the owner knows.
+template <placement P, class Owner, std::size_t N>
 class par {
-    static constexpr std::size_t n = sizeof...(Hs);
-    static_assert(n >= 1);
+    static_assert(N >= 1);
 
   public:
     constexpr par() noexcept {}
 
-    TH_INLINE deferring_handle<par> operator()(Hs... hs) noexcept {
-        std::construct_at(&hs_, hs...);
+    TH_INLINE deferring_handle<par> operator()(Owner* owner) noexcept {
+        owner_ = owner;
         return deferring_handle<par>(this);
     }
 
     TH_INLINE auto defer(deferrer& d) noexcept {
+        Owner* owner = owner_;
         [&]<std::size_t... I>(std::index_sequence<I...>) {
-            (launch<I>(d), ...);
-        }(std::make_index_sequence<n - 1>{});
-        return std::get<n - 1>(hs_);
+            (launch<I>(owner, d), ...);
+        }(std::make_index_sequence<N - 1>{});
+        return owner->template child<N - 1>();
     }
 
   private:
     template <std::size_t I>
-    TH_INLINE void launch(deferrer& d) noexcept {
-        erased_handle e = settle(std::get<I>(hs_), d);
+    TH_INLINE void launch(Owner* owner, deferrer& d) noexcept {
+        erased_handle e = settle(owner->template child<I>(), d);
         if (e) {
             nodes_[I].then = e;
             defer_at<P>(d, nodes_[I]);
         }
     }
 
-    deferral nodes_[n > 1 ? n - 1 : 1];
-    union {
-        std::tuple<Hs...> hs_;
-    };
+    deferral nodes_[N > 1 ? N - 1 : 1];
+    Owner*   owner_ = nullptr;
 };
 
 // par_until<P>: as par, but a child is started only while owner->decided()
@@ -492,31 +492,29 @@ class par {
 // returns. Without that, the owner could complete in the middle of the
 // launch, while it's still reading *this. So every child is followed inline
 // here, the last too.
-template <placement P, class Owner, class... Hs>
+template <placement P, class Owner, std::size_t N>
 class par_until {
-    static constexpr std::size_t n = sizeof...(Hs);
-
   public:
     constexpr par_until() noexcept {}
 
-    TH_INLINE deferring_handle<par_until> operator()(Owner* owner, Hs... hs) noexcept {
+    TH_INLINE deferring_handle<par_until> operator()(Owner* owner) noexcept {
         owner_ = owner;
-        std::construct_at(&hs_, hs...);
         return deferring_handle<par_until>(this);
     }
 
     TH_INLINE auto defer(deferrer& d) noexcept {
-        int skipped = 0;
+        Owner* owner   = owner_;
+        int    skipped = 0;
         [&]<std::size_t... I>(std::index_sequence<I...>) {
-            ((owner_->decided() ? void(++skipped) : launch<I>(d)), ...);
-        }(std::make_index_sequence<n>{});
-        return owner_->launched(skipped + 1);
+            ((owner->decided() ? void(++skipped) : launch<I>(owner, d)), ...);
+        }(std::make_index_sequence<N>{});
+        return owner->launched(skipped + 1);
     }
 
   private:
     template <std::size_t I>
-    TH_INLINE void launch(deferrer& d) noexcept {
-        erased_handle e = settle(std::get<I>(hs_), d);
+    TH_INLINE void launch(Owner* owner, deferrer& d) noexcept {
+        erased_handle e = settle(owner->template child<I>(), d);
         if (e) {
             nodes_[I].then = e;
             defer_at<P>(d, nodes_[I]);
@@ -524,10 +522,7 @@ class par_until {
     }
 
     Owner*   owner_ = nullptr;
-    deferral nodes_[n];
-    union {
-        std::tuple<Hs...> hs_;
-    };
+    deferral nodes_[N];
 };
 #endif
 

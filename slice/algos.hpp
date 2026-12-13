@@ -773,15 +773,7 @@ struct when_all_op {
     std::atomic<int> count{int(n)};
     parts_t<std::make_index_sequence<n>> parts;
 #if TH_MODE == TH_DEFER
-    template <std::size_t I>
-    using start_t = operation_handle<connect_result_t<child_t<I>, rcvr_t<I>>>;
-    template <class>
-    struct launch_type;
-    template <std::size_t... I>
-    struct launch_type<std::index_sequence<I...>> {
-        using type = par<placement::back, start_t<I>...>;
-    };
-    typename launch_type<std::make_index_sequence<n>>::type launch;
+    par<placement::back, when_all_op, n> launch;
 #endif
 
     constexpr when_all_op(std::tuple<Ss...>&& ss, R r)
@@ -791,6 +783,11 @@ struct when_all_op {
     template <std::size_t I>
     part_t<I>& part() noexcept {
         return parts;
+    }
+    // Child I's start, for the launch.
+    template <std::size_t I>
+    TH_INLINE auto child() noexcept {
+        return operation_handle<connect_result_t<child_t<I>, rcvr_t<I>>>(&part<I>().op);
     }
     template <std::size_t K>
     void* element() noexcept {
@@ -816,9 +813,7 @@ struct when_all_op {
 #if TH_MODE == TH_DEFER
         // Start every child; erased leftovers go to the back of the driver's
         // list, and the last child is started in tail position.
-        return [&]<std::size_t... I>(std::index_sequence<I...>) {
-            return launch(start_t<I>(&part<I>().op)...);
-        }(std::make_index_sequence<n>{});
+        return launch(this);
 #else
         // A fork: run what each child but the last hands back, each in a
         // nested driver.
@@ -1141,15 +1136,7 @@ struct when_any_op {
     std::atomic<int>  count{int(n) + 1}; // the children, and the launch
     parts_t<std::make_index_sequence<n>> parts;
 #if TH_MODE == TH_DEFER
-    template <std::size_t I>
-    using start_t = operation_handle<connect_result_t<child_t<I>, rcvr_t<I>>>;
-    template <class>
-    struct launch_type;
-    template <std::size_t... I>
-    struct launch_type<std::index_sequence<I...>> {
-        using type = par_until<placement::back, when_any_op, start_t<I>...>;
-    };
-    typename launch_type<std::make_index_sequence<n>>::type launch;
+    par_until<placement::back, when_any_op, n> launch;
 #endif
 
     when_any_op(std::tuple<Ss...>&& ss, R r) : rcvr(std::move(r)), parts(std::move(ss), this) {}
@@ -1159,6 +1146,11 @@ struct when_any_op {
     part_t<I>& part() noexcept {
         return parts;
     }
+    // Child I's start, for the launch.
+    template <std::size_t I>
+    TH_INLINE auto child() noexcept {
+        return operation_handle<connect_result_t<child_t<I>, rcvr_t<I>>>(&part<I>().op);
+    }
 
     TH_INLINE auto start() & noexcept {
         if constexpr (!unstoppable<parent_token>) {
@@ -1167,9 +1159,7 @@ struct when_any_op {
             });
         }
 #if TH_MODE == TH_DEFER
-        return [&]<std::size_t... I>(std::index_sequence<I...>) {
-            return launch(this, start_t<I>(&part<I>().op)...);
-        }(std::make_index_sequence<n>{});
+        return launch(this);
 #else
         int skipped = 0;
         for_each_index<n>([&]<std::size_t I>() {
