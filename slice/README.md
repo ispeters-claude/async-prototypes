@@ -21,6 +21,43 @@ experiments measured one question at a time:
 
 Everything under "Observed" was run or measured. "Reading" is inference.
 
+## DEFER: the deferral protocol (branch `slice-defer`, 2026-12-13)
+
+A fifth mode, `TH_MODE=4`, beside VARIANT: running an erased handle takes the
+driver's `deferrer&`, its list of work to run once the current chain runs
+out, so that a step with two things to continue (a gate's release, a
+launch, a coroutine's resumption) needs no scheduler, no thread-local
+trampoline and no nested driver. `TH_TAIL=1` adds guaranteed tail calls
+between erased handles. EAGER and VARIANT keep their code. The design, the
+success criteria and every result, with the deficits, are in
+`claude-wg21`'s `areas/deferral-protocol.md`; what follows is only where
+things are.
+
+| File | What |
+|---|---|
+| `handle.hpp` | `deferrer`, `trampoline`, `deferring_handle`, and the vocabulary: `seq`, `par`, `par_until`; `TH_ERASED_PARAMS`, `TH_SETTLE`, `TH_CONTINUE` for erased handles' functions in every mode; `TH_CONSTEXPR_ALL`; `TH_TRY` and friends |
+| `gate.hpp` | `serial_gate` and `locked(gate, child)`: a contended release is `seq<back>(W, R)` in DEFER, a nested driver elsewhere |
+| `algos.hpp` | `when_all` launches through `par<back>` in DEFER; `when_any`, through `par_until<back>` |
+| `sched.hpp` | drains with context tokens; `serial_executor`; `affine(child, sch)` |
+| `coro.hpp` | `task<T>` for DEFER (resumption records, the foreign path, S1 and S2) and the C++26-style `sym_task<T>` |
+| `stop.hpp` | `stop_leaf`, which completes from a stop callback |
+| `checks_defer.cpp` | gate cascades, loops, a 10-child when_all, when_any: order and stack depth by N |
+| `checks_coro.cpp`, `checks_affine.cpp`, `checks_stop.cpp` | coroutines; the executor and affine (also under ThreadSanitizer); the stop leaf |
+| `checks_constexpr.cpp` | small programs in `static_assert` (with `TH_CONSTEXPR_ALL`), and again at run time |
+| `bench_defer.cpp`, `cg_defer.sh` | rt4's delivery and a gate's releases, counted alone |
+| `bench_coro.cpp`, `cg_coro.sh` | task awaits task |
+
+The checks run in CMake as `slice.checks_defer.*`, `slice.checks_coro.*`,
+`slice.checks_affine.*`, `slice.checks_stop.*`, `slice.checks_constexpr.*`
+and the `.noexcept` builds; `cg.sh` takes `CONFIGS="4:0 4t:0"` for DEFER.
+Stack depth under ASan needs `ASAN_OPTIONS=detect_stack_use_after_return=0`.
+By hand, under ThreadSanitizer:
+
+```sh
+clang++ -std=c++26 -O1 -g -fsanitize=thread -DTH_MODE=4 -DSLICE_COUNT \
+  -DSLICE_RESOURCE_PROBE -isystem "$STDEXEC" checks_affine.cpp -o checks_affine && ./checks_affine
+```
+
 ## Questions
 
 What the slice is for, and where each question stands. The numbers in
