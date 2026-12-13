@@ -38,6 +38,7 @@
 #pragma once
 #include "algos.hpp"
 
+#include <atomic>
 #include <coroutine>
 #include <exception>
 #include <type_traits>
@@ -80,12 +81,26 @@ struct completer_table {
 };
 enum completion_index : int { value = 0, error = 1, stopped = 2 };
 
+// S2: where the receiver is an awaiting task, what completing to it with a
+// value takes, set when the awaiter starts the child: where the value goes
+// and the coroutine to transfer to. With it, return_value and final_suspend
+// make no call through the table.
+struct task_link {
+    void*                   value_dest;     // the awaiter's staging
+    int*                    which;          // set to 0: a value arrived
+    resumption**            parent_current; // where the record goes
+    std::coroutine_handle<> parent;
+};
+
 template <class P>
 struct promise_base {
     resumption*            current = nullptr;
     void*                  op      = nullptr;
     const completer_table* table   = nullptr;
     int                    chosen  = completion_index::stopped;
+#if CORO_S2
+    const task_link* link = nullptr; // S2: an awaiting task, or null
+#endif
 
     // Driven by resume_handle.
     TH_INLINE erased_handle defer(deferrer& d) noexcept {
@@ -106,12 +121,19 @@ struct promise_base {
     struct final_awaiter {
         bool await_ready() noexcept { return false; }
 #if CORO_S2
-        std::coroutine_handle<> await_suspend(std::coroutine_handle<P> h) noexcept {
+        TH_RUNTIME_INLINE std::coroutine_handle<> await_suspend(
+            std::coroutine_handle<P> h) noexcept {
             promise_base& p   = h.promise();
             resumption*   rec = std::exchange(p.current, nullptr);
-            if (rec != nullptr && p.chosen == completion_index::value &&
-                p.table->transfer != nullptr) {
-                return p.table->transfer(p.op, rec); // the parent, record and all
+            if (rec != nullptr && p.chosen == completion_index::value) {
+                if (const task_link* l = p.link) { // an awaiting task: no table
+                    *l->which          = 0;
+                    *l->parent_current = rec;
+                    return l->parent; // the parent, record and all
+                }
+                if (p.table->transfer != nullptr) {
+                    return p.table->transfer(p.op, rec);
+                }
             }
             erased_handle next{p.table->complete[p.chosen], p.op};
             if (rec != nullptr) {
@@ -182,35 +204,108 @@ struct sender_awaiter {
             self.which = int(index_in<Sig, list>);
             if constexpr (same_as<Sig, set_stopped_t()>) {
                 // Unhandled: the task completes with set_stopped; its frame
-                // stays suspended until its operation is destroyed.
-                P& p = *self.owner;
-                return erased_handle{p.table->complete[completion_index::stopped], p.op};
+                // stays suspended until its operation is destroyed. (If the
+                // sender stops inline, await_suspend completes it.)
+                bool inline_ = self.state.exchange(done, std::memory_order_acq_rel) == starting;
+                P&   p       = *self.owner;
+                return either(
+                    inline_,
+                    [] { return no_operation{}; },
+                    [&p] {
+                        return erased_handle{p.table->complete[completion_index::stopped], p.op};
+                    });
             } else {
-                return erased_handle(resume_handle<P>(self.owner));
+                // Inline, while await_suspend is still starting us: it sees
+                // done and doesn't suspend. Otherwise resume the coroutine.
+                bool inline_ = self.state.exchange(done, std::memory_order_acq_rel) == starting;
+                return either(
+                    inline_,
+                    [] { return no_operation{}; },
+                    [&self] { return resume_handle<P>(self.owner); });
             }
         }
     };
     using op_t = connect_result_t<S, rcvr_t>;
 
+    enum : int { starting, suspended, done };
+
     P*                   owner;
     S                    sndr;
     storage_for_t<list>  result;
     int                  which = -1;
+    std::atomic<int>     state{starting};
+    deferral             late; // resumes us after work an inline completion left
     slot<op_t>           op;
 
     bool await_ready() noexcept { return false; }
-    void await_suspend(std::coroutine_handle<P>) noexcept {
+
+    // Start the sender here, following its chain as far as types allow. If
+    // it completes before that's done, don't suspend at all: no driver
+    // round trip, no resumption. Otherwise suspend, and whatever the chain
+    // left goes to the driver, as before.
+    bool await_suspend(std::coroutine_handle<P>) noexcept {
         op.emplace_from([&] { return th::connect(std::move(sndr), rcvr_t{this}); });
-        erased_handle start = operation_handle<op_t>(&*op);
-        resumption*   rec   = std::exchange(owner->current, nullptr);
-        if (rec != nullptr) {
-            rec->next = start;
-        } else {
-            trampoline t; // foreign: start it here; may resume us inside
-            t.run(start);
+        resumption* rec = owner->current;
+        if (rec == nullptr) {
+            trampoline t; // foreign: start it here
+            t.run(operation_handle<op_t>(&*op));
+            return suspend_unless_done(); // t ran everything it left
         }
-        // Nothing here after: the coroutine may already have resumed.
+        erased_handle e = settle(operation_handle<op_t>(&*op), *rec->d);
+        if (!e) {
+            return suspend_unless_done(rec);
+        }
+        // Work left over: it runs first. If we completed already, we resume
+        // after it, from the front of the list; otherwise as it completes us.
+        owner->current = nullptr;
+        rec->next      = e;
+        int expected   = starting;
+        if (!state.compare_exchange_strong(expected, suspended, std::memory_order_acq_rel)) {
+            late.then = after_inline();
+            rec->d->push_front(late);
+        }
+        return true; // nothing here after: the coroutine may already have resumed
     }
+
+  private:
+    TH_INLINE bool suspend_unless_done(resumption* rec = nullptr) noexcept {
+        if (rec != nullptr) {
+            owner->current = nullptr;
+        }
+        int expected = starting;
+        if (state.compare_exchange_strong(expected, suspended, std::memory_order_acq_rel)) {
+            return true; // completes later, and resumes us then
+        }
+        if (stopped_inline()) { // the task completes stopped, from the driver
+            if (rec != nullptr) {
+                rec->next = after_inline();
+            } else {
+                trampoline t;
+                t.run(after_inline());
+            }
+            return true;
+        }
+        owner->current = rec; // completed inline: carry on, with the same record
+        return false;
+    }
+
+    bool stopped_inline() const noexcept {
+        if constexpr (index_in<set_stopped_t(), list> < size_of<list>) {
+            return which == int(index_in<set_stopped_t(), list>);
+        } else {
+            return false;
+        }
+    }
+    // What an inline completion leads to, once its leftovers have run.
+    erased_handle after_inline() noexcept {
+        if (stopped_inline()) {
+            P& p = *owner;
+            return erased_handle{p.table->complete[completion_index::stopped], p.op};
+        }
+        return resume_handle<P>(owner);
+    }
+
+  public:
     decltype(auto) await_resume() {
         if (which != int(index_in<value_sig, list>)) {
             using E = set_error_t(std::exception_ptr);
@@ -260,8 +355,14 @@ struct promise : promise_base<promise<T>> {
     task<T> get_return_object() noexcept;
     template <class V>
     void return_value(V&& v) noexcept(std::is_nothrow_constructible_v<T, V>) {
-        ::new (this->table->destination[completion_index::value](this->op))
-            T(std::forward<V>(v));
+#if CORO_S2
+        void* dest = this->link != nullptr
+                         ? this->link->value_dest
+                         : this->table->destination[completion_index::value](this->op);
+#else
+        void* dest = this->table->destination[completion_index::value](this->op);
+#endif
+        ::new (dest) T(std::forward<V>(v));
         this->chosen = completion_index::value;
     }
 };
@@ -410,12 +511,23 @@ struct task_awaiter {
     storage_for_t<list> result;
     int                 which = -1;
     slot<op_t>          op;
+#if CORO_S2
+    task_link link;
+#endif
 
     bool await_ready() noexcept { return false; }
     std::coroutine_handle<> await_suspend(std::coroutine_handle<P>) noexcept {
         op.emplace_from([&] { return std::move(child).connect(rcvr_t{this}); });
         resumption* rec = std::exchange(owner->current, nullptr);
         Q&          q   = (*op).h.promise();
+#if CORO_S2
+        void* dest = nullptr;
+        if constexpr (!std::is_void_v<U>) {
+            dest = result.template destination<value_sig>();
+        }
+        link   = {dest, &which, &owner->current, std::coroutine_handle<P>::from_promise(*owner)};
+        q.link = &link;
+#endif
         if (rec != nullptr) {
             q.current = rec; // the record moves to the child
             return (*op).h;
