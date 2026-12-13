@@ -713,12 +713,14 @@ struct when_all_op {
             if constexpr (same_as<tag_of_t<Sig>, set_error_t>) {
                 self.template part<I>().error_index = int(index_in<Sig, error_list<I>>);
                 self.fail(int(I));
+                return self.stop_others();
             } else if constexpr (same_as<Sig, set_stopped_t()>) {
                 self.stop();
+                return self.stop_others();
             } else {
                 self.template part<I>().has_value = true;
+                return self.arrive();
             }
-            return self.arrive();
         }
     };
 
@@ -749,7 +751,12 @@ struct when_all_op {
                   "only inplace_stop_token is forwarded");
     struct forward_stop {
         when_all_op* op;
-        void         operator()() noexcept { op->stop_source.request_stop(); }
+#if TH_MODE == TH_DEFER
+        // On the requester's driver: our children's handles join its list.
+        void operator()(deferrer& d) noexcept { op->stop_source.request_stop(d); }
+#else
+        void operator()() noexcept { op->stop_source.request_stop(); }
+#endif
     };
     using on_stop_t = inplace_stop_callback<forward_stop>;
     struct no_callback {
@@ -824,13 +831,29 @@ struct when_all_op {
         if (state.exchange(error) != error) {
             failed = i;
         }
-        stop_source.request_stop();
     }
     void stop() noexcept {
         int expected = none;
         state.compare_exchange_strong(expected, stopped);
-        stop_source.request_stop();
     }
+
+    // Ask the other children to stop, then arrive. Under DEFER a step: the
+    // request runs on our driver, and the children it completes go to the
+    // back of its list.
+#if TH_MODE == TH_DEFER
+    TH_INLINE deferring_handle<when_all_op> stop_others() noexcept {
+        return deferring_handle<when_all_op>(this);
+    }
+    TH_INLINE auto defer(deferrer& d) noexcept {
+        stop_source.request_stop(d);
+        return arrive();
+    }
+#else
+    TH_INLINE auto stop_others() noexcept {
+        stop_source.request_stop();
+        return arrive();
+    }
+#endif
 
     // Move or copy child I's staged values into the result.
     template <std::size_t I>
@@ -1051,15 +1074,18 @@ struct when_any_op {
         template <class Sig>
         TH_INLINE static auto resume(when_any_op& self) noexcept {
             if constexpr (!same_as<Sig, set_stopped_t()>) {
-                if (!self.won.exchange(true, std::memory_order_acq_rel)) {
-                    self.winner                         = int(I);
+                bool first = !self.won.exchange(true, std::memory_order_acq_rel);
+                if (first) {
+                    self.winner                   = int(I);
                     self.template part<I>().which = int(index_in<Sig, list_of<I>>);
-                    self.stop_source.request_stop();
                 } else {
                     destroy_payload<Sig>(self.template part<I>().staged.template address<Sig>());
                 }
+                return either(
+                    first, [&] { return self.stop_others(); }, [&] { return self.arrive(1); });
+            } else {
+                return self.arrive(1);
             }
-            return self.arrive(1);
         }
     };
 
@@ -1085,7 +1111,12 @@ struct when_any_op {
                   "only inplace_stop_token is forwarded");
     struct forward_stop {
         when_any_op* op;
-        void         operator()() noexcept { op->stop_source.request_stop(); }
+#if TH_MODE == TH_DEFER
+        // On the requester's driver: our children's handles join its list.
+        void operator()(deferrer& d) noexcept { op->stop_source.request_stop(d); }
+#else
+        void operator()() noexcept { op->stop_source.request_stop(); }
+#endif
     };
     using on_stop_t = inplace_stop_callback<forward_stop>;
     struct no_callback {
@@ -1186,6 +1217,23 @@ struct when_any_op {
             return i == int(I) ? deliver<I>() : deliver_from<I + 1>(i);
         }
     }
+
+    // The winner asks the others to stop, then arrives: under DEFER a step,
+    // as for when_all.
+#if TH_MODE == TH_DEFER
+    TH_INLINE deferring_handle<when_any_op> stop_others() noexcept {
+        return deferring_handle<when_any_op>(this);
+    }
+    TH_INLINE arrive_t defer(deferrer& d) noexcept {
+        stop_source.request_stop(d);
+        return arrive(1);
+    }
+#else
+    TH_INLINE arrive_t stop_others() noexcept {
+        stop_source.request_stop();
+        return arrive(1);
+    }
+#endif
 
     TH_INLINE arrive_t arrive(int k) noexcept {
         if (count.fetch_sub(k, std::memory_order_acq_rel) != k) {

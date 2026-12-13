@@ -4,7 +4,7 @@
 # 3N runs, over 2N, counting only inside measured().
 #
 #   ./cg_defer.sh [CXX [N]]
-#   CONFIGS="0 3 4 4t" SCENARIOS="rt4 gate_alone gate_handoff" ./cg_defer.sh g++
+#   CONFIGS="0 3 4 4t" SCENARIOS="rt4 gate_alone gate_handoff stop_tree any_stop" ./cg_defer.sh g++
 set -eu
 CXX=${1:-g++}
 N=${2:-1000}

@@ -1,13 +1,13 @@
 // A stop-callback leaf: an operation that completes only when stop is
 // requested, through a stop callback.
 //
-// Under the deferral protocol a callback that can complete an operation
-// would return the handle that does it. C++26's stop callbacks can't: the
-// callback concept asks only invocable<CallbackFn>, and a stop request
-// evaluates std::forward<CallbackFn>(callback_fn)() and discards the result
-// ([stoptoken.concepts]/3). So, as for any user-defined token, this callback
-// drives its handle by hand, on a local trampoline: a bridge, which bounds
-// the stack but orders the completion only within the stop request.
+// Under DEFER, with the slice's own token (stop_source.hpp), the callback
+// returns the handle that completes the operation, and the stop request
+// defers it to the requester's driver. With any other token (stdexec's, or
+// outside DEFER) the callback can't: C++26 asks only invocable<CallbackFn>
+// and discards the result ([stoptoken.concepts]/3). So it drives its handle
+// by hand, on a local trampoline: a bridge, which bounds the stack but
+// orders the completion only within the stop request.
 //
 // A stop request made before the callback is registered runs the callback
 // in its constructor, inside start ([stoptoken.concepts]/3.2.1.3.2), where
@@ -32,9 +32,28 @@ struct stop_leaf {
         using token_t = stop_token_of_t<R>;
         static_assert(!unstoppable<token_t>, "a stop_leaf with no way to stop never completes");
 
+        static constexpr bool returns_handle =
+#if TH_MODE == TH_DEFER
+            same_as<token_t, inplace_stop_token>;
+#else
+            false;
+#endif
+        // Named, not deduced: the callback's type asks for it while op is
+        // still being defined.
+        using stopped_t = common_handle_t<later_t<set_stopped_t(), R>, no_operation>;
         struct on_stop {
-            op*  self;
-            void operator()() noexcept { self->stopped(); }
+            op*                                                  self;
+            std::conditional_t<returns_handle, stopped_t, void> operator()() noexcept {
+                if constexpr (returns_handle) {
+                    return self->stopped();
+                } else {
+                    // By hand: the stop source discards anything returned.
+                    // Nothing here after: completing may destroy *this, the
+                    // callback with it (allowed from inside its own
+                    // invocation, [stoptoken.concepts]/3.3.4).
+                    th::run(self->stopped());
+                }
+            }
         };
         using callback_t = stdexec::stop_callback_for_t<token_t, on_stop>;
         enum : int { starting, waiting, done };
@@ -69,15 +88,14 @@ struct stop_leaf {
                 });
         }
 
-        // The callback: stop has been requested.
-        void stopped() noexcept {
-            if (state.exchange(done, std::memory_order_acq_rel) != waiting) {
-                return; // start, still registering, completes us
-            }
-            // By hand: the stop source discards anything returned. Nothing
-            // here after: completing may destroy *this, the callback with it
-            // (allowed from inside its own invocation, [stoptoken.concepts]/3.3.4).
-            th::run(later<set_stopped_t()>(rcvr));
+        // The callback: stop has been requested. Start, if it's still
+        // registering the callback, completes us instead.
+        TH_INLINE stopped_t stopped() noexcept {
+            bool ours = state.exchange(done, std::memory_order_acq_rel) == waiting;
+            return either(
+                ours,
+                [this] { return later<set_stopped_t()>(rcvr); },
+                [] { return no_operation{}; });
         }
     };
 

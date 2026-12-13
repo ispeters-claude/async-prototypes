@@ -11,8 +11,15 @@
 //                release admits the waiter, whose child completes inline, and
 //                completes the holder's parent
 //
+//   stop_tree    a stop request on a tree of when_alls of stop_leafs,
+//                when_all(when_all(L, L), when_all(L, L)): forwarding the
+//                request and delivering every completion
+//   any_stop     when_any(stop_leaf, a leaf that completes inline), whole:
+//                the race a timeout makes, when the work wins
+//
 //   bench_defer <scenario> <n>
 #include "gate.hpp"
+#include "stop.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -84,14 +91,15 @@ struct manual_leaf {
     }
 };
 
-template <class S>
+template <class S, class Token = never_stop_token>
 struct task {
-    using sigs = completions_of_t<S, root_env_t<never_stop_token>>;
-    using op_t = connect_result_t<S, root_rcvr<sigs>>;
-    root_state<sigs> st;
-    slot<op_t>       op;
-    explicit task(S s) {
-        op.emplace_from([&] { return th::connect(std::move(s), root_rcvr<sigs>{&st}); });
+    using sigs = completions_of_t<S, root_env_t<Token>>;
+    using op_t = connect_result_t<S, root_rcvr<sigs, Token>>;
+    root_state<sigs, Token> st;
+    slot<op_t>              op;
+    explicit task(S s, Token token = {}) {
+        st.token = token;
+        op.emplace_from([&] { return th::connect(std::move(s), root_rcvr<sigs, Token>{&st}); });
     }
     task(task&&) = delete;
     TH_INLINE void start() noexcept { th::run(th::start(*op)); }
@@ -109,7 +117,7 @@ static int add1(int x) { // may throw, as far as `then` knows
 
 int main(int argc, char** argv) {
     if (argc < 3) {
-        std::fprintf(stderr, "usage: bench_defer rt4|gate_alone|gate_handoff <n>\n");
+        std::fprintf(stderr, "usage: bench_defer rt4|gate_alone|gate_handoff|stop_tree|any_stop <n>\n");
         return 2;
     }
     const char* s = argv[1];
@@ -141,6 +149,25 @@ int main(int argc, char** argv) {
             measured(f);
             g_sink += holder.st.which + waiter.st.which;
         }
+#if TH_MODE != TH_EAGER // EAGER can't build them
+    } else if (!std::strcmp(s, "stop_tree")) {
+        for (long i = 0; i < n; ++i) {
+            inplace_stop_source src;
+            task t(when_all(when_all(stop_leaf{}, stop_leaf{}), when_all(stop_leaf{}, stop_leaf{})),
+                   src.get_token());
+            t.start();
+            auto f = [&] { src.request_stop(); };
+            measured(f);
+            g_sink += t.st.which;
+        }
+    } else if (!std::strcmp(s, "any_stop")) {
+        for (long i = 0; i < n; ++i) {
+            task t(when_any(stop_leaf{}, inline_leaf{}));
+            auto f = [&] { t.start(); };
+            measured(f);
+            g_sink += t.st.which;
+        }
+#endif
     } else {
         return 2;
     }
