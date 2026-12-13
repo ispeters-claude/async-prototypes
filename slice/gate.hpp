@@ -27,6 +27,20 @@ class serial_gate {
         erased_handle admit; // start the protected child
     };
 
+    // A waiter's admission, as a handle: it costs the waiter's address,
+    // where its erased handle would cost two words.
+    struct admission {
+        waiter*                 w;
+        TH_INLINE erased_handle operator()() const noexcept { return w->admit; }
+        constexpr operator erased_handle() const noexcept { return {&thunk, w}; }
+
+      private:
+        static constexpr erased_handle thunk(TH_ERASED_PARAMS(data)) noexcept {
+            erased_handle e = static_cast<waiter*>(data)->admit;
+            TH_CONTINUE(e);
+        }
+    };
+
     serial_gate() noexcept = default;
     serial_gate(serial_gate&&) = delete;
 
@@ -113,9 +127,16 @@ struct locked_op {
     serial_gate*                                         gate;
     [[no_unique_address]] receiver_member_t<R, locked_op> rcvr;
     connect_result_t<Child, rcvr_t>                      child;
-    serial_gate::waiter                                  waiting;
 #if TH_MODE == TH_DEFER
-    seq<placement::back> fork; // W, then R
+    // Our place in the gate's queue, until we hold the gate; then, if we
+    // release it to a waiter, the release's storage. The two are never live
+    // at once, so the fork costs only the waiter's address beyond the node.
+    union {
+        serial_gate::waiter                           waiting{};
+        seq<placement::back, serial_gate::admission> fork; // W, then R
+    };
+#else
+    serial_gate::waiter waiting;
 #endif
 
     constexpr locked_op(serial_gate* g, Child&& c, R r) noexcept(
@@ -124,6 +145,9 @@ struct locked_op {
     locked_op(locked_op&&) = delete;
 
     TH_INLINE auto start() & noexcept {
+#if TH_MODE == TH_DEFER
+        std::construct_at(&waiting);
+#endif
         waiting.admit = operation_handle<connect_result_t<Child, rcvr_t>>(&child);
         return either(
             gate->acquire(waiting),
@@ -140,7 +164,11 @@ struct locked_op {
         return either(
             w == nullptr,
             [this] { return later<Sig>(rcvr); },
-            [this, w] { return fork(w->admit, erased_handle(later<Sig>(rcvr))); });
+            [this, w] {
+                // We hold the gate, so waiting is out of its queue: reuse it.
+                std::construct_at(&fork);
+                return fork(serial_gate::admission{w}, erased_handle(later<Sig>(rcvr)));
+            });
 #else
         if (w != nullptr) {
             th::run(w->admit); // nested: the stack grows with each release
