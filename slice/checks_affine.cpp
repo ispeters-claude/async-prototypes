@@ -1,0 +1,221 @@
+// Execution resources and the deferral protocol: a serializing executor over
+// a two-worker pool, and affine. Run under ThreadSanitizer as well.
+//
+//   - the executor runs its tasks one at a time and in order;
+//   - work a task defers (a gate's release, here) runs before the executor's
+//     next task: each drain has a driver of its own;
+//   - affine delivers where the operation started: DEFER skips the hop when
+//     the child completes on that resource, and hops when it completes on a
+//     pool worker outside the executor; other modes always hop.
+//
+// Built with SLICE_COUNT and SLICE_RESOURCE_PROBE.
+#include "gate.hpp"
+#include "sched.hpp"
+
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <thread>
+#include <vector>
+
+using namespace th;
+
+namespace {
+
+// Counts down to zero, then lets wait() return. The last arrival's writes
+// happen before wait() returns.
+class latch {
+  public:
+    explicit latch(int n) noexcept : n_(n) {}
+    void arrive() noexcept { n_.fetch_sub(1, std::memory_order_acq_rel); }
+    void wait() noexcept {
+        while (n_.load(std::memory_order_acquire) != 0) {
+            std::this_thread::yield();
+        }
+    }
+
+  private:
+    std::atomic<int> n_;
+};
+
+// A root whose completion, on whatever thread, arrives at a latch as the
+// last thing it does: after that nothing touches the operation, so whoever
+// waits on the latch may destroy it.
+template <class S>
+struct root_task {
+    struct state {
+        latch* done;
+        int    which = -1;
+    };
+    struct rcvr_t : operation_handle<rcvr_t, state> {
+        using base_t = operation_handle<rcvr_t, state>;
+        using base_t::base_t;
+
+      private:
+        friend base_t;
+        template <class Sig>
+        static void* destination_for(state&) noexcept {
+            static_assert(!has_payload<Sig>, "these roots take no payloads");
+            return nullptr;
+        }
+        template <class Sig>
+        TH_INLINE static no_operation resume(state& st) noexcept {
+            st.which = std::same_as<Sig, set_value_t()> ? 0 : 1;
+            st.done->arrive();
+            return {};
+        }
+    };
+    using op_t = connect_result_t<S, rcvr_t>;
+    state      st;
+    slot<op_t> op;
+    root_task(S s, latch& done) : st{&done} {
+        op.emplace_from([&] { return th::connect(std::move(s), rcvr_t{&st}); });
+    }
+    root_task(root_task&&) = delete;
+    void start() noexcept { th::run(th::start(*op)); }
+};
+
+// Completes inline with set_value_t(), noting its name in a trace that only
+// code serialized by the executor touches.
+std::vector<const char*> g_trace;
+struct note {
+    const char* what;
+    template <class Env>
+    static consteval auto get_completion_signatures() {
+        return completion_signatures<set_value_t()>();
+    }
+    template <class R>
+    struct op {
+        R           rcvr;
+        const char* what;
+        auto        start() & noexcept {
+            g_trace.push_back(what);
+            return later<set_value_t()>(rcvr);
+        }
+    };
+    template <class R>
+    op<R> connect(R r) && noexcept {
+        return {std::move(r), what};
+    }
+};
+
+bool expect(const char* what, bool ok) {
+    std::printf("%-58s %s\n", what, ok ? "ok" : "FAIL");
+    return ok;
+}
+
+} // namespace
+
+// The executor runs tasks one at a time, in the order they were pushed.
+static bool check_serial(serial_executor& ex) {
+    constexpr int    n = 1000;
+    latch            done(n);
+    std::atomic<int> in_flight{0};
+    bool             overlapped = false;
+    std::vector<int> order;
+    order.reserve(n); // so that push_back, in a noexcept body, never allocates
+    auto             body = [&](int i) {
+        return [&, i]() noexcept {
+            overlapped = overlapped || in_flight.fetch_add(1) != 0;
+            order.push_back(i); // unsynchronized: the executor serializes it
+            in_flight.fetch_sub(1);
+        };
+    };
+    using S = decltype(then(schedule(ex.get_scheduler()), body(0)));
+    std::vector<std::unique_ptr<root_task<S>>> ts;
+    for (int i = 0; i < n; ++i) {
+        ts.push_back(
+            std::make_unique<root_task<S>>(then(schedule(ex.get_scheduler()), body(i)), done));
+    }
+    for (auto& t : ts) {
+        t->start();
+    }
+    done.wait();
+    bool in_order = int(order.size()) == n;
+    for (int i = 0; in_order && i < n; ++i) {
+        in_order = order[i] == i;
+    }
+    return expect("serial executor: 1000 tasks, one at a time, in order",
+                  !overlapped && in_order);
+}
+
+// A gate handoff inside an executor task: the release admits the waiter (W)
+// and defers the holder's parent (R). R runs before the executor's next
+// task (N), because the drain has a driver of its own.
+static bool check_fork_in_executor(serial_executor& ex) {
+    serial_gate g;
+    latch       done(4);
+    g_trace.clear();
+    auto sch = ex.get_scheduler();
+    // Hold the executor until everything is set up, so that the waiter
+    // queues on the gate behind the holder.
+    std::atomic<bool> go{false};
+    root_task         blocker(then(schedule(sch),
+                           [&]() noexcept {
+                               while (!go.load(std::memory_order_acquire)) {
+                                   std::this_thread::yield();
+                               }
+                           }),
+                      done);
+    blocker.start();
+    // (vector's push_back may throw; this one never reallocates past 4)
+    g_trace.reserve(8);
+    auto mark = [&](const char* w) { return [w]() noexcept { g_trace.push_back(w); }; };
+    // The holder takes the gate now; its protected child is a hop onto the
+    // executor, so its release runs there.
+    root_task holder(then(locked(g, schedule(sch)), mark("R")), done);
+    holder.start();
+    root_task waiter(then(locked(g, note{"W"}), mark("W done")), done);
+    waiter.start(); // queued on the gate
+    root_task next(then(schedule(sch), mark("N")), done);
+    next.start(); // queued on the executor, after the holder's hop
+    go.store(true, std::memory_order_release);
+    done.wait();
+    bool ok = g_trace.size() == 4 && !std::strcmp(g_trace[0], "W") &&
+              !std::strcmp(g_trace[1], "W done") && !std::strcmp(g_trace[2], "R") &&
+              !std::strcmp(g_trace[3], "N");
+    if (!ok) {
+        for (auto* w : g_trace) {
+            std::printf("  %s\n", w);
+        }
+    }
+    return expect("gate handoff in the executor: W, then R, then the next task", ok);
+}
+
+// affine: where does the completion run, and how often did it hop?
+template <class Child>
+static bool check_affine(const char* what, serial_executor& ex, Child child, long want_hops) {
+    latch       done(1);
+    const void* where = nullptr;
+    long        hops0 = g_affine_hops.load();
+    root_task   t(then(starts_on(ex.get_scheduler(), affine(std::move(child), ex.get_scheduler())),
+                       [&]() noexcept { where = g_current_resource; }),
+                  done);
+    t.start();
+    done.wait();
+    long hops = g_affine_hops.load() - hops0;
+#if TH_MODE != TH_DEFER
+    want_hops = 1; // no tokens: always hop
+#endif
+    char line[96];
+    std::snprintf(line, sizeof line, "affine, %s: on the executor, %ld hop(s)", what, hops);
+    return expect(line, where == &ex && hops == want_hops);
+}
+
+int main() {
+    static const char* modes[] = {"EAGER", "ERASED", "TYPED", "VARIANT", "DEFER"};
+    std::printf("mode %s\n", modes[TH_MODE]);
+    thread_pool     pool(2);
+    serial_executor ex(pool.get_scheduler());
+    bool            ok = true;
+    ok                 = check_serial(ex) && ok;
+    ok                 = check_fork_in_executor(ex) && ok;
+    ok = check_affine("child completes inline", ex, just(), 0) && ok;
+    ok = check_affine("child completes on the executor", ex, schedule(ex.get_scheduler()), 0) &&
+         ok;
+    ok = check_affine("child completes on a pool worker", ex, schedule(pool.get_scheduler()), 1) &&
+         ok;
+    std::printf("affine checks: %s\n", ok ? "all pass" : "FAIL");
+    return ok ? 0 : 1;
+}

@@ -26,6 +26,19 @@
 
 namespace th {
 
+// SLICE_RESOURCE_PROBE: which resource's driver is running on this thread,
+// for the checks (the protocol itself asks the deferrer).
+#ifdef SLICE_RESOURCE_PROBE
+inline thread_local const void* g_current_resource = nullptr;
+struct resource_scope {
+    const void* saved;
+    explicit resource_scope(const void* r) noexcept : saved(g_current_resource) {
+        g_current_resource = r;
+    }
+    ~resource_scope() { g_current_resource = saved; }
+};
+#endif
+
 // ---- The queue ------------------------------------------------------------
 // An item: what to run, and the queue's link. An operation state that waits
 // in a queue derives from it.
@@ -74,11 +87,26 @@ class task_queue {
 
     // Run tasks until finish() has been called and none are left. A task's
     // handle is copied out first: running it may end the task's lifetime.
-    void drain() noexcept {
+    // context is the token of the resource the draining thread runs: in
+    // DEFER, one driver runs every task, each chain and its deferred work
+    // before the next task.
+    void drain(const void* context = nullptr) noexcept {
+#ifdef SLICE_RESOURCE_PROBE
+        resource_scope scope(context);
+#endif
+#if TH_MODE == TH_DEFER
+        trampoline driver(context);
+        while (task* t = pop()) {
+            erased_handle work = t->work;
+            driver.run(work);
+        }
+#else
+        (void)context;
         while (task* t = pop()) {
             erased_handle work = t->work;
             th::run(work);
         }
+#endif
     }
 
   private:
@@ -90,8 +118,10 @@ class task_queue {
 };
 
 // ---- schedule() -----------------------------------------------------------
-struct schedule_sender {
-    task_queue* queue;
+// Onto any queue with push(task*).
+template <class Queue>
+struct basic_schedule_sender {
+    Queue* queue;
 
     template <class Env>
     static consteval auto get_completion_signatures() {
@@ -105,9 +135,9 @@ struct schedule_sender {
     template <class R>
     struct op : task {
         [[no_unique_address]] receiver_member_t<R, op> rcvr;
-        task_queue* queue;
+        Queue* queue;
 
-        op(R r, task_queue* q) noexcept : rcvr(std::move(r)), queue(q) {}
+        op(R r, Queue* q) noexcept : rcvr(std::move(r)), queue(q) {}
         op(op&&) = delete;
 
         // Run from the queue: complete, then settle what the completion hands
@@ -138,6 +168,7 @@ struct schedule_sender {
         return op<R>(std::move(rcvr), queue);
     }
 };
+using schedule_sender = basic_schedule_sender<task_queue>;
 
 // A scheduler: something to schedule() on, and a queue that something
 // drains.
@@ -157,7 +188,7 @@ TH_INLINE auto schedule(Sch&& sch) noexcept {
 class run_loop {
   public:
     queue_scheduler get_scheduler() noexcept { return {&queue_}; }
-    void            run() noexcept { queue_.drain(); }
+    void            run() noexcept { queue_.drain(&queue_); }
     void            finish() noexcept { queue_.finish(); }
 
   private:
@@ -170,7 +201,7 @@ class thread_pool {
     explicit thread_pool(std::size_t n) {
         threads_.reserve(n);
         for (std::size_t i = 0; i < n; ++i) {
-            threads_.emplace_back([this] { queue_.drain(); });
+            threads_.emplace_back([this] { queue_.drain(&queue_); });
         }
     }
     thread_pool(thread_pool&&) = delete;
@@ -185,6 +216,95 @@ class thread_pool {
   private:
     task_queue               queue_;
     std::vector<std::thread> threads_;
+};
+
+// ---- A serializing executor ------------------------------------------------
+// Runs its tasks one at a time, in order, on another scheduler's threads (as
+// Asio's strand does). It is an execution resource of its own: its drain task
+// owns a driver with the executor's own token. That's needed whatever
+// affinity asks: on the pool's driver, a fork's deferred continuation would
+// run after the executor had released its serialization. A drain runs at
+// most `batch` tasks, each with its deferred work, and then gives the
+// thread back.
+class serial_executor {
+  public:
+    explicit serial_executor(queue_scheduler under, int batch = 16) noexcept
+        : under_(under), batch_(batch) {
+        drain_.work = erased_handle(&drain, static_cast<void*>(this));
+    }
+    serial_executor(serial_executor&&) = delete;
+
+    struct scheduler {
+        serial_executor* ex;
+        basic_schedule_sender<serial_executor> schedule() const noexcept { return {ex}; }
+        friend bool operator==(scheduler, scheduler) = default;
+    };
+    scheduler get_scheduler() noexcept { return {this}; }
+
+    void push(task* t) noexcept {
+        bool start;
+        {
+            std::lock_guard lock(mutex_);
+            t->next = nullptr;
+            *tail_  = t;
+            tail_   = &t->next;
+            start   = !active_;
+            active_ = true;
+        }
+        if (start) {
+            under_.queue->push(&drain_);
+        }
+    }
+
+  private:
+    task* pop() noexcept {
+        std::lock_guard lock(mutex_);
+        task*           t = head_;
+        if (t != nullptr) {
+            head_ = t->next;
+            if (head_ == nullptr) {
+                tail_ = &head_;
+            }
+        } else {
+            active_ = false;
+        }
+        return t;
+    }
+
+    static erased_handle drain(TH_ERASED_PARAMS(p)) noexcept {
+        auto& self = *static_cast<serial_executor*>(p);
+        {
+#ifdef SLICE_RESOURCE_PROBE
+            resource_scope scope(&self);
+#endif
+#if TH_MODE == TH_DEFER
+            trampoline driver(&self);
+#endif
+            for (int i = 0; i < self.batch_; ++i) {
+                task* t = self.pop();
+                if (t == nullptr) {
+                    return {}; // inactive: the next push starts a drain
+                }
+                erased_handle work = t->work;
+#if TH_MODE == TH_DEFER
+                driver.run(work); // the task and everything it deferred
+#else
+                th::run(work);
+#endif
+            }
+        }
+        // Still active: give the thread back and carry on later.
+        self.under_.queue->push(&self.drain_);
+        return {};
+    }
+
+    queue_scheduler under_;
+    int             batch_;
+    task            drain_;
+    std::mutex      mutex_;
+    task*           head_   = nullptr;
+    task**          tail_   = &head_;
+    bool            active_ = false;
 };
 
 // ---- continues_on ---------------------------------------------------------
@@ -203,7 +323,18 @@ template <class Tag, class... As>
 inline constexpr bool nothrow_decay_copy<Tag(As...)> =
     nothrow_payload<Tag(std::decay_t<As>...), As...>;
 
-template <class Child, class Sch, class R>
+#ifdef SLICE_COUNT
+// affine's fast paths and reschedules, for the checks.
+inline std::atomic<long> g_affine_fast{0}, g_affine_hops{0};
+#endif
+
+// Affine (affine below): the same, but in DEFER the hop is skipped where the
+// child completes on the resource the operation started on. The start
+// records its driver's token; the child's completion compares it with its
+// own driver's. Equal: deliver now. Different, or either unknown: hop. The
+// hop's completion delivers unconditionally. Elsewhere there is no token, and
+// affine always hops, as C++26's does.
+template <class Child, class Sch, class R, bool Affine = false>
 struct continues_on_op {
     using env_t                    = env_of_t<R>;
     using child_list               = as_list_t<completions_of_t<Child, env_t>>;
@@ -236,11 +367,23 @@ struct continues_on_op {
             return th::get_env(self.rcvr);
         }
 
-        // Remember which completion arrived, then hop.
+        // Remember which completion arrived, then hop (affine: perhaps).
         template <class Sig>
         TH_INLINE static auto resume(continues_on_op& self) noexcept {
             self.which = int(index_in<Sig, child_list>);
-            return start_later(self.hop);
+#if TH_MODE == TH_DEFER
+            if constexpr (Affine) {
+                return deferring_handle<check_step>(&self.check_);
+            } else
+#endif
+            {
+#ifdef SLICE_COUNT
+                if constexpr (Affine) {
+                    g_affine_hops.fetch_add(1, std::memory_order_relaxed);
+                }
+#endif
+                return start_later(self.hop);
+            }
         }
     };
 
@@ -279,6 +422,40 @@ struct continues_on_op {
         }
     };
 
+#if TH_MODE == TH_DEFER
+    // affine's two steps that read the driver's token.
+    struct start_step {
+        continues_on_op* op;
+        TH_INLINE auto   defer(deferrer& d) noexcept {
+            op->token = d.context();
+            return th::start(op->child);
+        }
+    };
+    struct check_step {
+        continues_on_op* op;
+        TH_INLINE auto   defer(deferrer& d) noexcept {
+            const void* here = d.context();
+            return either(
+                op->token != nullptr && op->token == here,
+                [this] {
+    #ifdef SLICE_COUNT
+                    g_affine_fast.fetch_add(1, std::memory_order_relaxed);
+    #endif
+                    return op->deliver();
+                },
+                [this] {
+    #ifdef SLICE_COUNT
+                    g_affine_hops.fetch_add(1, std::memory_order_relaxed);
+    #endif
+                    return start_later(op->hop);
+                });
+        }
+    };
+    const void* token = nullptr;
+    start_step  start_{this};
+    check_step  check_{this};
+#endif
+
     [[no_unique_address]] receiver_member_t<R, continues_on_op> rcvr;
     int                                    which = -1;
     storage_for_t<child_list>              staged; // only for signatures that decay
@@ -291,7 +468,16 @@ struct continues_on_op {
           hop(th::connect(th::schedule(sch), hop_rcvr(this))) {}
     continues_on_op(continues_on_op&&) = delete;
 
-    TH_INLINE auto start() & noexcept { return th::start(child); }
+    TH_INLINE auto start() & noexcept {
+#if TH_MODE == TH_DEFER
+        if constexpr (Affine) {
+            return deferring_handle<start_step>(&start_);
+        } else
+#endif
+        {
+            return th::start(child);
+        }
+    }
 
     TH_INLINE auto deliver() noexcept {
         return by_index<n>(which, [this]<std::size_t I>() {
@@ -331,7 +517,7 @@ using hop_extra_sigs = to_sigs_t<
                  set_stopped_t,
                  completions_of_t<decltype(th::schedule(std::declval<Sch>())), Env>>())>;
 
-template <class Child, class Sch>
+template <class Child, class Sch, bool Affine = false>
 struct continues_on_sender {
     Child child;
     Sch   sch;
@@ -350,13 +536,19 @@ struct continues_on_sender {
     }
 
     template <class R>
-    continues_on_op<Child, Sch, R> connect(R rcvr) && {
+    continues_on_op<Child, Sch, R, Affine> connect(R rcvr) && {
         return {std::move(child), sch, std::move(rcvr)};
     }
 };
 template <class Child, class Sch>
 continues_on_sender<std::decay_t<Child>, std::decay_t<Sch>> continues_on(Child&& c,
                                                                          Sch&&   sch) {
+    return {std::forward<Child>(c), std::forward<Sch>(sch)};
+}
+// Completes as the child does, on the resource it started on, which must be
+// sch's: [exec.affine]. The token check is DEFER's.
+template <class Child, class Sch>
+continues_on_sender<std::decay_t<Child>, std::decay_t<Sch>, true> affine(Child&& c, Sch&& sch) {
     return {std::forward<Child>(c), std::forward<Sch>(sch)};
 }
 

@@ -310,11 +310,17 @@ class deferrer {
     TH_INLINE void splice_back(deferral_list& l) noexcept { list_.splice_back(l); }
     TH_INLINE void splice_front(deferral_list& l) noexcept { list_.splice_front(l); }
 
+    // The execution resource the driver runs: an opaque token, or null for
+    // unknown. Equal tokens mean the same resource; a finer token only costs
+    // reschedules, a coarser one would be unsound.
+    TH_INLINE const void* context() const noexcept { return context_; }
+
   protected:
-    constexpr deferrer() noexcept = default;
-    ~deferrer()                    = default;
+    constexpr explicit deferrer(const void* context = nullptr) noexcept : context_(context) {}
+    ~deferrer() = default;
 
     deferral_list list_;
+    const void*   context_;
 };
 
 template <class H>
@@ -325,7 +331,9 @@ TH_INLINE erased_handle settle(H h, deferrer& d) noexcept;
 // a deferrer& can add to the list but can't run a driver.
 class trampoline : deferrer {
   public:
-    constexpr trampoline() noexcept = default;
+    // context: the token of the resource this driver runs, or null.
+    constexpr explicit trampoline(const void* context = nullptr) noexcept
+        : deferrer(context) {}
 
     template <class H>
     TH_INLINE void run(H h) noexcept {
@@ -577,6 +585,16 @@ class operation_handle<R, Op> {
         requires requires(O& op) { RR::env_for(op); }
     {
         return RR::env_for(*op_);
+    }
+
+    // A coroutine's completion straight to an awaiting coroutine (coro.hpp's
+    // S2): R::transfer_for(op, record) gives the coroutine to transfer to,
+    // where R offers it.
+    template <class Rec>
+    TH_INLINE auto transfer_to(Rec* rec) const noexcept
+        requires requires(Op& op) { R::transfer_for(op, rec); }
+    {
+        return R::transfer_for(*op_, rec);
     }
 
     // P3986R1's inlinable_receiver: a child needn't store R when R can be
@@ -965,6 +983,12 @@ TH_INLINE void run(H h) noexcept {
     trampoline t;
     t.run(h);
 }
+// The same, for a driver that runs a known resource.
+template <class H>
+TH_INLINE void run_in(const void* context, H h) noexcept {
+    trampoline t(context);
+    t.run(h);
+}
 #else
 // The driver: whoever is at the bottom of the machine stack.
 template <class H>
@@ -973,6 +997,10 @@ TH_INLINE void run(H h) noexcept {
     while (e) {
         e = e();
     }
+}
+template <class H>
+TH_INLINE void run_in(const void*, H h) noexcept {
+    run(h);
 }
 #endif
 

@@ -319,6 +319,52 @@ foreach(mode 0 3 4 4t)
     endforeach()
 endforeach()
 
+# Coroutines under the deferral protocol (DEFER only): the base protocol,
+# +S1, +S1+S2, and +S1+S2 with tail calls. GCC compiles symmetric transfer as a
+# tail call only when optimizing, and not under ASan, so with S1 the 1,000,000
+# round trips would overflow the stack in the debug presets: those cap N.
+foreach(variant base s1 s12 s12t)
+    set(target async_prototypes.slice.checks_coro.${variant})
+    add_executable(${target})
+    target_sources(${target} PRIVATE checks_coro.cpp)
+    target_compile_definitions(${target} PRIVATE TH_MODE=4)
+    if(variant STREQUAL "s1")
+        target_compile_definitions(${target} PRIVATE CORO_S1=1)
+    elseif(variant STREQUAL "s12")
+        target_compile_definitions(${target} PRIVATE CORO_S1=1 CORO_S2=1)
+    elseif(variant STREQUAL "s12t")
+        target_compile_definitions(${target} PRIVATE CORO_S1=1 CORO_S2=1 TH_TAIL=1)
+    endif()
+    target_link_libraries(${target} PRIVATE async_prototypes.stdexec.5afe072)
+    if(variant STREQUAL "base" OR NOT CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        set(cap 1000000)
+    else()
+        set(cap 1000)
+    endif()
+    add_test(NAME slice.checks_coro.${variant} COMMAND ${target} ${cap})
+    set_tests_properties(
+        slice.checks_coro.${variant}
+        PROPERTIES ENVIRONMENT "ASAN_OPTIONS=detect_stack_use_after_return=0"
+    )
+endforeach()
+add_executable(async_prototypes.slice.bench_coro)
+target_sources(async_prototypes.slice.bench_coro PRIVATE bench_coro.cpp)
+target_compile_definitions(async_prototypes.slice.bench_coro PRIVATE TH_MODE=4 CORO_S1=1 CORO_S2=1)
+target_link_libraries(async_prototypes.slice.bench_coro PRIVATE async_prototypes.stdexec.5afe072)
+add_test(NAME slice.bench_coro COMMAND async_prototypes.slice.bench_coro 1000)
+
+# A serializing executor over a two-worker pool, and affine. Also run under
+# ThreadSanitizer by hand (see the README).
+foreach(mode 0 3 4 4t)
+    set(target async_prototypes.slice.checks_affine.${mode})
+    add_executable(${target})
+    target_sources(${target} PRIVATE checks_affine.cpp)
+    slice_mode_definitions(${target} ${mode})
+    target_compile_definitions(${target} PRIVATE SLICE_COUNT SLICE_RESOURCE_PROBE)
+    target_link_libraries(${target} PRIVATE async_prototypes.stdexec.5afe072)
+    add_test(NAME slice.checks_affine.${mode} COMMAND ${target})
+endforeach()
+
 # The slice is built as C++26, whatever the preset says: its constant-evaluation
 # checks need placement new (P2747) and casts from void* (P2738) in constant
 # expressions.
