@@ -126,7 +126,9 @@
 // working: x86-64, i386 and AArch64. The stack is bounded either way; the
 // tail call only saves the trip back to the loop.
 #if TH_MODE == TH_DEFER && defined(TH_TAIL) && TH_TAIL
-    #if defined(__x86_64__) || defined(__i386__) || defined(__aarch64__)
+    // (A CUDA device compile sees the host's macros too: not there.)
+    #if (defined(__x86_64__) || defined(__i386__) || defined(__aarch64__)) && \
+        !defined(__NVPTX__) && !defined(__CUDA_ARCH__)
         #if defined(__clang__)
             #define TH_MUSTTAIL [[clang::musttail]]
         #elif defined(__GNUC__) && __GNUC__ >= 15
