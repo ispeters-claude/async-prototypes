@@ -53,18 +53,20 @@ struct slow5_op : task {
         }
         return later<Sig>(rcvr);
     }
-    static erased_handle execute(void* p) noexcept {
+    static erased_handle execute(TH_ERASED_PARAMS(p)) noexcept {
         auto& o = *static_cast<slow5_op*>(p);
         ++o.self->ran;
         if (get_stop_token(th::get_env(o.rcvr)).stop_requested()) {
             ++o.self->stops_seen;
-            return settle(o.template finish<set_stopped_t()>());
+            erased_handle e = TH_SETTLE(o.template finish<set_stopped_t()>());
+            TH_CONTINUE(e);
         }
-        auto it = o.self->data.find(*o.key);
-        return settle(either(
+        auto          it = o.self->data.find(*o.key);
+        erased_handle e  = TH_SETTLE(either(
             it != o.self->data.end(),
             [&] { return o.template finish<set_value_t(str)>(it->second); },
             [&] { return o.template finish<set_error_t(not_found)>(not_found{}); }));
+        TH_CONTINUE(e);
     }
     // It always waits, so it always pushes itself.
     TH_INLINE static auto

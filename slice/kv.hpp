@@ -449,7 +449,10 @@ struct mem_body {
                     });
             }
         }
-        static erased_handle execute(void* p) noexcept { return settle(static_cast<op*>(p)->now()); }
+        static erased_handle execute(TH_ERASED_PARAMS(p)) noexcept {
+            erased_handle e = TH_SETTLE(static_cast<op*>(p)->now());
+            TH_CONTINUE(e);
+        }
 
         // Inline, the leaf keeps nothing and runs here; deferred, it keeps
         // its place in the queue, so it pushes itself.

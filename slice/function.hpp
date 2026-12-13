@@ -85,12 +85,12 @@ struct fn_table_base {
     // The call can't go on (a frame couldn't be allocated): release what
     // the caller holds for it, and return its own caller's abandon. It's no
     // completion, so no signature declares it and no algorithm sees it.
-    erased_handle (*abandon)(void*) noexcept;
+    erased_handle::fn_t abandon;
 #endif
 };
 template <std::size_t N>
 struct fn_table : fn_table_base {
-    erased_handle (*resume[N])(void*) noexcept;
+    erased_handle::fn_t resume[N];
 #if SLICE_DEST == SLICE_DEST_CHAIN || SLICE_DEST == SLICE_DEST_ONCE
     void* (*destination[N])(void*) noexcept; // null for no payload
 #endif
@@ -696,11 +696,12 @@ struct fn_op : fn_record<Fn::n> {
         return static_cast<fn_op*>(static_cast<record_t*>(k));
     }
     template <class Sig>
-    static constexpr erased_handle resume(void* k) noexcept {
+    static constexpr erased_handle resume(TH_ERASED_PARAMS(k)) noexcept {
         SLICE_NOTE_STACK(out);
         fn_op* self = self_of(k);
         self->sp()->pop_to(self->mark); // release at completion
-        return settle(self->rcvr.template complete<Sig>());
+        erased_handle e = TH_SETTLE(self->rcvr.template complete<Sig>());
+        TH_CONTINUE(e);
     }
     template <class Sig>
     static constexpr void* dest(void* k) noexcept {
@@ -725,12 +726,16 @@ struct fn_op : fn_record<Fn::n> {
     static constexpr bool offered =
         !std::same_as<Sig, push_failure_sig> || allocator_reports<env_of_t<R>>
         || index_in<Sig, as_list_t<typename Fn::declared_t>> < size_of<as_list_t<typename Fn::declared_t>>;
-    static erased_handle not_offered(void*) noexcept { std::terminate(); }
+    static erased_handle not_offered(TH_ERASED_PARAMS(k)) noexcept {
+        (void)k;
+        std::terminate();
+    }
 #ifdef SLICE_PUSH_ABANDON
-    static erased_handle abandon(void* k) noexcept {
+    static erased_handle abandon(TH_ERASED_PARAMS(k)) noexcept {
         fn_op* self = self_of(k);
         self->sp()->pop_to(self->mark);
-        return self->rcvr.abandon();
+        erased_handle e = self->rcvr.abandon();
+        TH_CONTINUE(e);
     }
 #endif
     static constexpr fn_table<n> make_table() {

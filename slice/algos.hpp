@@ -1136,7 +1136,7 @@ struct record {
 };
 template <std::size_t N>
 struct boundary_table : table_base {
-    erased_handle (*resume[N])(void*) noexcept;
+    erased_handle::fn_t resume[N];
     void* (*destination[N])(void*) noexcept; // null for no payload
 };
 
@@ -1196,8 +1196,9 @@ struct boundary_base : record {
         return static_cast<boundary_base*>(static_cast<record*>(k));
     }
     template <class Sig>
-    constexpr static erased_handle resume(void* k) noexcept {
-        return settle(self_of(k)->rcvr.template complete<Sig>());
+    constexpr static erased_handle resume(TH_ERASED_PARAMS(k)) noexcept {
+        erased_handle e = TH_SETTLE(self_of(k)->rcvr.template complete<Sig>());
+        TH_CONTINUE(e);
     }
     template <class Sig>
     constexpr static void* dest(void* k) noexcept {

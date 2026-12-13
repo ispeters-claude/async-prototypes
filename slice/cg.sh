@@ -4,6 +4,7 @@
 #
 #   ./cg.sh [CXX [N]]          e.g. ./cg.sh g++ 1000
 #   CONFIGS="3:0 2:1:1" ./cg.sh  only these TH_MODE:SLICE_DEST[:TH_INLINE_RECEIVERS]
+#                                (TH_MODE 4t: DEFER with TH_TAIL=1)
 #   SCENARIOS="get_hit get_miss" ./cg.sh    only these
 #
 #   C26_ALLOC=1 ./cg.sh       the C++26 baselines allocate from the strand
@@ -31,13 +32,15 @@ totals() {  # Ir Bi from a Callgrind output file
 printf '%-8s %-7s %-4s %-26s %10s %6s\n' mode dest inl scenario Ir/call Bi/call
 first=1
 for c in $CONFIGS; do
-  m=${c%%:*}; d=${c#*:}; i=0
+  m=${c%%:*}; d=${c#*:}; i=0; tail=0
   case $d in *:*) i=${d#*:}; d=${d%%:*} ;; esac
-  mode=$(echo EAGER ERASED TYPED VARIANT | cut -d' ' -f$((m + 1)))
+  case $m in *t) m=${m%t}; tail=1 ;; esac
+  mode=$(echo EAGER ERASED TYPED VARIANT DEFER | cut -d' ' -f$((m + 1)))
+  [ $tail = 1 ] && mode=DEFER+T
   dest=$(echo CHAIN ONCE RECORD OUT | cut -d' ' -f$((d + 1)))
   # The callees in their own translation unit, without LTO.
   "$CXX" -std=${STD:-c++26} -O2 -DNDEBUG -static -DTH_MODE=$m -DSLICE_DEST=$d \
-    -DTH_INLINE_RECEIVERS=$i -DC26_ALLOC=${C26_ALLOC:-0} ${DEFS:-} -isystem "$STDEXEC" -I"$DIR" "$DIR/bench.cpp" "$DIR/stores.cpp" \
+    -DTH_INLINE_RECEIVERS=$i -DTH_TAIL=$tail -DC26_ALLOC=${C26_ALLOC:-0} ${DEFS:-} -isystem "$STDEXEC" -I"$DIR" "$DIR/bench.cpp" "$DIR/stores.cpp" \
     "$DIR/bench_c26.cpp" "$DIR/c26_stores.cpp" -o "$OUT/bench"
   for s in ${SCENARIOS:-$("$OUT/bench" list)}; do
     case $s in sync_*|c26_*|tk_*|fn_*|ctl_*) [ $first = 1 ] || continue ;; esac

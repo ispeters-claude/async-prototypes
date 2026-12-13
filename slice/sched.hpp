@@ -112,15 +112,17 @@ struct schedule_sender {
 
         // Run from the queue: complete, then settle what the completion hands
         // back, so that a typed chain runs inline here.
-        static erased_handle execute(void* p) noexcept {
+        static erased_handle execute(TH_ERASED_PARAMS(p)) noexcept {
             auto& self = *static_cast<op*>(p);
             if constexpr (unstoppable<stop_token_of_t<R>>) {
-                return settle(th::set_value(self.rcvr));
+                erased_handle e = TH_SETTLE(th::set_value(self.rcvr));
+                TH_CONTINUE(e);
             } else {
-                return settle(either(
+                erased_handle e = TH_SETTLE(either(
                     get_stop_token(th::get_env(self.rcvr)).stop_requested(),
                     [&] { return th::set_stopped(self.rcvr); },
                     [&] { return th::set_value(self.rcvr); }));
+                TH_CONTINUE(e);
             }
         }
 

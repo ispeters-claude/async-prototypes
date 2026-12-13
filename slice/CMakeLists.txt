@@ -7,17 +7,26 @@
 async_prototypes_stdexec(5afe072)
 
 # The checks in every configuration: TH_MODE (EAGER 0, ERASED 1, TYPED 2,
-# VARIANT 3) by SLICE_DEST (CHAIN 0, ONCE 1, RECORD 2, OUT 3) by
-# TH_INLINE_RECEIVERS (0, 1).
-foreach(mode 0 1 2 3)
+# VARIANT 3, DEFER 4, and 4t: DEFER with guaranteed tail calls) by SLICE_DEST
+# (CHAIN 0, ONCE 1, RECORD 2, OUT 3) by TH_INLINE_RECEIVERS (0, 1).
+function(slice_mode_definitions target mode)
+    if(mode STREQUAL "4t")
+        target_compile_definitions(${target} PRIVATE TH_MODE=4 TH_TAIL=1)
+    else()
+        target_compile_definitions(${target} PRIVATE TH_MODE=${mode})
+    endif()
+endfunction()
+
+foreach(mode 0 1 2 3 4 4t)
     foreach(dest 0 1 2 3)
         foreach(inl 0 1)
             set(config ${mode}.${dest}.${inl})
             add_executable(async_prototypes.slice.checks.${config})
             target_sources(async_prototypes.slice.checks.${config} PRIVATE checks.cpp stores.cpp)
+            slice_mode_definitions(async_prototypes.slice.checks.${config} ${mode})
             target_compile_definitions(
                 async_prototypes.slice.checks.${config}
-                PRIVATE TH_MODE=${mode} SLICE_DEST=${dest} TH_INLINE_RECEIVERS=${inl} SLICE_COUNT
+                PRIVATE SLICE_DEST=${dest} TH_INLINE_RECEIVERS=${inl} SLICE_COUNT
             )
             target_link_libraries(
                 async_prototypes.slice.checks.${config}
@@ -225,14 +234,32 @@ foreach(inl 0 1)
     endforeach()
     target_sources(async_prototypes.slice.checks_extra.${inl} PRIVATE stores.cpp)
 endforeach()
+# The same beyond the spine in DEFER, with and without tail calls.
+foreach(mode 4 4t)
+    foreach(inl 0 1)
+        foreach(program adapt_bench checks_extra)
+            set(target async_prototypes.slice.${program}.${mode}.${inl})
+            add_executable(${target})
+            target_sources(${target} PRIVATE ${program}.cpp)
+            slice_mode_definitions(${target} ${mode})
+            target_compile_definitions(${target} PRIVATE TH_INLINE_RECEIVERS=${inl} SLICE_COUNT)
+            target_link_libraries(${target} PRIVATE async_prototypes.stdexec.5afe072)
+            add_test(NAME slice.${program}.${mode}.${inl} COMMAND ${target})
+        endforeach()
+        target_sources(
+            async_prototypes.slice.checks_extra.${mode}.${inl}
+            PRIVATE stores.cpp
+        )
+    endforeach()
+endforeach()
 
-# Small programs run inside static_assert, and again at run time, in EAGER and
-# VARIANT. Under UBSan, GCC 16 inserts null checks on function pointers that it
+# Small programs run inside static_assert, and again at run time, in EAGER,
+# VARIANT and DEFER. Under UBSan, GCC 16 inserts null checks on function pointers that it
 # then can't fold in a constant expression, so those three checks are off here.
-foreach(mode 0 3)
+foreach(mode 0 3 4 4t)
     add_executable(async_prototypes.slice.checks_constexpr.${mode})
     target_sources(async_prototypes.slice.checks_constexpr.${mode} PRIVATE checks_constexpr.cpp)
-    target_compile_definitions(async_prototypes.slice.checks_constexpr.${mode} PRIVATE TH_MODE=${mode})
+    slice_mode_definitions(async_prototypes.slice.checks_constexpr.${mode} ${mode})
     target_compile_options(
         async_prototypes.slice.checks_constexpr.${mode}
         PRIVATE
@@ -245,6 +272,33 @@ foreach(mode 0 3)
     add_test(
         NAME slice.checks_constexpr.${mode}
         COMMAND async_prototypes.slice.checks_constexpr.${mode}
+    )
+endforeach()
+
+# The deferral protocol's checks: gate cascades, loops and erased loops, with
+# machine-stack depth. The nested baselines (EAGER, VARIANT) stop at 1000
+# waiters; DEFER runs to 1,000,000.
+foreach(mode 0 3 4 4t)
+    add_executable(async_prototypes.slice.checks_defer.${mode})
+    target_sources(async_prototypes.slice.checks_defer.${mode} PRIVATE checks_defer.cpp)
+    slice_mode_definitions(async_prototypes.slice.checks_defer.${mode} ${mode})
+    target_link_libraries(
+        async_prototypes.slice.checks_defer.${mode}
+        PRIVATE async_prototypes.stdexec.5afe072
+    )
+    if(mode STREQUAL "0" OR mode STREQUAL "3")
+        set(cap 1000)
+    else()
+        set(cap 1000000)
+    endif()
+    add_test(
+        NAME slice.checks_defer.${mode}
+        COMMAND async_prototypes.slice.checks_defer.${mode} ${cap}
+    )
+    # Stack depth is meaningless on ASan's fake stack.
+    set_tests_properties(
+        slice.checks_defer.${mode}
+        PROPERTIES ENVIRONMENT "ASAN_OPTIONS=detect_stack_use_after_return=0"
     )
 endforeach()
 
