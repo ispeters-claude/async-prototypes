@@ -79,10 +79,40 @@ class task_queue {
         return t;
     }
 
+    work_item* try_pop() noexcept {
+        std::lock_guard lock(mutex_);
+        work_item* t = head_;
+        if (t != nullptr) {
+            head_ = t->next;
+            if (head_ == nullptr) {
+                tail_ = &head_;
+            }
+        }
+        return t;
+    }
+
     void finish() noexcept {
         std::lock_guard lock(mutex_);
         finishing_ = true;
         cv_.notify_all();
+    }
+
+    // Run the tasks queued now, and any they queue, without waiting for more
+    // (a run_loop's owner draining it in place).
+    void poll(const void* context = nullptr) noexcept {
+#if TH_MODE == TH_DEFER
+        trampoline driver(context);
+        while (work_item* t = try_pop()) {
+            erased_handle work = t->work;
+            driver.run(work);
+        }
+#else
+        (void)context;
+        while (work_item* t = try_pop()) {
+            erased_handle work = t->work;
+            th::run(work);
+        }
+#endif
     }
 
     // Run tasks until finish() has been called and none are left. A task's

@@ -1,0 +1,162 @@
+// C++26's two ways of bounding a gate cascade's stack, against DEFER's: a
+// serial_gate whose contended release (TH_GATE_RELEASE, see gate.hpp) is
+//   0: DEFER's seq_deferred, or a nested driver in the other modes;
+//   1: a hop through a scheduler (a task queue, drained here);
+//   2: a thread-local trampoline.
+// For n waiters queued behind a holder, it reports the machine stack's depth
+// and whether every waiter's child started before the previous holder's
+// parent completed (W before R), and checks that everything ran once.
+//
+//   checks_release N...
+#include "gate.hpp"
+#if TH_GATE_RELEASE != 1
+    #include "sched.hpp"
+#endif
+
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <memory>
+#include <vector>
+
+namespace {
+
+std::uintptr_t   g_top = 0, g_low = ~std::uintptr_t(0);
+std::vector<int> g_trace; // +id: a protected child started; -id: its parent completed
+
+[[gnu::noinline]] void touch() noexcept {
+    char c;
+    auto a = reinterpret_cast<std::uintptr_t>(&c);
+    if (a < g_low) {
+        g_low = a;
+    }
+}
+[[gnu::noinline]] void mark_top() noexcept {
+    char c;
+    g_top = reinterpret_cast<std::uintptr_t>(&c);
+    g_low = g_top;
+}
+long depth() noexcept { return long(g_top - g_low); }
+
+} // namespace
+
+namespace th {
+
+// Completes inline with set_value_t(), noting where the stack is.
+struct leaf {
+    int id = 0;
+
+    template <class Env>
+    static consteval auto get_completion_signatures() {
+        return completion_signatures<set_value_t()>();
+    }
+    template <class R>
+    struct op {
+        R   rcvr;
+        int id;
+        TH_INLINE auto start() & noexcept {
+            touch();
+            g_trace.push_back(id);
+            return later<set_value_t()>(rcvr);
+        }
+    };
+    template <class R>
+    op<R> connect(R r) && noexcept {
+        return {std::move(r), id};
+    }
+};
+
+// Completes with set_value_t() when the handle it leaves in *slot runs.
+struct manual {
+    erased_handle* slot;
+
+    template <class Env>
+    static consteval auto get_completion_signatures() {
+        return completion_signatures<set_value_t()>();
+    }
+    template <class R>
+    struct op {
+        R              rcvr;
+        erased_handle* slot;
+        TH_INLINE no_operation start() & noexcept {
+            *slot = erased_handle(rcvr.template complete<set_value_t()>());
+            return {};
+        }
+    };
+    template <class R>
+    op<R> connect(R r) && noexcept {
+        return {std::move(r), slot};
+    }
+};
+
+template <class S>
+struct task {
+    using sigs = completions_of_t<S, root_env_t<never_stop_token>>;
+    using op_t = connect_result_t<S, root_rcvr<sigs>>;
+
+    root_state<sigs> st;
+    slot<op_t>       op;
+
+    explicit task(S s) {
+        op.emplace_from([&] { return th::connect(std::move(s), root_rcvr<sigs>{&st}); });
+    }
+    task(task&&) = delete;
+    void start() noexcept { th::run(th::start(*op)); }
+    bool done() const noexcept { return st.which >= 0; }
+};
+
+} // namespace th
+
+using namespace th;
+
+static bool check_cascade(int n) {
+    serial_gate   g;
+    task_queue    q;
+    erased_handle finish;
+#if TH_GATE_RELEASE == 1
+    g.hop = &q;
+#endif
+    g_trace.clear();
+    mark_top();
+
+    auto parent = [](int i) { return [i] { g_trace.push_back(-i); }; };
+    using waiter_t = task<decltype(then(locked(g, leaf{1}), parent(1)))>;
+
+    task holder(then(locked(g, manual{&finish}), [] { g_trace.push_back(0); }));
+    holder.start();
+    std::vector<std::unique_ptr<waiter_t>> ws;
+    for (int i = 1; i <= n; ++i) {
+        ws.push_back(std::make_unique<waiter_t>(then(locked(g, leaf{i}), parent(i))));
+        ws.back()->start(); // queued
+    }
+    th::run(finish);
+    q.poll(&q);
+
+    std::vector<long> w(n + 1, -1), r(n + 1, -1);
+    for (long i = 0; i < long(g_trace.size()); ++i) {
+        if (g_trace[i] > 0) {
+            w[g_trace[i]] = i;
+        } else if (g_trace[i] < 0) {
+            r[-g_trace[i]] = i;
+        }
+    }
+    bool ok = holder.done() && g.idle() && long(g_trace.size()) == 2L * n + 1;
+    bool w_before_r = true;
+    for (int i = 1; i <= n; ++i) {
+        ok = ok && ws[i - 1]->done() && w[i] >= 0 && r[i] > w[i];
+        if (i < n) {
+            w_before_r = w_before_r && w[i + 1] < r[i];
+        }
+    }
+    std::printf("release %d: %7d waiters, stack %8ld B, W before R: %-3s %s\n", TH_GATE_RELEASE,
+                n, depth(), w_before_r ? "yes" : "no", ok ? "ok" : "FAIL");
+    return ok;
+}
+
+int main(int argc, char** argv) {
+    bool ok = true;
+    for (int i = 1; i < argc; ++i) {
+        ok = check_cascade(std::atoi(argv[i])) && ok;
+    }
+    return ok ? 0 : 1;
+}

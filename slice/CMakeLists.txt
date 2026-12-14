@@ -337,6 +337,30 @@ foreach(mode 0 3 4 4t)
     set_tests_properties(slice.checks_leftover.${mode} PROPERTIES TIMEOUT 60)
 endforeach()
 
+# C++26's ways of bounding a gate cascade's stack (a scheduler hop, a
+# thread-local trampoline) against DEFER's, by TH_GATE_RELEASE: stack depth
+# and order by N. The nested release (0 outside DEFER) stops at 1000.
+foreach(mode 3 4)
+    foreach(release 0 1 2)
+        set(target async_prototypes.slice.checks_release.${mode}.${release})
+        add_executable(${target})
+        target_sources(${target} PRIVATE checks_release.cpp)
+        slice_mode_definitions(${target} ${mode})
+        target_compile_definitions(${target} PRIVATE TH_GATE_RELEASE=${release})
+        target_link_libraries(${target} PRIVATE async_prototypes.stdexec.5afe072)
+        if(mode STREQUAL "3" AND release STREQUAL "0")
+            set(ns 1 1000)
+        else()
+            set(ns 1 1000 1000000)
+        endif()
+        add_test(NAME slice.checks_release.${mode}.${release} COMMAND ${target} ${ns})
+        set_tests_properties(
+            slice.checks_release.${mode}.${release}
+            PROPERTIES ENVIRONMENT "ASAN_OPTIONS=detect_stack_use_after_return=0"
+        )
+    endforeach()
+endforeach()
+
 # The deferral protocol's measured scenarios (cg_defer.sh), as a short run.
 foreach(mode 0 3 4 4t)
     add_executable(async_prototypes.slice.bench_defer.${mode})

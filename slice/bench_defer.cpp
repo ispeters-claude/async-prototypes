@@ -12,7 +12,8 @@
 //                locked operation, uncontended
 //   gate_handoff the holder's child completes with one waiter queued: the
 //                release admits the waiter, whose child completes inline, and
-//                completes the holder's parent
+//                completes the holder's parent; with TH_GATE_RELEASE=1, draining
+//                the queue the release hops through is measured too
 //
 //   rw_read_alone, rw_write_alone
 //                acquire and release an rw_gate nobody else holds, as a reader
@@ -215,12 +216,23 @@ int main(int argc, char** argv) {
         }
     } else if (!std::strcmp(s, "gate_handoff")) {
         serial_gate g;
+#if TH_GATE_RELEASE == 1
+        task_queue q; // the scheduler the release hops through, drained here
+        g.hop = &q;
+#endif
         for (long i = 0; i < n; ++i) {
             task holder(locked(g, manual_leaf{}));
             holder.start();
             task waiter(locked(g, inline_leaf{}));
             waiter.start(); // queued
+#if TH_GATE_RELEASE == 1
+            auto f = [&q] {
+                th::run(g_pending);
+                q.poll(&q);
+            };
+#else
             auto f = [] { th::run(g_pending); };
+#endif
             measured(f);
             g_sink += holder.st.which + waiter.st.which;
         }

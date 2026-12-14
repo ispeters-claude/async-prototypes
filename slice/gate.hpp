@@ -17,8 +17,24 @@
 //
 // No thread-local state, no allocation, and nothing on the gate beyond its
 // queue and a lock.
+//
+// TH_GATE_RELEASE, for measuring C++26's two ways of bounding the stack
+// against DEFER's (any mode; the default is 0):
+//   0: as above.
+//   1: a scheduler hop: the release queues W on the gate's task queue
+//      (g.hop), as a serial_gate given a scheduler would, and R runs now.
+//      Whoever drains the queue runs W.
+//   2: a thread-local trampoline: the release runs W on this thread's
+//      trampoline, queued behind its work if one is running, or in a new one
+//      that then runs what W's chain queues; then R.
 #pragma once
 #include "algos.hpp"
+#ifndef TH_GATE_RELEASE
+    #define TH_GATE_RELEASE 0
+#endif
+#if TH_GATE_RELEASE == 1
+    #include "sched.hpp"
+#endif
 
 #include <atomic>
 
@@ -29,13 +45,59 @@ class serial_gate {
     // next: the queue's link; then: the admission, starting the protected
     // child. In DEFER a waiter is a deferral, so that once it's out of the
     // queue its release can defer it as it is.
-#if TH_MODE == TH_DEFER
+#if TH_MODE == TH_DEFER && TH_GATE_RELEASE == 0
     using waiter = deferral;
 #else
     struct waiter {
         waiter*       next = nullptr;
         erased_handle then;
+    #if TH_GATE_RELEASE == 1
+        work_item hop; // W, queued
+    #endif
     };
+#endif
+
+#if TH_GATE_RELEASE == 1
+    task_queue* hop = nullptr; // where releases queue W
+
+    TH_RUNTIME_INLINE void admit(waiter* w) noexcept {
+        w->hop.work = w->then;
+        hop->push(&w->hop);
+    }
+#elif TH_GATE_RELEASE == 2
+    // This thread's trampoline: the waiters it has yet to admit, and whether
+    // one is running.
+    static inline thread_local waiter*  tls_head_   = nullptr;
+    static inline thread_local waiter** tls_tail_   = &tls_head_;
+    static inline thread_local bool     tls_active_ = false;
+
+    static void admit(waiter* w) noexcept {
+        struct {
+            waiter*&  head;
+            waiter**& tail;
+            bool&     active;
+        } t{tls_head_, tls_tail_, tls_active_};
+        if (t.active) {
+            w->next = nullptr;
+            *t.tail = w;
+            t.tail  = &w->next;
+            return;
+        }
+        t.active = true;
+        for (;;) {
+            erased_handle e = w->then; // running it may end w's lifetime
+            th::run(e);
+            w = t.head;
+            if (w == nullptr) {
+                break;
+            }
+            t.head = w->next;
+            if (t.head == nullptr) {
+                t.tail = &t.head;
+            }
+        }
+        t.active = false;
+    }
 #endif
 
     serial_gate() noexcept = default;
@@ -124,7 +186,7 @@ struct locked_op {
     serial_gate*                                         gate;
     [[no_unique_address]] receiver_member_t<R, locked_op> rcvr;
     connect_result_t<Child, rcvr_t>                      child;
-#if TH_MODE == TH_DEFER
+#if TH_MODE == TH_DEFER && TH_GATE_RELEASE == 0
     // Our place in the gate's queue, until we hold the gate (the driver pops
     // it before running it, if we waited); then, if we release the gate to a
     // waiter, the release's storage. The two are never live at once, so the
@@ -143,7 +205,7 @@ struct locked_op {
     locked_op(locked_op&&) = delete;
 
     TH_INLINE auto start() & noexcept {
-#if TH_MODE == TH_DEFER
+#if TH_MODE == TH_DEFER && TH_GATE_RELEASE == 0
         std::construct_at(&waiting);
 #endif
         waiting.then = operation_handle<connect_result_t<Child, rcvr_t>>(&child);
@@ -158,7 +220,12 @@ struct locked_op {
     template <class Sig>
     TH_INLINE auto release() noexcept {
         serial_gate::waiter* w = gate->release();
-#if TH_MODE == TH_DEFER
+#if TH_GATE_RELEASE != 0
+        if (w != nullptr) {
+            gate->admit(w); // queued on the scheduler, or on this thread's trampoline
+        }
+        return later<Sig>(rcvr);
+#elif TH_MODE == TH_DEFER
         return either(
             w == nullptr,
             [this] { return later<Sig>(rcvr); },

@@ -5,6 +5,8 @@
 #
 #   ./cg_defer.sh [CXX [N]]
 #   CONFIGS="0 3 4 4t" SCENARIOS="rt4 gate_alone gate_handoff stop_tree any_stop" ./cg_defer.sh g++
+#   LINK= DEFS=-DTH_GATE_RELEASE=1 ./cg_defer.sh g++   (dynamic: a static
+#                                   libstdc++ calls a null pthread_cond_signal)
 set -eu
 CXX=${1:-g++}
 N=${2:-1000}
@@ -25,7 +27,7 @@ for c in $CONFIGS; do
   [ "$c" != "$m" ] && tail=1
   mode=$(echo EAGER ERASED TYPED VARIANT DEFER | cut -d' ' -f$((m + 1)))
   [ $tail = 1 ] && mode=DEFER+T
-  "$CXX" -std=${STD:-c++26} -O2 -DNDEBUG -static -DTH_MODE=$m -DTH_TAIL=$tail ${DEFS:-} \
+  "$CXX" -std=${STD:-c++26} -O2 -DNDEBUG ${LINK--static} -DTH_MODE=$m -DTH_TAIL=$tail ${DEFS:-} \
     -isystem "$STDEXEC" -I"$DIR" "$DIR/bench_defer.cpp" -o "$OUT/bench"
   for s in ${SCENARIOS:-rt4 gate_alone gate_handoff}; do
     for k in 1 3; do
