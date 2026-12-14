@@ -230,7 +230,9 @@ class operation_handle<> {
     constexpr operation_handle(fn_t fn, void* data) noexcept : fn_(fn), data_(data) {}
 
     constexpr explicit operator bool() const noexcept { return fn_ != nullptr; }
-#if TH_MODE == TH_DEFER
+#if TH_MODE == TH_DEFER && defined(TH_RETURNED)
+    constexpr operation_handle operator()(deferrer& d) const noexcept; // see accumulator
+#elif TH_MODE == TH_DEFER
     constexpr operation_handle operator()(deferrer& d) const noexcept { return fn_(data_, d); }
 #else
     constexpr operation_handle operator()() const noexcept { return fn_(data_); }
@@ -430,15 +432,32 @@ class deferral_list {
 //          frame on a shared LIFO allocator), so it isn't idle behind
 //          unrelated work
 //   back:  fairness, and yields
+//
+// TH_RETURNED: the returned form of the store (Ganz, Friedman and Wand's §4,
+// each step returning its new threads to the trampoline), for measuring
+// against this one. An erased call gives its callee a fresh accumulator, in
+// the caller's frame as a large return value would be, and splices what the
+// callee left there into the driver's list once it returns: its front list
+// before ours, its back list after. The list is then two lists, front and
+// back, so that splicing keeps placement exact. The callee can't see the
+// driver's context token (nothing is passed down), so an accumulator's is
+// null.
 class deferrer {
   public:
     deferrer(const deferrer&)            = delete;
     deferrer& operator=(const deferrer&) = delete;
 
+#ifdef TH_RETURNED
+    TH_INLINE void push_back(deferral& n) noexcept { back_.push_back(n); }
+    TH_INLINE void push_front(deferral& n) noexcept { front_.push_front(n); }
+    TH_INLINE void splice_back(deferral_list& l) noexcept { back_.splice_back(l); }
+    TH_INLINE void splice_front(deferral_list& l) noexcept { front_.splice_front(l); }
+#else
     TH_INLINE void push_back(deferral& n) noexcept { list_.push_back(n); }
     TH_INLINE void push_front(deferral& n) noexcept { list_.push_front(n); }
     TH_INLINE void splice_back(deferral_list& l) noexcept { list_.splice_back(l); }
     TH_INLINE void splice_front(deferral_list& l) noexcept { list_.splice_front(l); }
+#endif
 
     // The execution resource the driver runs: an opaque token, or null for
     // unknown. Equal tokens mean the same resource; a finer token only costs
@@ -449,9 +468,41 @@ class deferrer {
     constexpr explicit deferrer(const void* context = nullptr) noexcept : context_(context) {}
     ~deferrer() = default;
 
+#ifdef TH_RETURNED
+    TH_INLINE deferral* pop_front() noexcept {
+        deferral* n = front_.pop_front();
+        return n != nullptr ? n : back_.pop_front();
+    }
+    // Take what a callee returned: its front before ours, its back after.
+    TH_INLINE void absorb(deferrer& o) noexcept {
+        front_.splice_front(o.front_);
+        back_.splice_back(o.back_);
+    }
+    friend class operation_handle<>;
+
+    deferral_list front_, back_;
+#else
+    TH_INLINE deferral* pop_front() noexcept { return list_.pop_front(); }
+
     deferral_list list_;
-    const void*   context_;
+#endif
+    const void* context_;
 };
+
+#ifdef TH_RETURNED
+// What a callee returns its deferrals in.
+class accumulator : public deferrer {
+  public:
+    constexpr accumulator() noexcept : deferrer(nullptr) {}
+};
+
+constexpr erased_handle erased_handle::operator()(deferrer& d) const noexcept {
+    accumulator   acc;
+    erased_handle next = fn_(data_, acc);
+    d.absorb(acc);
+    return next;
+}
+#endif
 
 template <class H>
 TH_INLINE erased_handle settle(H h, deferrer& d) noexcept;
@@ -474,7 +525,7 @@ class trampoline : deferrer {
                 TH_COUNT_STEP();
                 e = e(d);
             }
-            deferral* n = list_.pop_front();
+            deferral* n = pop_front();
             if (n == nullptr) {
                 return;
             }

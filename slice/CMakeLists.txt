@@ -340,6 +340,29 @@ foreach(mode 0 3 4 4t)
     set_tests_properties(slice.checks_leftover.${mode} PROPERTIES TIMEOUT 60)
 endforeach()
 
+# The returned form of the store (TH_RETURNED): DEFER's protocol, gate,
+# reader-writer and leftover checks, with deferrals returned from each
+# erased call instead of passed down.
+foreach(program checks_defer checks_rw checks_leftover)
+    set(target async_prototypes.slice.${program}.returned)
+    add_executable(${target})
+    target_sources(${target} PRIVATE ${program}.cpp)
+    slice_mode_definitions(${target} 4)
+    target_compile_definitions(${target} PRIVATE TH_RETURNED TH_CHECK_NODES)
+    target_link_libraries(${target} PRIVATE async_prototypes.stdexec.5afe072)
+    if(program STREQUAL "checks_leftover")
+        add_test(NAME slice.${program}.returned COMMAND ${target})
+    elseif(program STREQUAL "checks_rw")
+        add_test(NAME slice.${program}.returned COMMAND ${target} 1000000 50)
+    else()
+        add_test(NAME slice.${program}.returned COMMAND ${target} 1000000)
+    endif()
+    set_tests_properties(
+        slice.${program}.returned
+        PROPERTIES ENVIRONMENT "ASAN_OPTIONS=detect_stack_use_after_return=0"
+    )
+endforeach()
+
 # Other ways of bounding a gate cascade's stack against DEFER's, by
 # TH_GATE_RELEASE: C++26's (a scheduler hop, a thread-local trampoline), an
 # ambient store with the deferrer's verbs, and (DEFER) competitive

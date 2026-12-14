@@ -62,7 +62,7 @@ Stack depth under ASan needs `ASAN_OPTIONS=detect_stack_use_after_return=0`.
 `TH_CHECK_NODES` (on for the leftover, gate, reader-writer, stop and coroutine checks) aborts if an
 operation that owns deferral nodes is destroyed while one of them is queued. `TH_COUNT_LIST` counts
 the deferral list's high-water mark and the steps drivers run (`checks_release` reports them), and
-`TH_GATE_W_BACK` puts a release's W at the back of the list instead of the front. `TH_GATE_RELEASE` (`checks_release`) swaps the contended release for a scheduler hop (1), a thread-local trampoline (2), an ambient store with the deferrer's verbs (3), or (DEFER) competitive succession, where the heir re-contends later and R runs now (4).
+`TH_GATE_W_BACK` puts a release's W at the back of the list instead of the front. `TH_GATE_RELEASE` (`checks_release`) swaps the contended release for a scheduler hop (1), a thread-local trampoline (2), an ambient store with the deferrer's verbs (3), or (DEFER) competitive succession, where the heir re-contends later and R runs now (4). `TH_RETURNED` (DEFER) builds the returned form of the store: each erased call gets a fresh accumulator and its deferrals are spliced into the driver's list after it returns, as if returned with the next handle.
 By hand, under ThreadSanitizer:
 
 ```sh
