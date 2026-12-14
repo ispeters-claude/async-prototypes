@@ -792,6 +792,7 @@ struct when_all_op {
     constexpr when_all_op(std::tuple<Ss...>&& ss, R r)
         : rcvr(std::move(r)), parts(std::move(ss), this) {}
     when_all_op(when_all_op&&) = delete;
+    TH_CHECKS_NODES(when_all_op)
 
     template <std::size_t I>
     part_t<I>& part() noexcept {
@@ -1154,6 +1155,7 @@ struct when_any_op {
 
     when_any_op(std::tuple<Ss...>&& ss, R r) : rcvr(std::move(r)), parts(std::move(ss), this) {}
     when_any_op(when_any_op&&) = delete;
+    TH_CHECKS_NODES(when_any_op)
 
     template <std::size_t I>
     part_t<I>& part() noexcept {

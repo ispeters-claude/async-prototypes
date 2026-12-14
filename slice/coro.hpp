@@ -307,6 +307,7 @@ struct sender_awaiter {
     sender_awaiter(P* p, S s) noexcept(std::is_nothrow_move_constructible_v<S>)
         : owner(p), sndr(std::move(s)) {}
     sender_awaiter(sender_awaiter&&) = delete;
+    TH_CHECKS_NODES(sender_awaiter)
 
     bool await_ready() noexcept {
         if constexpr (inline_sender) {

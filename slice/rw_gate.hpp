@@ -266,6 +266,7 @@ struct rw_locked_op {
         noexcept(th::connect(std::declval<Child>(), std::declval<rcvr_t>())))
         : gate(g), rcvr(std::move(r)), child(th::connect(std::move(c), rcvr_t{this})) {}
     rw_locked_op(rw_locked_op&&) = delete;
+    TH_CHECKS_NODES(rw_locked_op)
 
     TH_INLINE auto start() & noexcept {
 #if TH_MODE == TH_DEFER

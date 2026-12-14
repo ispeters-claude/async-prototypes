@@ -7,6 +7,11 @@
 // and whether every waiter's child started before the previous holder's
 // parent completed (W before R), and checks that everything ran once.
 //
+// With TH_COUNT_LIST (DEFER), also the deferral list's high-water mark, and
+// R's wait: the steps the drivers ran between a holder's release (its
+// child's start, which completes inline) and its parent's completion.
+// TH_GATE_W_BACK puts W at the back instead of the front.
+//
 //   checks_release N...
 #include "gate.hpp"
 #if TH_GATE_RELEASE != 1
@@ -23,6 +28,15 @@ namespace {
 
 std::uintptr_t   g_top = 0, g_low = ~std::uintptr_t(0);
 std::vector<int> g_trace; // +id: a protected child started; -id: its parent completed
+#ifdef TH_COUNT_LIST
+std::vector<long> g_step; // the step count at each g_trace entry
+void note(int id) {
+    g_trace.push_back(id);
+    g_step.push_back(th::list_count::steps);
+}
+#else
+void note(int id) { g_trace.push_back(id); }
+#endif
 
 [[gnu::noinline]] void touch() noexcept {
     char c;
@@ -56,7 +70,7 @@ struct leaf {
         int id;
         TH_INLINE auto start() & noexcept {
             touch();
-            g_trace.push_back(id);
+            note(id);
             return later<set_value_t()>(rcvr);
         }
     };
@@ -117,12 +131,16 @@ static bool check_cascade(int n) {
     g.hop = &q;
 #endif
     g_trace.clear();
+#ifdef TH_COUNT_LIST
+    g_step.clear();
+    th::list_count::reset();
+#endif
     mark_top();
 
-    auto parent = [](int i) { return [i] { g_trace.push_back(-i); }; };
+    auto parent = [](int i) { return [i] { note(-i); }; };
     using waiter_t = task<decltype(then(locked(g, leaf{1}), parent(1)))>;
 
-    task holder(then(locked(g, manual{&finish}), [] { g_trace.push_back(0); }));
+    task holder(then(locked(g, manual{&finish}), [] { note(0); }));
     holder.start();
     std::vector<std::unique_ptr<waiter_t>> ws;
     for (int i = 1; i <= n; ++i) {
@@ -150,6 +168,18 @@ static bool check_cascade(int n) {
     }
     std::printf("release %d: %7d waiters, stack %8ld B, W before R: %-3s %s\n", TH_GATE_RELEASE,
                 n, depth(), w_before_r ? "yes" : "no", ok ? "ok" : "FAIL");
+#ifdef TH_COUNT_LIST
+    // R's wait, for each waiter whose release (to the next) came after its
+    // child's start: from +i to -i.
+    long most = 0, total = 0;
+    for (int i = 1; i <= n; ++i) {
+        long wait = g_step[r[i]] - g_step[w[i]];
+        most      = wait > most ? wait : most;
+        total += wait;
+    }
+    std::printf("    list high water %ld nodes; R's wait: mean %.1f, max %ld steps\n",
+                th::list_count::high_water, double(total) / n, most);
+#endif
     return ok;
 }
 

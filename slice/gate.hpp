@@ -27,6 +27,8 @@
 //   2: a thread-local trampoline: the release runs W on this thread's
 //      trampoline, queued behind its work if one is running, or in a new one
 //      that then runs what W's chain queues; then R.
+// TH_GATE_W_BACK (DEFER, release 0): W at the back of the list, before R,
+// instead of at the front. Lucian's knob: how promptly R runs.
 #pragma once
 #include "algos.hpp"
 #ifndef TH_GATE_RELEASE
@@ -193,7 +195,11 @@ struct locked_op {
     // release costs only the waiter's address beyond the node.
     union {
         serial_gate::waiter waiting{};
-        seq_deferred<>      fork; // W at the front, R at the back
+#ifdef TH_GATE_W_BACK
+        seq_deferred<placement::back, placement::back> fork; // W, then R, at the back
+#else
+        seq_deferred<> fork; // W at the front, R at the back
+#endif
     };
 #else
     serial_gate::waiter waiting;
@@ -203,6 +209,7 @@ struct locked_op {
         noexcept(th::connect(std::declval<Child>(), std::declval<rcvr_t>())))
         : gate(g), rcvr(std::move(r)), child(th::connect(std::move(c), rcvr_t{this})) {}
     locked_op(locked_op&&) = delete;
+    TH_CHECKS_NODES(locked_op)
 
     TH_INLINE auto start() & noexcept {
 #if TH_MODE == TH_DEFER && TH_GATE_RELEASE == 0

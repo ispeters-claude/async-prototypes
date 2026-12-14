@@ -53,6 +53,12 @@
 #include <tuple>
 #include <type_traits>
 #include <utility>
+#ifdef TH_CHECK_NODES
+    #include <cstdio>
+    #include <cstdlib>
+    #include <mutex>
+    #include <set>
+#endif
 
 // With TH_CONSTEXPR_ALL, constexpr too, so that everything here can run in a
 // constant expression; since C++23 a constexpr function needn't always be
@@ -129,6 +135,19 @@
 // returning it to the trampoline. Trusted where the red team found it
 // working: x86-64, i386 and AArch64. The stack is bounded either way; the
 // tail call only saves the trip back to the loop.
+// In an operation that owns deferral nodes: with TH_CHECK_NODES in DEFER, a
+// destructor that checks none of them is queued (see deferral, below).
+#if TH_MODE == TH_DEFER && defined(TH_CHECK_NODES)
+    #define TH_CHECKS_NODES(T)                                                         \
+        constexpr ~T() {                                                               \
+            if !consteval {                                                            \
+                ::th::node_check::none_in(this, sizeof(*this), #T);                    \
+            }                                                                          \
+        }
+#else
+    #define TH_CHECKS_NODES(T)
+#endif
+
 #if TH_MODE == TH_DEFER && defined(TH_TAIL) && TH_TAIL
     // (A CUDA device compile sees the host's macros too: not there.)
     #if (defined(__x86_64__) || defined(__i386__) || defined(__aarch64__)) && \
@@ -252,6 +271,86 @@ struct deferral {
     erased_handle then;
 };
 
+// TH_CHECK_NODES (a debug check): every node in any driver's list is
+// registered, and an operation that owns nodes checks, as it's destroyed,
+// that none of its bytes is a queued node. A node may hold only work of the
+// operation it lives in, which can't end before that work has run; an
+// operation destroyed with a queued node breaks that.
+    #ifdef TH_CHECK_NODES
+namespace node_check {
+inline std::mutex& mu() {
+    static std::mutex m;
+    return m;
+}
+inline std::set<const void*>& queued() {
+    static std::set<const void*> s;
+    return s;
+}
+inline void link(const deferral* n) noexcept {
+    std::lock_guard l(mu());
+    queued().insert(n);
+}
+inline void unlink(const deferral* n) noexcept {
+    std::lock_guard l(mu());
+    queued().erase(n);
+}
+// Fails if a queued node lies in [p, p + size).
+inline void none_in(const void* p, std::size_t size, const char* what) noexcept {
+    std::lock_guard l(mu());
+    auto it = queued().lower_bound(p);
+    if (it != queued().end() &&
+        static_cast<const std::byte*>(*it) < static_cast<const std::byte*>(p) + size) {
+        std::fprintf(stderr, "TH_CHECK_NODES: %s destroyed with a queued node\n", what);
+        std::abort();
+    }
+}
+} // namespace node_check
+        #define TH_NODE_LINK(n)                                                        \
+            do {                                                                       \
+                if !consteval {                                                        \
+                    ::th::node_check::link(n);                                         \
+                }                                                                      \
+            } while (false)
+        #define TH_NODE_UNLINK(n)                                                      \
+            do {                                                                       \
+                if !consteval {                                                        \
+                    ::th::node_check::unlink(n);                                       \
+                }                                                                      \
+            } while (false)
+    #else
+        #define TH_NODE_LINK(n) ((void)0)
+        #define TH_NODE_UNLINK(n) ((void)0)
+    #endif
+
+// TH_COUNT_LIST (a measurement): how many nodes all lists hold, the most
+// they have held, and how many steps (handles run) every driver has run.
+// Single-threaded use only.
+    #ifdef TH_COUNT_LIST
+namespace list_count {
+inline long queued = 0, high_water = 0, steps = 0;
+inline void reset() noexcept { queued = high_water = steps = 0; }
+} // namespace list_count
+        #define TH_COUNT_PUSH()                                                        \
+            do {                                                                       \
+                if !consteval {                                                        \
+                    if (++::th::list_count::queued > ::th::list_count::high_water) {   \
+                        ::th::list_count::high_water = ::th::list_count::queued;      \
+                    }                                                                  \
+                }                                                                      \
+            } while (false)
+        #define TH_COUNT_POP()                                                         \
+            do {                                                                       \
+                if !consteval {                                                        \
+                    --::th::list_count::queued;                                        \
+                }                                                                      \
+            } while (false)
+        #define TH_COUNT_STEP() (++::th::list_count::steps)
+    #else
+        #define TH_COUNT_PUSH() ((void)0)
+        #define TH_COUNT_POP() ((void)0)
+        #define TH_COUNT_STEP() ((void)0)
+    #endif
+
 // Deferrals in order, first to last, with constant-time verbs at both ends.
 // A node is a list of one; splicing is the general verb.
 class deferral_list {
@@ -262,11 +361,15 @@ class deferral_list {
     constexpr bool empty() const noexcept { return head_ == nullptr; }
 
     constexpr void push_back(deferral& n) noexcept {
+        TH_NODE_LINK(&n);
+        TH_COUNT_PUSH();
         n.next = nullptr;
         *tail_ = &n;
         tail_  = &n.next;
     }
     constexpr void push_front(deferral& n) noexcept {
+        TH_NODE_LINK(&n);
+        TH_COUNT_PUSH();
         n.next = head_;
         if (head_ == nullptr) {
             tail_ = &n.next;
@@ -296,6 +399,8 @@ class deferral_list {
     constexpr deferral* pop_front() noexcept {
         deferral* n = head_;
         if (n != nullptr) {
+            TH_NODE_UNLINK(n);
+            TH_COUNT_POP();
             head_ = n->next;
             if (head_ == nullptr) {
                 tail_ = &head_;
@@ -363,6 +468,7 @@ class trampoline : deferrer {
         erased_handle e = settle(h, d);
         for (;;) {
             while (e) {
+                TH_COUNT_STEP();
                 e = e(d);
             }
             deferral* n = list_.pop_front();

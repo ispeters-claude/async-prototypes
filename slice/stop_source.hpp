@@ -256,6 +256,11 @@ class inplace_stop_callback : stop_detail::callback_base {
         if (source_ != nullptr) {
             source_->remove_callback(this);
         }
+    #ifdef TH_CHECK_NODES
+        if constexpr (returns_handle) {
+            node_check::none_in(&deferred_, sizeof deferred_, "inplace_stop_callback");
+        }
+    #endif
         if (execute_ == nullptr) {
             std::destroy_at(&exec_);
         }
