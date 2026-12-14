@@ -235,7 +235,9 @@ static bool check_affine(const char* what, serial_executor& ex, Child child, lon
 // A task's awaits are affine ([task.promise]/6): started on the executor, it
 // resumes there after each co_await, wherever the sender completed, and
 // reports where it is. With inline_scheduler as its start scheduler type
-// nothing is wrapped, and it resumes wherever the sender completed.
+// nothing is wrapped (no hops), and it carries on wherever it happens to be:
+// on the worker that completed the sender, or, if that completion beat the
+// end of await_suspend, on the executor, without suspending.
 struct inline_env {
     using start_scheduler_type = inline_scheduler;
 };
@@ -245,7 +247,8 @@ task<const void*, E> where_after(S s) {
     co_return g_current_resource;
 }
 template <class E = default_task_environment, class S>
-static bool check_task(const char* what, serial_executor& ex, S s, const void* want, long want_hops) {
+static bool check_task(const char* what, serial_executor& ex, S s, const void* want, long want_hops,
+                       const void* or_want = nullptr) {
     latch       done(1);
     const void* where = nullptr;
     long        hops0 = g_affine_hops.load();
@@ -259,7 +262,8 @@ static bool check_task(const char* what, serial_executor& ex, S s, const void* w
     char line[112];
     std::snprintf(line, sizeof line, "task%s, %s: %ld hop(s)",
                   std::same_as<E, inline_env> ? " (inline_scheduler)" : "", what, hops);
-    return expect(line, where == want && hops == want_hops);
+    return expect(line, (where == want || (or_want != nullptr && where == or_want)) &&
+                            hops == want_hops);
 }
 #endif
 
@@ -304,7 +308,7 @@ int main() {
         ok = check_task("awaits a sender done inline, at run time", ex, runtime_inline{}, &ex, 0) &&
              ok;
         ok = check_task<inline_env>("awaits a sender done on a pool worker", ex,
-                                    schedule(pool.get_scheduler()), pool_token, 0) &&
+                                    schedule(pool.get_scheduler()), pool_token, 0, &ex) &&
              ok;
     }
 #endif
