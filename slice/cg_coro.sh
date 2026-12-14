@@ -30,6 +30,7 @@ for c in $CONFIGS; do
     awplain) defs="-DCORO_S1=1 -DCORO_S2=1 -DCORO_AWAIT=2"; what="await just: plain, DEFER" ;;
     opstd) defs="-DCORO_STD=2 -DCORO_AWAIT=3"; what="await hidden_inline: stdexec task" ;;
     opth) defs="-DCORO_S1=1 -DCORO_S2=1 -DCORO_AWAIT=3"; what="await hidden_inline: affine, DEFER" ;;
+    foreign) defs="-DCORO_AWAIT=4";         what="foreign await, no records" ;;
     base) defs="";                           what="DEFER" ;;
     s1)   defs="-DCORO_S1=1";                what="DEFER +S1" ;;
     s12)  defs="-DCORO_S1=1 -DCORO_S2=1";    what="DEFER +S1+S2" ;;

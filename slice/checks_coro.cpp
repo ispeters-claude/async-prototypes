@@ -170,9 +170,9 @@ static bool check_value(const char* what, S s, long want, bool report_depth) {
 }
 
 // The first resumption is foreign: resumed directly, with no record, so the
-// first co_await transfers to the awaiter's frame, which starts its sender on
-// a local trampoline; the completion resumes the coroutine with a record, so
-// every later await is flat.
+// first co_await starts its sender on a local trampoline in await_suspend;
+// an inline completion lets the coroutine carry on, and every later await
+// is flat.
 static bool check_foreign(long n) {
     using S = task<long>;
     mark_top();
@@ -185,10 +185,12 @@ static bool check_foreign(long n) {
 }
 
 // A coroutine whose promise doesn't opt in to resumption records: every
-// resumption is foreign, so every await that isn't inline by its type goes
-// through the awaiter's frame, and an inline completion resumes the
-// coroutine by a call from the frame's trampoline. That nests: the stack
-// grows with each await (Ian's 2026-12-13 analysis, measured).
+// resumption is foreign, so every await that isn't inline by its type
+// starts its sender on a local trampoline in await_suspend. An inline
+// completion lets the coroutine carry on without suspending, so the stack
+// stays flat. (Through a frame that await_suspend transferred to, as
+// 20b1827 had it, each inline completion resumed the coroutine by a call
+// from the frame's trampoline and nested.)
 struct plain_coro {
     struct promise_type {
         long value = 0;
@@ -232,17 +234,14 @@ static long plain_depth(long n, bool& ok) {
     return depth();
 }
 
-// The awaiter's frame path: with a promise that opts in, a foreign start
-// costs one frame and trampoline, and the stack stays flat (check_foreign);
-// with one that doesn't, each inline completion nests.
-static bool check_plain() {
+// Foreign awaits, with a promise that doesn't opt in: flat.
+static bool check_plain(long n) {
     bool ok = true;
-    long d1 = plain_depth(1, ok), d2 = plain_depth(1000, ok), d3 = plain_depth(2000, ok);
-    bool grows = d3 - d2 > 0 && d2 > d1;
-    std::printf("plain coroutine: stack %ld B at 1, %ld at 1000, %ld at 2000 awaits "
-                "(%.0f B per await): %s\n",
-                d1, d2, d3, double(d3 - d2) / 1000, ok && grows ? "ok, grows" : "FAIL");
-    return ok && grows;
+    long d1 = plain_depth(1000, ok), d2 = plain_depth(n, ok);
+    bool flat = d1 == d2;
+    std::printf("plain coroutine: stack %ld B at 1000, %ld at %ld awaits: %s\n", d1, d2, n,
+                ok && flat ? "ok" : "FAIL");
+    return ok && flat;
 }
 
 // The handle's conversions: an erased handle, and explicitly the coroutine.
@@ -300,7 +299,7 @@ int main(int argc, char** argv) {
         ok = check_value(what, sum_tasks(n), n * (n - 1) / 2, true) && ok;
         ok = check_foreign(n) && ok;
     }
-    ok = check_plain() && ok;
+    ok = check_plain(cap < 1000000 ? cap : 1000000) && ok;
     ok = check_handle_conversions() && ok;
     ok = check_pool(cap < 10000 ? cap : 10000, false) && ok;
     ok = check_pool(cap < 10000 ? cap : 10000, true) && ok;

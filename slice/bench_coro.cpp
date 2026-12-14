@@ -19,6 +19,9 @@
 //                  inline but whose type doesn't say so, affinely. stdexec's
 //                  task reschedules onto its scheduler after it; th::task
 //                  compares context tokens and doesn't.
+//   CORO_AWAIT=4   a coroutine whose promise doesn't opt in to resumption
+//                  records, resumed directly, awaits hidden_inline(i): every
+//                  await is foreign.
 //
 //   bench_coro <n>
 #include <cstdio>
@@ -107,6 +110,41 @@ struct hidden_inline {
         return {std::move(r), v};
     }
 };
+    #if CORO_AWAIT == 4
+// A coroutine whose promise doesn't opt in: every resumption is foreign.
+struct plain_coro {
+    struct promise_type {
+        long       value = 0;
+        plain_coro get_return_object() noexcept {
+            return plain_coro{std::coroutine_handle<promise_type>::from_promise(*this)};
+        }
+        std::suspend_always initial_suspend() noexcept { return {}; }
+        std::suspend_always final_suspend() noexcept { return {}; }
+        void                return_value(long v) noexcept { value = v; }
+        void                unhandled_exception() noexcept { std::terminate(); }
+        template <class S>
+        auto await_transform(S&& s) noexcept {
+            return await_sender(*this, std::forward<S>(s));
+        }
+    };
+    std::coroutine_handle<promise_type> h;
+    explicit plain_coro(std::coroutine_handle<promise_type> c) noexcept : h(c) {}
+    plain_coro(plain_coro&&) = delete;
+    ~plain_coro() { h.destroy(); }
+};
+plain_coro plain_parent(long n) {
+    long s = 0;
+    for (long i = 0; i < n; ++i) {
+        s += co_await hidden_inline{i};
+    }
+    co_return s;
+}
+static long run(long n) {
+    plain_coro c = plain_parent(n);
+    c.h.resume();
+    return c.h.promise().value;
+}
+    #else
 task<long> parent(long n) {
     long s = 0;
     for (long i = 0; i < n; ++i) {
@@ -136,6 +174,7 @@ static long run(long n) {
     loop.run();
     return r;
 }
+    #endif
 #else
     #include "coro.hpp"
 using namespace th;

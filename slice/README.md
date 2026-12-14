@@ -41,7 +41,7 @@ things are.
 | `rw_gate.hpp` | `rw_gate`, `read_locked` and `write_locked`: a writer's release to readers is `seq<back>(par_list<back>(readers), R)`, which starts every reader itself, a release to a writer is `seq_deferred<front, back>(W, R)`, and a reader that isn't last yields its continuation, so every reader a release admits starts before any reader's continuation, on the releasing driver only |
 | `algos.hpp` | `when_all` launches through `par<back>` in DEFER; `when_any`, through `par_until<back>` |
 | `sched.hpp` | drains with context tokens; `serial_executor`; `affine(child, sch)`, which returns a child that completes inline (`completes_inline_v`, in `algos.hpp`) unchanged |
-| `coro.hpp` | `task<T>` for DEFER (resumption records, the foreign path, S1 and S2), `operation_handle<coroutine_handle<P>>` (resumes with a record where P opts in, by a call otherwise), the awaiter's frame path for foreign resumptions, `await_sender` for any coroutine, and the C++26-style `sym_task<T>` |
+| `coro.hpp` | `task<T>` for DEFER (resumption records, the foreign path, S1 and S2), `operation_handle<coroutine_handle<P>>` (resumes with a record where P opts in, by a call otherwise), a `bool` `await_suspend` that starts the awaited sender (on a local trampoline when the resumption is foreign), `await_sender` for any coroutine, and the C++26-style `sym_task<T>` |
 | `stop.hpp` | `stop_leaf`, which completes from a stop callback (in DEFER, by returning its completion) |
 | `checks_defer.cpp` | gate cascades, loops, a 10-child when_all, when_any: order and stack depth by N |
 | `checks_leftover.cpp` | regression checks: a gate's release inside a `when_all`'s launch (once a use after free) and inside a reader-writer gate's launch of readers (once a driver that looped for ever) |
@@ -49,7 +49,7 @@ things are.
 | `checks_coro.cpp`, `checks_affine.cpp`, `checks_stop.cpp` | coroutines; the executor and affine (also under ThreadSanitizer); the stop leaf |
 | `checks_constexpr.cpp` | small programs in `static_assert` (with `TH_CONSTEXPR_ALL`), and again at run time |
 | `bench_defer.cpp`, `cg_defer.sh` | rt4's delivery (with function pointers and with the function in the type), a gate's and the reader-writer gate's releases, a stop request on a tree of `when_all`s, and `when_any` racing a stop leaf, counted alone |
-| `bench_coro.cpp`, `cg_coro.sh` | task awaits task, and a task awaits `just`, against `sym_task` and stdexec's `std::execution::task` |
+| `bench_coro.cpp`, `cg_coro.sh` | task awaits task, and a task awaits `just`, against `sym_task` and stdexec's `std::execution::task`; foreign awaits from a coroutine whose promise doesn't opt in |
 | `th_c.h`, `th_c.cpp` | the C binding (W-170): `th_handle`, a visible `th_deferral`, an opaque `th_deferrer` with out-of-line `th_push_back`/`th_push_front`, `th_context` and `th_run` |
 | `c_gate.h`, `c_gate.c`, `c_binding.hpp` | a serial gate and a leaf written in C, and C++ senders over them (`c_locked`, `c_leaf`) |
 | `checks_c.cpp`, `bench_c.cpp`, `cg_c.sh` | the C gate's cascade (order, stack depth by N), the C leaf, a C entry point; and their costs against the C++ ones, with the out-of-line push |
