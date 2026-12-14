@@ -2,7 +2,8 @@
 // serial_gate whose contended release (TH_GATE_RELEASE, see gate.hpp) is
 //   0: DEFER's seq_deferred, or a nested driver in the other modes;
 //   1: a hop through a scheduler (a task queue, drained here);
-//   2: a thread-local trampoline.
+//   2: a thread-local trampoline;
+//   3: an ambient store with the deferrer's verbs (W front, R back).
 // For n waiters queued behind a holder, it reports the machine stack's depth
 // and whether every waiter's child started before the previous holder's
 // parent completed (W before R), and checks that everything ran once.

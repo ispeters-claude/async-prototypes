@@ -62,7 +62,7 @@ Stack depth under ASan needs `ASAN_OPTIONS=detect_stack_use_after_return=0`.
 `TH_CHECK_NODES` (on for the leftover, gate, reader-writer, stop and coroutine checks) aborts if an
 operation that owns deferral nodes is destroyed while one of them is queued. `TH_COUNT_LIST` counts
 the deferral list's high-water mark and the steps drivers run (`checks_release` reports them), and
-`TH_GATE_W_BACK` puts a release's W at the back of the list instead of the front.
+`TH_GATE_W_BACK` puts a release's W at the back of the list instead of the front. `TH_GATE_RELEASE` (`checks_release`) swaps the contended release for a scheduler hop (1), a thread-local trampoline (2) or an ambient store with the deferrer's verbs (3).
 By hand, under ThreadSanitizer:
 
 ```sh

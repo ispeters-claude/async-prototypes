@@ -130,11 +130,37 @@
     #define TH_MODE TH_TYPED
 #endif
 
-// DEFER with guaranteed tail calls between erased handles (TH_TAIL=1): an
-// erased handle's function jumps to the next erased handle instead of
-// returning it to the trampoline. Trusted where the red team found it
-// working: x86-64, i386 and AArch64. The stack is bounded either way; the
-// tail call only saves the trip back to the loop.
+namespace th {
+// TH_COUNT_LIST (a measurement): how many nodes all lists hold, the most
+// they have held, and how many steps (handles run) every driver has run.
+// Single-threaded use only. Any mode: the ambient release uses it too.
+#ifdef TH_COUNT_LIST
+namespace list_count {
+inline long queued = 0, high_water = 0, steps = 0;
+inline void reset() noexcept { queued = high_water = steps = 0; }
+} // namespace list_count
+    #define TH_COUNT_PUSH()                                                            \
+        do {                                                                           \
+            if !consteval {                                                            \
+                if (++::th::list_count::queued > ::th::list_count::high_water) {       \
+                    ::th::list_count::high_water = ::th::list_count::queued;           \
+                }                                                                      \
+            }                                                                          \
+        } while (false)
+    #define TH_COUNT_POP()                                                             \
+        do {                                                                           \
+            if !consteval {                                                            \
+                --::th::list_count::queued;                                            \
+            }                                                                          \
+        } while (false)
+    #define TH_COUNT_STEP() (++::th::list_count::steps)
+#else
+    #define TH_COUNT_PUSH() ((void)0)
+    #define TH_COUNT_POP() ((void)0)
+    #define TH_COUNT_STEP() ((void)0)
+#endif
+} // namespace th
+
 // In an operation that owns deferral nodes: with TH_CHECK_NODES in DEFER, a
 // destructor that checks none of them is queued (see deferral, below).
 #if TH_MODE == TH_DEFER && defined(TH_CHECK_NODES)
@@ -148,6 +174,11 @@
     #define TH_CHECKS_NODES(T)
 #endif
 
+// DEFER with guaranteed tail calls between erased handles (TH_TAIL=1): an
+// erased handle's function jumps to the next erased handle instead of
+// returning it to the trampoline. Trusted where the red team found it
+// working: x86-64, i386 and AArch64. The stack is bounded either way; the
+// tail call only saves the trip back to the loop.
 #if TH_MODE == TH_DEFER && defined(TH_TAIL) && TH_TAIL
     // (A CUDA device compile sees the host's macros too: not there.)
     #if (defined(__x86_64__) || defined(__i386__) || defined(__aarch64__)) && \
@@ -322,34 +353,6 @@ inline void none_in(const void* p, std::size_t size, const char* what) noexcept 
         #define TH_NODE_UNLINK(n) ((void)0)
     #endif
 
-// TH_COUNT_LIST (a measurement): how many nodes all lists hold, the most
-// they have held, and how many steps (handles run) every driver has run.
-// Single-threaded use only.
-    #ifdef TH_COUNT_LIST
-namespace list_count {
-inline long queued = 0, high_water = 0, steps = 0;
-inline void reset() noexcept { queued = high_water = steps = 0; }
-} // namespace list_count
-        #define TH_COUNT_PUSH()                                                        \
-            do {                                                                       \
-                if !consteval {                                                        \
-                    if (++::th::list_count::queued > ::th::list_count::high_water) {   \
-                        ::th::list_count::high_water = ::th::list_count::queued;      \
-                    }                                                                  \
-                }                                                                      \
-            } while (false)
-        #define TH_COUNT_POP()                                                         \
-            do {                                                                       \
-                if !consteval {                                                        \
-                    --::th::list_count::queued;                                        \
-                }                                                                      \
-            } while (false)
-        #define TH_COUNT_STEP() (++::th::list_count::steps)
-    #else
-        #define TH_COUNT_PUSH() ((void)0)
-        #define TH_COUNT_POP() ((void)0)
-        #define TH_COUNT_STEP() ((void)0)
-    #endif
 
 // Deferrals in order, first to last, with constant-time verbs at both ends.
 // A node is a list of one; splicing is the general verb.

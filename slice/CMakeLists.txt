@@ -340,11 +340,12 @@ foreach(mode 0 3 4 4t)
     set_tests_properties(slice.checks_leftover.${mode} PROPERTIES TIMEOUT 60)
 endforeach()
 
-# C++26's ways of bounding a gate cascade's stack (a scheduler hop, a
-# thread-local trampoline) against DEFER's, by TH_GATE_RELEASE: stack depth
-# and order by N. The nested release (0 outside DEFER) stops at 1000.
+# Other ways of bounding a gate cascade's stack against DEFER's, by
+# TH_GATE_RELEASE: C++26's (a scheduler hop, a thread-local trampoline) and
+# an ambient store with the deferrer's verbs. Stack depth and order by N. The nested release (0
+# outside DEFER) stops at 1000.
 foreach(mode 3 4)
-    foreach(release 0 1 2)
+    foreach(release 0 1 2 3)
         set(target async_prototypes.slice.checks_release.${mode}.${release})
         add_executable(${target})
         target_sources(${target} PRIVATE checks_release.cpp)

@@ -18,15 +18,22 @@
 // No thread-local state, no allocation, and nothing on the gate beyond its
 // queue and a lock.
 //
-// TH_GATE_RELEASE, for measuring C++26's two ways of bounding the stack
-// against DEFER's (any mode; the default is 0):
+// TH_GATE_RELEASE, for measuring other ways of bounding the stack against
+// DEFER's (the default is 0):
 //   0: as above.
 //   1: a scheduler hop: the release queues W on the gate's task queue
 //      (g.hop), as a serial_gate given a scheduler would, and R runs now.
 //      Whoever drains the queue runs W.
 //   2: a thread-local trampoline: the release runs W on this thread's
 //      trampoline, queued behind its work if one is running, or in a new one
-//      that then runs what W's chain queues; then R.
+//      that then runs what W's chain queues; then R. (1 and 2 are C++26's
+//      ways; any mode.)
+//   3: an ambient store with the deferrer's verbs: this thread's list, W
+//      pushed at the front in the waiter's node and R at the back in ours,
+//      as DEFER's release does; if no ambient driver is running, the release
+//      becomes one and runs the list. The deferrer's form against the
+//      thread-local form, everything else equal (any mode; meant for
+//      VARIANT, which has no deferrer).
 // TH_GATE_W_BACK (DEFER, release 0): W at the back of the list, before R,
 // instead of at the front. Lucian's knob: how promptly R runs.
 #pragma once
@@ -99,6 +106,55 @@ class serial_gate {
             }
         }
         t.active = false;
+    }
+#elif TH_GATE_RELEASE == 3
+    // The ambient store: this thread's list, with the deferrer's verbs, and
+    // whether a driver is running it.
+    static inline thread_local waiter*  amb_head_   = nullptr;
+    static inline thread_local waiter** amb_tail_   = &amb_head_;
+    static inline thread_local bool     amb_active_ = false;
+
+    static void amb_push_back(waiter* n) noexcept {
+        TH_COUNT_PUSH();
+        n->next    = nullptr;
+        *amb_tail_ = n;
+        amb_tail_  = &n->next;
+    }
+    static void amb_push_front(waiter* n) noexcept {
+        TH_COUNT_PUSH();
+        n->next = amb_head_;
+        if (amb_head_ == nullptr) {
+            amb_tail_ = &n->next;
+        }
+        amb_head_ = n;
+    }
+    static waiter* amb_pop() noexcept {
+        waiter* n = amb_head_;
+        if (n != nullptr) {
+            TH_COUNT_POP();
+            amb_head_ = n->next;
+            if (amb_head_ == nullptr) {
+                amb_tail_ = &amb_head_;
+            }
+        }
+        return n;
+    }
+
+    // W at the front, in the waiter's node; R at the back, in ours. If no
+    // ambient driver is running, become one.
+    static void hand_over(waiter* w, waiter* r) noexcept {
+        amb_push_back(r);
+        amb_push_front(w);
+        if (amb_active_) {
+            return;
+        }
+        amb_active_ = true;
+        while (waiter* n = amb_pop()) {
+            erased_handle e = n->then; // running it may end n's lifetime
+            TH_COUNT_STEP();
+            th::run(e);
+        }
+        amb_active_ = false;
     }
 #endif
 
@@ -203,6 +259,9 @@ struct locked_op {
     };
 #else
     serial_gate::waiter waiting;
+    #if TH_GATE_RELEASE == 3
+    serial_gate::waiter r_node; // R's node in the ambient store
+    #endif
 #endif
 
     constexpr locked_op(serial_gate* g, Child&& c, R r) noexcept(
@@ -226,13 +285,24 @@ struct locked_op {
     // parent's destination. Free the gate, or hand it to the next waiter.
     template <class Sig>
     TH_INLINE auto release() noexcept {
+#if TH_GATE_RELEASE == 3
         serial_gate::waiter* w = gate->release();
-#if TH_GATE_RELEASE != 0
+        return either(
+            w == nullptr,
+            [this] { return later<Sig>(rcvr); },
+            [this, w] {
+                r_node.then = erased_handle(later<Sig>(rcvr));
+                serial_gate::hand_over(w, &r_node);
+                return no_operation{};
+            });
+#elif TH_GATE_RELEASE != 0
+        serial_gate::waiter* w = gate->release();
         if (w != nullptr) {
             gate->admit(w); // queued on the scheduler, or on this thread's trampoline
         }
         return later<Sig>(rcvr);
 #elif TH_MODE == TH_DEFER
+        serial_gate::waiter* w = gate->release();
         return either(
             w == nullptr,
             [this] { return later<Sig>(rcvr); },
@@ -242,6 +312,7 @@ struct locked_op {
                 return fork(*w, erased_handle(later<Sig>(rcvr)));
             });
 #else
+        serial_gate::waiter* w = gate->release();
         if (w != nullptr) {
             th::run(w->then); // nested: the stack grows with each release
         }
