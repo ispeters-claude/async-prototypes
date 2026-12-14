@@ -34,6 +34,10 @@
 //      becomes one and runs the list. The deferrer's form against the
 //      thread-local form, everything else equal (any mode; meant for
 //      VARIANT, which has no deferrer).
+//   4: competitive succession (Dice, "Malthusian Locks"): the release frees
+//      the gate and defers the next waiter (the heir) to the back, to
+//      re-contend when it runs; R runs now. An heir that finds the gate taken
+//      (a barger got it first) requeues at the front. DEFER only.
 // TH_GATE_W_BACK (DEFER, release 0): W at the back of the list, before R,
 // instead of at the front. Lucian's knob: how promptly R runs.
 #pragma once
@@ -43,6 +47,9 @@
 #endif
 #if TH_GATE_RELEASE == 1
     #include "sched.hpp"
+#endif
+#if TH_GATE_RELEASE == 4 && TH_MODE != TH_DEFER
+    #error "competitive succession (TH_GATE_RELEASE=4) defers the heir: DEFER only"
 #endif
 
 #include <atomic>
@@ -54,7 +61,7 @@ class serial_gate {
     // next: the queue's link; then: the admission, starting the protected
     // child. In DEFER a waiter is a deferral, so that once it's out of the
     // queue its release can defer it as it is.
-#if TH_MODE == TH_DEFER && TH_GATE_RELEASE == 0
+#if TH_MODE == TH_DEFER && (TH_GATE_RELEASE == 0 || TH_GATE_RELEASE == 4)
     using waiter = deferral;
 #else
     struct waiter {
@@ -155,6 +162,39 @@ class serial_gate {
             th::run(e);
         }
         amb_active_ = false;
+    }
+#elif TH_GATE_RELEASE == 4
+    // The gate is free now; the heir, if any, is out of the queue, to
+    // re-contend when it runs.
+    waiter* release_competitive() noexcept {
+        lock();
+        waiter* w = head_;
+        if (w != nullptr) {
+            head_ = w->next;
+            if (head_ == nullptr) {
+                tail_ = &head_;
+            }
+        }
+        held_ = false;
+        unlock();
+        return w;
+    }
+    // An heir re-contends: true if it holds the gate now; otherwise it is
+    // queued again, at the front.
+    bool reacquire(waiter& w) noexcept {
+        lock();
+        if (!held_) {
+            held_ = true;
+            unlock();
+            return true;
+        }
+        w.next = head_;
+        if (head_ == nullptr) {
+            tail_ = &w.next;
+        }
+        head_ = &w;
+        unlock();
+        return false;
     }
 #endif
 
@@ -257,6 +297,23 @@ struct locked_op {
         seq_deferred<> fork; // W at the front, R at the back
 #endif
     };
+#elif TH_GATE_RELEASE == 4
+    // Our place in the queue, or our node as heir; then the release's.
+    union {
+        serial_gate::waiter waiting{};
+        defer_and<>         succeed; // the heir at the back, R now
+    };
+    // Re-contending as heir.
+    struct contend_t {
+        locked_op* self;
+        TH_INLINE auto start() & noexcept {
+            return either(
+                self->gate->reacquire(self->waiting),
+                [s = self] { return th::start(s->child); },
+                [] { return no_operation{}; });
+        }
+    };
+    contend_t contend{this};
 #else
     serial_gate::waiter waiting;
     #if TH_GATE_RELEASE == 3
@@ -271,10 +328,14 @@ struct locked_op {
     TH_CHECKS_NODES(locked_op)
 
     TH_INLINE auto start() & noexcept {
-#if TH_MODE == TH_DEFER && TH_GATE_RELEASE == 0
+#if TH_MODE == TH_DEFER && (TH_GATE_RELEASE == 0 || TH_GATE_RELEASE == 4)
         std::construct_at(&waiting);
 #endif
+#if TH_GATE_RELEASE == 4
+        waiting.then = operation_handle<contend_t>(&contend); // woken: re-contend
+#else
         waiting.then = operation_handle<connect_result_t<Child, rcvr_t>>(&child);
+#endif
         return either(
             gate->acquire(waiting),
             [this] { return th::start(child); }, // ours now: start in tail position
@@ -285,7 +346,16 @@ struct locked_op {
     // parent's destination. Free the gate, or hand it to the next waiter.
     template <class Sig>
     TH_INLINE auto release() noexcept {
-#if TH_GATE_RELEASE == 3
+#if TH_GATE_RELEASE == 4
+        serial_gate::waiter* w = gate->release_competitive();
+        return either(
+            w == nullptr,
+            [this] { return later<Sig>(rcvr); },
+            [this, w] {
+                std::construct_at(&succeed);
+                return succeed(*w, erased_handle(later<Sig>(rcvr)));
+            });
+#elif TH_GATE_RELEASE == 3
         serial_gate::waiter* w = gate->release();
         return either(
             w == nullptr,

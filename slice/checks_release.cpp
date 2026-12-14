@@ -3,7 +3,13 @@
 //   0: DEFER's seq_deferred, or a nested driver in the other modes;
 //   1: a hop through a scheduler (a task queue, drained here);
 //   2: a thread-local trampoline;
-//   3: an ambient store with the deferrer's verbs (W front, R back).
+//   3: an ambient store with the deferrer's verbs (W front, R back);
+//   4: competitive succession: the heir re-contends later, R runs now.
+// Also barging: the holder's parent, as it completes, starts another
+// operation on the gate. Which gets the gate first, it or the waiter the
+// holder released to? Succession lets the barger in and requeues the heir at
+// the front; the others hand the gate over, so the barger queues.
+//
 // For n waiters queued behind a holder, it reports the machine stack's depth
 // and whether every waiter's child started before the previous holder's
 // parent completed (W before R), and checks that everything ran once.
@@ -184,8 +190,39 @@ static bool check_cascade(int n) {
     return ok;
 }
 
+static bool check_barging() {
+    serial_gate   g;
+    task_queue    q;
+    erased_handle finish;
+#if TH_GATE_RELEASE == 1
+    g.hop = &q;
+#endif
+    g_trace.clear();
+    auto barging = then(locked(g, leaf{2}), [] { note(-2); });
+    task barger(std::move(barging));
+    task     holder(then(locked(g, manual{&finish}), [&barger] {
+        note(0);
+        barger.start(); // barges in as the holder completes
+    }));
+    task waiter(then(locked(g, leaf{1}), [] { note(-1); }));
+    holder.start();
+    waiter.start(); // queued
+    th::run(finish);
+    q.poll(&q);
+    bool ok = holder.done() && waiter.done() && barger.done() && g.idle() &&
+              g_trace.size() == 5;
+    long w = -1, b = -1;
+    for (long i = 0; i < long(g_trace.size()); ++i) {
+        w = g_trace[i] == 1 ? i : w;
+        b = g_trace[i] == 2 ? i : b;
+    }
+    std::printf("release %d: barging: %s first: %s\n", TH_GATE_RELEASE,
+                b < w ? "the barger" : "the waiter", ok ? "ok" : "FAIL");
+    return ok;
+}
+
 int main(int argc, char** argv) {
-    bool ok = true;
+    bool ok = check_barging();
     for (int i = 1; i < argc; ++i) {
         ok = check_cascade(std::atoi(argv[i])) && ok;
     }

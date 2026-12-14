@@ -341,11 +341,16 @@ foreach(mode 0 3 4 4t)
 endforeach()
 
 # Other ways of bounding a gate cascade's stack against DEFER's, by
-# TH_GATE_RELEASE: C++26's (a scheduler hop, a thread-local trampoline) and
-# an ambient store with the deferrer's verbs. Stack depth and order by N. The nested release (0
+# TH_GATE_RELEASE: C++26's (a scheduler hop, a thread-local trampoline), an
+# ambient store with the deferrer's verbs, and (DEFER) competitive
+# succession. Stack depth, order and barging by N. The nested release (0
 # outside DEFER) stops at 1000.
 foreach(mode 3 4)
-    foreach(release 0 1 2 3)
+    set(releases 0 1 2 3)
+    if(mode STREQUAL "4")
+        list(APPEND releases 4)
+    endif()
+    foreach(release ${releases})
         set(target async_prototypes.slice.checks_release.${mode}.${release})
         add_executable(${target})
         target_sources(${target} PRIVATE checks_release.cpp)

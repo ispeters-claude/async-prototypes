@@ -591,6 +591,32 @@ class seq_deferred {
     deferral* first_ = nullptr;
 };
 
+// defer_and<P>: defer other, a node holding another operation's work, at P,
+// and carry on with then, our own work (a gate's competitive succession:
+// wake the heir for later, continue now). Storage: the node's address and
+// then.
+template <placement P = placement::back>
+class defer_and {
+  public:
+    constexpr defer_and() noexcept {}
+
+    TH_INLINE deferring_handle<defer_and> operator()(deferral& other, erased_handle then) noexcept {
+        other_ = &other;
+        then_  = then;
+        return deferring_handle<defer_and>(this);
+    }
+
+    TH_INLINE erased_handle defer(deferrer& d) noexcept {
+        erased_handle then = then_; // nothing reads *this once other is queued
+        defer_at<P>(d, *other_);
+        return then;
+    }
+
+  private:
+    deferral*     other_ = nullptr;
+    erased_handle then_;
+};
+
 // par<P>: start every child now; whatever a child leaves erased runs later,
 // deferred at P. Each child but the last is followed inline, here; the last
 // is started in tail position, and nothing touches *this after it, so the
