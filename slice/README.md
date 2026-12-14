@@ -41,7 +41,7 @@ things are.
 | `rw_gate.hpp` | `rw_gate`, `read_locked` and `write_locked`: a writer's release to readers is `seq<back>(par_list<back>(readers), R)`, and a reader that isn't last yields its continuation, so every reader a release admits starts before any reader's continuation, on the releasing driver only |
 | `algos.hpp` | `when_all` launches through `par<back>` in DEFER; `when_any`, through `par_until<back>` |
 | `sched.hpp` | drains with context tokens; `serial_executor`; `affine(child, sch)`, which returns a child that completes inline (`completes_inline_v`, in `algos.hpp`) unchanged |
-| `coro.hpp` | `task<T>` for DEFER (resumption records, the foreign path, S1 and S2) and the C++26-style `sym_task<T>` |
+| `coro.hpp` | `task<T>` for DEFER (resumption records, the foreign path, S1 and S2), `operation_handle<coroutine_handle<P>>` (resumes with a record where P opts in, by a call otherwise), the awaiter's frame path for foreign resumptions, `await_sender` for any coroutine, and the C++26-style `sym_task<T>` |
 | `stop.hpp` | `stop_leaf`, which completes from a stop callback (in DEFER, by returning its completion) |
 | `checks_defer.cpp` | gate cascades, loops, a 10-child when_all, when_any: order and stack depth by N |
 | `checks_rw.cpp` | the reader-writer gate: bursts of readers and cascades of writers and readers (order and stack depth by N), sharing and fairness, and rt5 across threads (also under ThreadSanitizer) |

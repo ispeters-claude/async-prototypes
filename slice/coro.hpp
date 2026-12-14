@@ -3,21 +3,34 @@
 // th::task<T>: a lazily started coroutine that is a sender, and that can
 // co_await senders.
 //
-// A driver resumes a task's coroutine through resume_handle<P>, a deferring
-// step: it puts a resumption record {deferrer, next} in the driver's own
-// frame, points the promise at it, resumes the coroutine, and returns
-// record.next, touching only the record afterwards. When the coroutine
-// awaits a sender, the awaiter takes the record and sets next to the
-// sender's start: so the sender starts on the driver after the coroutine has
-// suspended, with no atomics and no race, and an inline completion comes
-// back to the driver as another resume_handle. When the coroutine finishes,
-// final_suspend sets next to its receiver's completion.
+// operation_handle<coroutine_handle<P>> resumes a coroutine: its behaviour
+// depends on what P supports. A promise that opts in (it has a `current`
+// resumption record slot, as a task's does) makes it a deferring step: it
+// puts a resumption record {deferrer, next} in the driver's own frame,
+// points the promise at it, resumes the coroutine, and returns record.next,
+// touching only the record afterwards. Any other promise (or void) is just
+// resumed, by a call: that's how an executor's coroutine_handle<> joins the
+// protocol. It converts explicitly to coroutine_handle<P>; resuming through
+// that skips the record, so the coroutine sees a foreign resumption.
 //
-// A resumption with no record (current is null) is foreign: the coroutine
-// was resumed by someone else, such as the first resume of a task started
-// outside the protocol. Then the awaiter runs the sender's start on a local
-// trampoline, at the cost of one nested resumption, which is bounded,
-// because that resumption goes through resume_handle and sets current.
+// When a task's coroutine awaits a sender, the awaiter takes the record and
+// starts the sender with the record's deferrer: an inline completion lets
+// the coroutine carry on without suspending, and leftover work goes to the
+// driver, which resumes the coroutine afterwards. When the coroutine
+// finishes, final_suspend sets next to its receiver's completion.
+//
+// A resumption with no record (current is null), or a promise that doesn't
+// opt in, is foreign: someone else resumed the coroutine, such as the first
+// resume of a task started outside the protocol. Then the awaiter is a
+// coroutine frame itself (frame_cb: the resume and destroy pointers that
+// coroutine frames begin with, as P3203R0 documents; legal only with
+// something like it): await_suspend transfers to it, and its resume starts
+// the sender on a local trampoline, after the coroutine has suspended, so
+// nothing touches the awaiter once the sender may have resumed the coroutine.
+// An inline completion resumes the coroutine from that trampoline: with a
+// promise that opts in, through a record, so later awaits are flat; with any
+// other promise, by a call, so each inline completion nests one more
+// trampoline and resumption.
 //
 // Completing: connect gives the promise its operation's address and a static
 // table of the receiver's completion functions and destinations (two words).
@@ -65,6 +78,59 @@ struct resumption {
 template <class T>
 class task;
 
+// A promise that opts in to resumption records.
+template <class P>
+concept opts_in = requires(P& p) {
+    { p.current } -> std::same_as<resumption*&>;
+};
+
+// Resume a coroutine (see above). One pointer: the frame's address.
+template <class P>
+class operation_handle<std::coroutine_handle<P>> {
+  public:
+    TH_INLINE explicit operation_handle(std::coroutine_handle<P> h) noexcept : h_(h) {}
+
+    // A promise that opts in: resume with the driver's record.
+    TH_INLINE erased_handle operator()(deferrer& d) const noexcept
+        requires opts_in<P>
+    {
+        resumption rec{&d, {}};
+        h_.promise().current = &rec;
+        h_.resume();
+        return rec.next; // the frame may be gone: only the record is touched
+    }
+    // Any other: just resume.
+    TH_INLINE no_operation operator()() const noexcept
+        requires(!opts_in<P>)
+    {
+        h_.resume();
+        return {};
+    }
+
+    constexpr operator erased_handle() const noexcept { return {&thunk, h_.address()}; }
+
+    // Explicit: resuming through it skips the record, and the coroutine sees
+    // a foreign resumption (correct, but every await then goes through a
+    // frame and a trampoline).
+    explicit operator std::coroutine_handle<P>() const noexcept { return h_; }
+
+  private:
+    static erased_handle thunk(TH_ERASED_PARAMS(data)) noexcept {
+        erased_handle e = TH_SETTLE(operation_handle(std::coroutine_handle<P>::from_address(data)));
+        TH_CONTINUE(e);
+    }
+
+    std::coroutine_handle<P> h_;
+};
+template <class P>
+    requires opts_in<P>
+inline constexpr bool is_deferring<operation_handle<std::coroutine_handle<P>>> = true;
+template <class P>
+    requires opts_in<P>
+struct successors<operation_handle<std::coroutine_handle<P>>> {
+    using type = hlist<erased_handle>;
+};
+
 namespace coro_detail {
 
 template <class T>
@@ -101,14 +167,6 @@ struct promise_base {
 #if CORO_S2
     const task_link* link = nullptr; // S2: an awaiting task, or null
 #endif
-
-    // Driven by resume_handle.
-    TH_INLINE erased_handle defer(deferrer& d) noexcept {
-        resumption rec{&d, {}};
-        current = &rec;
-        std::coroutine_handle<P>::from_promise(static_cast<P&>(*this)).resume();
-        return rec.next; // *this may be gone: only the record is touched
-    }
 
     std::suspend_always initial_suspend() noexcept { return {}; }
 
@@ -166,7 +224,18 @@ struct promise_base {
 };
 
 template <class P>
-using resume_handle = deferring_handle<P>;
+using resume_handle = operation_handle<std::coroutine_handle<P>>;
+template <class P>
+TH_INLINE resume_handle<P> resume_of(P* p) noexcept {
+    return resume_handle<P>(std::coroutine_handle<P>::from_promise(*p));
+}
+
+// A coroutine frame's prefix, as GCC and Clang lay it out (P3203R0): an
+// awaiter that begins its frame with one can be transferred to.
+struct frame_cb {
+    void (*resume)(void*);
+    void (*destroy)(void*);
+};
 
 // Take a staged exception_ptr out of its storage, destroying it there, and
 // throw it.
@@ -177,7 +246,9 @@ using resume_handle = deferring_handle<P>;
     std::rethrow_exception(std::move(e));
 }
 
-// co_await sndr, inside a task whose promise is P.
+// co_await sndr, inside a coroutine whose promise is P: a task's, or any
+// other (then every resumption is foreign, and an unhandled stop or an
+// error that isn't an exception_ptr ends the program).
 template <class P, class S>
 struct sender_awaiter {
     using sigs       = completions_of_t<S, empty_env>;
@@ -192,6 +263,7 @@ struct sender_awaiter {
     // with no atomics and no suspension unless it stops (as stdexec's awaiter
     // does for a sender whose completion behaviour is inline).
     static constexpr bool inline_sender = completes_inline_v<S>;
+    static constexpr bool records       = opts_in<P>;
 
     struct rcvr_t : operation_handle<rcvr_t, sender_awaiter> {
         using base_t = operation_handle<rcvr_t, sender_awaiter>;
@@ -213,13 +285,10 @@ struct sender_awaiter {
                 // stays suspended until its operation is destroyed. (If the
                 // sender stops inline, await_suspend completes it.)
                 bool inline_ = self.state.exchange(done, std::memory_order_acq_rel) == starting;
-                P&   p       = *self.owner;
                 return either(
                     inline_,
                     [] { return no_operation{}; },
-                    [&p] {
-                        return erased_handle{p.table->complete[completion_index::stopped], p.op};
-                    });
+                    [&self] { return self.complete_stopped(); });
             } else {
                 // Inline, while await_suspend is still starting us: it sees
                 // done and doesn't suspend. Otherwise resume the coroutine.
@@ -227,7 +296,7 @@ struct sender_awaiter {
                 return either(
                     inline_,
                     [] { return no_operation{}; },
-                    [&self] { return resume_handle<P>(self.owner); });
+                    [&self] { return resume_of(self.owner); });
             }
         }
     };
@@ -235,14 +304,27 @@ struct sender_awaiter {
 
     enum : int { starting, suspended, done };
 
+    // First, so that the awaiter's address is the frame's (see frame_cb).
+    frame_cb             frame{&on_resume, &on_destroy};
     P*                   owner;
     S                    sndr;
     storage_for_t<list>  result;
     int                  which = -1;
     std::atomic<int>     state{starting};
-    deferral             late; // resumes us after work an inline completion left
+    deferral             late;              // resumes us after work an inline completion left
+    resumption*          started = nullptr; // the record await_ready started the sender with
+    erased_handle        left;              // and what following its start left over
     slot<op_t>           op;
 
+    sender_awaiter(P* p, S s) noexcept(std::is_nothrow_move_constructible_v<S>)
+        : owner(p), sndr(std::move(s)) {}
+    sender_awaiter(sender_awaiter&&) = delete; // the frame's address is ours
+
+    // With a record: start the sender now, with the record's deferrer,
+    // following its chain as far as types allow. If it has completed by the
+    // time that's done, carry on with no suspension, no driver round trip
+    // and no resumption. Without one (foreign, or a promise that doesn't opt
+    // in): suspend, and start it from our frame.
     bool await_ready() noexcept {
         if constexpr (inline_sender) {
             // Typed all the way to our receiver, which returns nothing: no
@@ -251,69 +333,98 @@ struct sender_awaiter {
             [[maybe_unused]] erased_handle e = settle(operation_handle<op_t>(&*op));
             assert(!e && "a sender that completes inline left work over");
             return !stopped_inline();
+        } else if constexpr (records) {
+            resumption* rec = owner->current;
+            if (rec == nullptr) {
+                return false; // foreign: the frame path
+            }
+            op.emplace_from([&] { return th::connect(std::move(sndr), rcvr_t{this}); });
+            left = settle(operation_handle<op_t>(&*op), *rec->d);
+            started = rec;
+            // Done, by us or by another thread (whose writes the acquire
+            // makes visible); a completion that sees `starting` leaves the
+            // resumption to us.
+            return !left && state.load(std::memory_order_acquire) == done && !stopped_inline();
         } else {
             return false;
         }
     }
 
-    // Start the sender here, following its chain as far as types allow. If
-    // it completes before that's done, don't suspend at all: no driver
-    // round trip, no resumption. Otherwise suspend, and whatever the chain
-    // left goes to the driver, as before.
-    bool await_suspend(std::coroutine_handle<P>) noexcept {
+    std::coroutine_handle<> await_suspend(std::coroutine_handle<P> h) noexcept {
         if constexpr (inline_sender) { // it stopped, in await_ready
-            resumption* rec = std::exchange(owner->current, nullptr);
+            resumption* rec = take_record();
             if (rec != nullptr) {
                 rec->next = after_inline();
             } else {
                 trampoline t; // foreign: complete the task here, touch nothing after
                 t.run(after_inline());
             }
-            return true;
+            return std::noop_coroutine();
+        } else {
+            resumption* rec = take_record();
+            if (started == nullptr) {
+                // Foreign: the sender starts once we've suspended, from our
+                // frame, and its completion always resumes us.
+                op.emplace_from([&] { return th::connect(std::move(sndr), rcvr_t{this}); });
+                state.store(suspended, std::memory_order_relaxed); // nobody else sees it yet
+                return std::coroutine_handle<>::from_address(static_cast<void*>(&frame));
+            }
+            rec = started;
+            int expected = starting;
+            if (!left) {
+                if (state.compare_exchange_strong(expected, suspended, std::memory_order_acq_rel)) {
+                    return std::noop_coroutine(); // completes later, and resumes us then
+                }
+                if (stopped_inline()) { // the task completes stopped, from the driver
+                    rec->next = after_inline();
+                    return std::noop_coroutine();
+                }
+                // Completed on another thread since await_ready looked: carry
+                // on, with the same record (rare: a transfer to ourselves).
+                if constexpr (records) {
+                    owner->current = rec;
+                }
+                return h;
+            }
+            // Work left over: it runs first. If we completed already, we resume
+            // after it, from the front of the list; otherwise as it completes us.
+            rec->next = left;
+            if (!state.compare_exchange_strong(expected, suspended, std::memory_order_acq_rel)) {
+                late.then = after_inline();
+                rec->d->push_front(late);
+            }
+            return std::noop_coroutine(); // nothing here after: we may already have resumed
         }
-        op.emplace_from([&] { return th::connect(std::move(sndr), rcvr_t{this}); });
-        resumption* rec = owner->current;
-        if (rec == nullptr) {
-            trampoline t; // foreign: start it here
-            t.run(operation_handle<op_t>(&*op));
-            return suspend_unless_done(); // t ran everything it left
-        }
-        erased_handle e = settle(operation_handle<op_t>(&*op), *rec->d);
-        if (!e) {
-            return suspend_unless_done(rec);
-        }
-        // Work left over: it runs first. If we completed already, we resume
-        // after it, from the front of the list; otherwise as it completes us.
-        owner->current = nullptr;
-        rec->next      = e;
-        int expected   = starting;
-        if (!state.compare_exchange_strong(expected, suspended, std::memory_order_acq_rel)) {
-            late.then = after_inline();
-            rec->d->push_front(late);
-        }
-        return true; // nothing here after: the coroutine may already have resumed
     }
 
   private:
-    TH_INLINE bool suspend_unless_done(resumption* rec = nullptr) noexcept {
-        if (rec != nullptr) {
-            owner->current = nullptr;
+    TH_INLINE resumption* take_record() noexcept {
+        if constexpr (records) {
+            return std::exchange(owner->current, nullptr);
+        } else {
+            return nullptr;
         }
-        int expected = starting;
-        if (state.compare_exchange_strong(expected, suspended, std::memory_order_acq_rel)) {
-            return true; // completes later, and resumes us then
+    }
+
+    // Our frame's resume: start the sender on a local trampoline, which runs
+    // everything it leads to, the coroutine's resumption included. Nothing
+    // touches the awaiter after the sender starts.
+    static void on_resume(void* f) noexcept {
+        auto* self = reinterpret_cast<sender_awaiter*>(static_cast<frame_cb*>(f));
+        trampoline t;
+        t.run(operation_handle<op_t>(&*self->op));
+    }
+    // Nothing destroys our frame: the coroutine_handle<> for it goes only to
+    // the transfer out of await_suspend.
+    static void on_destroy(void*) noexcept { std::terminate(); }
+
+    TH_INLINE erased_handle complete_stopped() noexcept {
+        if constexpr (records) {
+            P& p = *owner;
+            return erased_handle{p.table->complete[completion_index::stopped], p.op};
+        } else {
+            std::terminate(); // a coroutine that can't complete stopped
         }
-        if (stopped_inline()) { // the task completes stopped, from the driver
-            if (rec != nullptr) {
-                rec->next = after_inline();
-            } else {
-                trampoline t;
-                t.run(after_inline());
-            }
-            return true;
-        }
-        owner->current = rec; // completed inline: carry on, with the same record
-        return false;
     }
 
     bool stopped_inline() const noexcept {
@@ -326,10 +437,9 @@ struct sender_awaiter {
     // What an inline completion leads to, once its leftovers have run.
     erased_handle after_inline() noexcept {
         if (stopped_inline()) {
-            P& p = *owner;
-            return erased_handle{p.table->complete[completion_index::stopped], p.op};
+            return complete_stopped();
         }
-        return resume_handle<P>(owner);
+        return resume_of(owner);
     }
 
   public:
@@ -439,7 +549,7 @@ class task {
 
         // Starting is resuming, by a driver, with a record.
         TH_INLINE coro_detail::resume_handle<promise_type> start() & noexcept {
-            return coro_detail::resume_handle<promise_type>(&h.promise());
+            return coro_detail::resume_handle<promise_type>(h);
         }
 
         template <class Sig>
@@ -526,7 +636,7 @@ struct task_awaiter {
                 P& p = *self.owner;
                 return erased_handle{p.table->complete[completion_index::stopped], p.op};
             } else {
-                return erased_handle(resume_handle<P>(self.owner));
+                return erased_handle(resume_of(self.owner));
             }
         }
     };
@@ -581,6 +691,14 @@ struct task_awaiter {
 };
 #endif
 } // namespace coro_detail
+
+// co_await a sender from any coroutine: a promise's await_transform can
+// return this. A task's promise opts in to resumption records; any other's
+// resumptions are all foreign.
+template <class P, class S>
+auto await_sender(P& p, S&& s) noexcept(std::is_nothrow_constructible_v<std::decay_t<S>, S>) {
+    return coro_detail::sender_awaiter<P, std::decay_t<S>>{&p, std::forward<S>(s)};
+}
 
 // ---- The C++26-style baseline --------------------------------------------------
 // A lazily started task with symmetric transfer both ways: co_await child

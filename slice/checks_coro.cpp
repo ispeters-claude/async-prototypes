@@ -170,15 +170,90 @@ static bool check_value(const char* what, S s, long want, bool report_depth) {
 }
 
 // The first resumption is foreign: resumed directly, with no record, so the
-// first co_await runs its sender on a local trampoline.
+// first co_await transfers to the awaiter's frame, which starts its sender on
+// a local trampoline; the completion resumes the coroutine with a record, so
+// every later await is flat.
 static bool check_foreign(long n) {
     using S = task<long>;
     mark_top();
     root_task<S> t(sum_senders(n));
-    (*t.op).h.resume(); // not through resume_handle
+    (*t.op).h.resume(); // not through operation_handle<coroutine_handle<P>>
     bool ok = t.st.template has<set_value_t(long)>() &&
               t.st.template get<set_value_t(long)>() == n * (n - 1) / 2;
     std::printf("foreign start, %7ld awaits     stack %6ld B: %s\n", n, depth(), ok ? "ok" : "FAIL");
+    return ok;
+}
+
+// A coroutine whose promise doesn't opt in to resumption records: every
+// resumption is foreign, so every await that isn't inline by its type goes
+// through the awaiter's frame, and an inline completion resumes the
+// coroutine by a call from the frame's trampoline. That nests: the stack
+// grows with each await (Ian's 2026-12-13 analysis, measured).
+struct plain_coro {
+    struct promise_type {
+        long value = 0;
+        plain_coro get_return_object() noexcept {
+            return plain_coro{std::coroutine_handle<promise_type>::from_promise(*this)};
+        }
+        std::suspend_always initial_suspend() noexcept { return {}; }
+        std::suspend_always final_suspend() noexcept { return {}; }
+        void                return_value(long v) noexcept { value = v; }
+        void                unhandled_exception() noexcept { std::terminate(); }
+        template <class S>
+        auto await_transform(S&& s) noexcept {
+            return await_sender(*this, std::forward<S>(s));
+        }
+    };
+    std::coroutine_handle<promise_type> h;
+    plain_coro(plain_coro&& o) noexcept : h(std::exchange(o.h, {})) {}
+    explicit plain_coro(std::coroutine_handle<promise_type> c) noexcept : h(c) {}
+    ~plain_coro() {
+        if (h) {
+            h.destroy();
+        }
+    }
+};
+static_assert(!opts_in<plain_coro::promise_type>);
+static_assert(opts_in<task<long>::promise_type>);
+
+plain_coro plain_sum(long n) {
+    long s = 0;
+    for (long i = 0; i < n; ++i) {
+        s += co_await value_leaf{i};
+    }
+    co_return s;
+}
+
+static long plain_depth(long n, bool& ok) {
+    mark_top();
+    plain_coro c = plain_sum(n);
+    c.h.resume();
+    ok = ok && c.h.done() && c.h.promise().value == n * (n - 1) / 2;
+    return depth();
+}
+
+// The awaiter's frame path: with a promise that opts in, a foreign start
+// costs one frame and trampoline, and the stack stays flat (check_foreign);
+// with one that doesn't, each inline completion nests.
+static bool check_plain() {
+    bool ok = true;
+    long d1 = plain_depth(1, ok), d2 = plain_depth(1000, ok), d3 = plain_depth(2000, ok);
+    bool grows = d3 - d2 > 0 && d2 > d1;
+    std::printf("plain coroutine: stack %ld B at 1, %ld at 1000, %ld at 2000 awaits "
+                "(%.0f B per await): %s\n",
+                d1, d2, d3, double(d3 - d2) / 1000, ok && grows ? "ok, grows" : "FAIL");
+    return ok && grows;
+}
+
+// The handle's conversions: an erased handle, and explicitly the coroutine.
+static bool check_handle_conversions() {
+    plain_coro c = plain_sum(3);
+    auto       h = coro_detail::resume_of(&c.h.promise());
+    static_assert(!std::is_convertible_v<decltype(h), std::coroutine_handle<plain_coro::promise_type>>);
+    bool same = std::coroutine_handle<plain_coro::promise_type>(h) == c.h;
+    th::run(erased_handle(h)); // not opted in: just resumes
+    bool ok = same && c.h.done() && c.h.promise().value == 3;
+    std::printf("%-34s %s\n", "coroutine handle conversions", ok ? "ok" : "FAIL");
     return ok;
 }
 
@@ -225,6 +300,8 @@ int main(int argc, char** argv) {
         ok = check_value(what, sum_tasks(n), n * (n - 1) / 2, true) && ok;
         ok = check_foreign(n) && ok;
     }
+    ok = check_plain() && ok;
+    ok = check_handle_conversions() && ok;
     ok = check_pool(cap < 10000 ? cap : 10000, false) && ok;
     ok = check_pool(cap < 10000 ? cap : 10000, true) && ok;
     ok = check_value("exception through a task", catcher(), 1, false) && ok;
