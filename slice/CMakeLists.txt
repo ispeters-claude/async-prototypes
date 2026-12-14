@@ -323,6 +323,20 @@ foreach(mode 0 3 4 4t)
     )
 endforeach()
 
+# Leftovers that aren't the follower's own work: a gate's release inside a
+# when_all's launch, and inside a reader-writer gate's launch of readers.
+# Before the fix, the first was a use after free under ASan and the second
+# looped for ever (the program's alarm fails it).
+foreach(mode 0 3 4 4t)
+    set(target async_prototypes.slice.checks_leftover.${mode})
+    add_executable(${target})
+    target_sources(${target} PRIVATE checks_leftover.cpp)
+    slice_mode_definitions(${target} ${mode})
+    target_link_libraries(${target} PRIVATE async_prototypes.stdexec.5afe072)
+    add_test(NAME slice.checks_leftover.${mode} COMMAND ${target})
+    set_tests_properties(slice.checks_leftover.${mode} PROPERTIES TIMEOUT 60)
+endforeach()
+
 # The deferral protocol's measured scenarios (cg_defer.sh), as a short run.
 foreach(mode 0 3 4 4t)
     add_executable(async_prototypes.slice.bench_defer.${mode})

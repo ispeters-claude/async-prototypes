@@ -5,9 +5,13 @@
 // waiter's admission (W, starting its protected child) and our own parent's
 // completion (R). W runs first, so the gate passes on without sitting idle.
 //
-//   DEFER:  the release is seq<back>(W, R): W now, R deferred to the back of
-//           the driver's list. The stack stays flat however long a cascade
-//           of inline releases runs.
+//   DEFER:  the release is seq_deferred<front, back>(W, R): W deferred to
+//           the front of the driver's list, in the waiter's own node, and R
+//           to the back, in ours. W is the waiter's work, not ours, so the
+//           release doesn't return it: whoever follows our completion keeps
+//           what it returns in a node of its own, which mustn't hold another
+//           operation's work. The stack stays flat however long a cascade of
+//           inline releases runs.
 //   others: the C++26 shape. W runs in a nested driver, then R: the stack
 //           grows with every release in a cascade.
 //
@@ -22,24 +26,17 @@ namespace th {
 
 class serial_gate {
   public:
+    // next: the queue's link; then: the admission, starting the protected
+    // child. In DEFER a waiter is a deferral, so that once it's out of the
+    // queue its release can defer it as it is.
+#if TH_MODE == TH_DEFER
+    using waiter = deferral;
+#else
     struct waiter {
         waiter*       next = nullptr;
-        erased_handle admit; // start the protected child
+        erased_handle then;
     };
-
-    // A waiter's admission, as a handle: it costs the waiter's address,
-    // where its erased handle would cost two words.
-    struct admission {
-        waiter*                 w;
-        TH_INLINE erased_handle operator()() const noexcept { return w->admit; }
-        constexpr operator erased_handle() const noexcept { return {&thunk, w}; }
-
-      private:
-        static constexpr erased_handle thunk(TH_ERASED_PARAMS(data)) noexcept {
-            erased_handle e = static_cast<waiter*>(data)->admit;
-            TH_CONTINUE(e);
-        }
-    };
+#endif
 
     serial_gate() noexcept = default;
     serial_gate(serial_gate&&) = delete;
@@ -128,12 +125,13 @@ struct locked_op {
     [[no_unique_address]] receiver_member_t<R, locked_op> rcvr;
     connect_result_t<Child, rcvr_t>                      child;
 #if TH_MODE == TH_DEFER
-    // Our place in the gate's queue, until we hold the gate; then, if we
-    // release it to a waiter, the release's storage. The two are never live
-    // at once, so the fork costs only the waiter's address beyond the node.
+    // Our place in the gate's queue, until we hold the gate (the driver pops
+    // it before running it, if we waited); then, if we release the gate to a
+    // waiter, the release's storage. The two are never live at once, so the
+    // release costs only the waiter's address beyond the node.
     union {
-        serial_gate::waiter                           waiting{};
-        seq<placement::back, serial_gate::admission> fork; // W, then R
+        serial_gate::waiter waiting{};
+        seq_deferred<>      fork; // W at the front, R at the back
     };
 #else
     serial_gate::waiter waiting;
@@ -148,7 +146,7 @@ struct locked_op {
 #if TH_MODE == TH_DEFER
         std::construct_at(&waiting);
 #endif
-        waiting.admit = operation_handle<connect_result_t<Child, rcvr_t>>(&child);
+        waiting.then = operation_handle<connect_result_t<Child, rcvr_t>>(&child);
         return either(
             gate->acquire(waiting),
             [this] { return th::start(child); }, // ours now: start in tail position
@@ -167,11 +165,11 @@ struct locked_op {
             [this, w] {
                 // We hold the gate, so waiting is out of its queue: reuse it.
                 std::construct_at(&fork);
-                return fork(serial_gate::admission{w}, erased_handle(later<Sig>(rcvr)));
+                return fork(*w, erased_handle(later<Sig>(rcvr)));
             });
 #else
         if (w != nullptr) {
-            th::run(w->admit); // nested: the stack grows with each release
+            th::run(w->then); // nested: the stack grows with each release
         }
         return later<Sig>(rcvr);
 #endif

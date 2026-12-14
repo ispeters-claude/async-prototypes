@@ -37,13 +37,14 @@ things are.
 |---|---|
 | `handle.hpp` | `deferrer`, `trampoline`, `deferring_handle`, and the vocabulary: `seq`, `par`, `par_until`; `TH_ERASED_PARAMS`, `TH_SETTLE`, `TH_CONTINUE` for erased handles' functions in every mode; `TH_CONSTEXPR_ALL`; `TH_TRY` and friends |
 | `stop_source.hpp` | DEFER's `inplace_stop_source`, token and callback: stdexec's, except that a callback may return a handle, which the stop request defers to the requester's driver |
-| `gate.hpp` | `serial_gate` and `locked(gate, child)`: a contended release is `seq<back>(W, R)` in DEFER, a nested driver elsewhere |
-| `rw_gate.hpp` | `rw_gate`, `read_locked` and `write_locked`: a writer's release to readers is `seq<back>(par_list<back>(readers), R)`, and a reader that isn't last yields its continuation, so every reader a release admits starts before any reader's continuation, on the releasing driver only |
+| `gate.hpp` | `serial_gate` and `locked(gate, child)`: a contended release is `seq_deferred<front, back>(W, R)` in DEFER (W in the waiter's own node, R in ours, nothing returned), a nested driver elsewhere |
+| `rw_gate.hpp` | `rw_gate`, `read_locked` and `write_locked`: a writer's release to readers is `seq<back>(par_list<back>(readers), R)`, which starts every reader itself, a release to a writer is `seq_deferred<front, back>(W, R)`, and a reader that isn't last yields its continuation, so every reader a release admits starts before any reader's continuation, on the releasing driver only |
 | `algos.hpp` | `when_all` launches through `par<back>` in DEFER; `when_any`, through `par_until<back>` |
 | `sched.hpp` | drains with context tokens; `serial_executor`; `affine(child, sch)`, which returns a child that completes inline (`completes_inline_v`, in `algos.hpp`) unchanged |
 | `coro.hpp` | `task<T>` for DEFER (resumption records, the foreign path, S1 and S2), `operation_handle<coroutine_handle<P>>` (resumes with a record where P opts in, by a call otherwise), the awaiter's frame path for foreign resumptions, `await_sender` for any coroutine, and the C++26-style `sym_task<T>` |
 | `stop.hpp` | `stop_leaf`, which completes from a stop callback (in DEFER, by returning its completion) |
 | `checks_defer.cpp` | gate cascades, loops, a 10-child when_all, when_any: order and stack depth by N |
+| `checks_leftover.cpp` | regression checks: a gate's release inside a `when_all`'s launch (once a use after free) and inside a reader-writer gate's launch of readers (once a driver that looped for ever) |
 | `checks_rw.cpp` | the reader-writer gate: bursts of readers and cascades of writers and readers (order and stack depth by N), sharing and fairness, and rt5 across threads (also under ThreadSanitizer) |
 | `checks_coro.cpp`, `checks_affine.cpp`, `checks_stop.cpp` | coroutines; the executor and affine (also under ThreadSanitizer); the stop leaf |
 | `checks_constexpr.cpp` | small programs in `static_assert` (with `TH_CONSTEXPR_ALL`), and again at run time |
@@ -54,7 +55,7 @@ things are.
 | `checks_c.cpp`, `bench_c.cpp`, `cg_c.sh` | the C gate's cascade (order, stack depth by N), the C leaf, a C entry point; and their costs against the C++ ones, with the out-of-line push |
 | `ptx_check.cpp`, `ptx_check.sh` | a closed typed chain and an erased boundary built for nvptx64 with Clang's CUDA support |
 
-The checks run in CMake as `slice.checks_defer.*`, `slice.checks_rw.*`, `slice.checks_coro.*`,
+The checks run in CMake as `slice.checks_defer.*`, `slice.checks_rw.*`, `slice.checks_leftover.*`, `slice.checks_coro.*`,
 `slice.checks_affine.*`, `slice.checks_stop.*`, `slice.checks_constexpr.*`
 and the `.noexcept` builds; `cg.sh` takes `CONFIGS="4:0 4t:0"` for DEFER.
 Stack depth under ASan needs `ASAN_OPTIONS=detect_stack_use_after_return=0`.

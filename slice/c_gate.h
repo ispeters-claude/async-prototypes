@@ -31,7 +31,9 @@ bool c_gate_acquire(c_gate* g, c_gate_waiter* w);
 /* Release, and continue with r: with a waiter queued, the waiter holds the
    gate now, r is deferred to the back of d's list in node (the releaser's),
    and the waiter's admission runs now; otherwise r runs now. seq<back>(W, R),
-   in C. */
+   in C: the C++ gates' release before they stopped returning W, kept as the
+   measurement of the binding's costs. A release inside a launch leaves W in
+   the launcher's node, which checks_leftover.cpp shows is unsound. */
 th_handle c_gate_release(c_gate* g, th_deferrer* d, th_deferral* node, th_handle r);
 bool      c_gate_idle(c_gate* g);
 

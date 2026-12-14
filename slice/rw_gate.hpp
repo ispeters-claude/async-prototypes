@@ -5,12 +5,18 @@
 //
 // The releases, in DEFER (W: admit a waiter; R: our parent's completion):
 //
-//   a writer's, to a writer:         seq<back>(W, R), as serial_gate's
+//   a writer's, to a writer:         seq_deferred<front, back>(W, R), as
+//                                    serial_gate's
 //   a writer's, to the readers at
 //   the head of the queue:           seq<back>(par_list<back>(readers), R)
 //   a reader's, others still reading: seq<back>(nothing, R), a yield
-//   the last reader's, to a writer:  seq<back>(W, R)
+//   the last reader's, to a writer:  seq_deferred<front, back>(W, R)
 //   anyone's, nobody waiting:        R, typed
+//
+// No release returns a waiter's work: W waits in the waiter's own node, and
+// the launch starts every reader itself. Whoever follows our completion
+// keeps what it returns in a node of its own, which mustn't hold another
+// operation's work.
 //
 // So on the driver that releases, every reader a writer admits starts before
 // any of their continuations runs: a reader that completes inline during the
@@ -23,8 +29,7 @@
 // The launch detaches the run of readers from the gate, and counts them in,
 // under the gate's lock, before starting any; after that it touches only the
 // readers' own operations. It reads each reader's link before starting it,
-// and the last reader is started in tail position, so nothing touches the
-// launch once a reader may have completed and released the gate.
+// so nothing touches the launch once the last reader has started.
 //
 // The other modes have the C++26 shape: each admission runs in a nested
 // driver, then R. A reader's continuation can then run before the next
@@ -38,24 +43,23 @@ namespace th {
 
 class rw_gate {
   public:
+    // next: the queue's link; then: the admission, starting the protected
+    // child. In DEFER a waiter is a deferral, so that once it's out of the
+    // queue a release can defer it as it is (serial_gate's, for this gate).
+#if TH_MODE == TH_DEFER
+    struct waiter : deferral {
+        bool writer = false;
+    };
+    using link = deferral;
+#else
     struct waiter {
         waiter*       next = nullptr;
-        erased_handle admit; // start the protected child
+        erased_handle then;
         bool          writer = false;
     };
-
-    // A waiter's admission, as a handle (serial_gate's, for this gate).
-    struct admission {
-        waiter*                 w;
-        TH_INLINE erased_handle operator()() const noexcept { return w->admit; }
-        constexpr operator erased_handle() const noexcept { return {&thunk, w}; }
-
-      private:
-        static constexpr erased_handle thunk(TH_ERASED_PARAMS(data)) noexcept {
-            erased_handle e = static_cast<waiter*>(data)->admit;
-            TH_CONTINUE(e);
-        }
-    };
+    using link = waiter;
+#endif
+    static constexpr waiter* next_of(waiter* w) noexcept { return static_cast<waiter*>(w->next); }
 
     // What a release leaves to do.
     enum class next_t : int {
@@ -96,7 +100,7 @@ class rw_gate {
     handoff release() noexcept {
         lock();
         handoff h{next_t::free};
-        waiter* w = head_;
+        waiter* w = static_cast<waiter*>(head_);
         if (w == nullptr) {
             writer_ = false;
         } else if (w->writer) {
@@ -106,8 +110,8 @@ class rw_gate {
             writer_     = false;
             waiter* end = w;
             readers_    = 1;
-            while (end->next != nullptr && !end->next->writer) {
-                end = end->next;
+            while (end->next != nullptr && !next_of(end)->writer) {
+                end = next_of(end);
                 ++readers_;
             }
             head_     = end->next;
@@ -127,7 +131,7 @@ class rw_gate {
         lock();
         handoff h{next_t::others};
         if (--readers_ == 0) {
-            waiter* w = head_;
+            waiter* w = static_cast<waiter*>(head_);
             if (w == nullptr) {
                 h = {next_t::free};
             } else {
@@ -163,31 +167,19 @@ class rw_gate {
     std::atomic_flag mu_      = ATOMIC_FLAG_INIT;
     bool             writer_  = false;
     long             readers_ = 0;
-    waiter*          head_    = nullptr;
-    waiter**         tail_    = &head_;
+    link*            head_    = nullptr;
+    link**           tail_    = &head_;
 };
 
 #if TH_MODE == TH_DEFER
-// A gate waiter's storage: its place in the queue until it's admitted; then,
-// if starting it leaves work over, that work's node. A reader is admitted
-// only by a launch, which reads its link before starting it.
-struct rw_waiter_storage {
-    union {
-        rw_gate::waiter q{};
-        deferral        left;
-    };
-};
-
 // par<P> over a run-time list (the `list` leaf): start every waiter in the
-// list now; whatever one leaves erased runs later, deferred at P, in a node
-// in that waiter's own operation. A waiter's admission is erased, so each
-// but the last is one call, which follows its typed chain and returns what
-// it leaves; the last is started in tail position. The storage is the list's
-// head.
-//
-// A waiter's leftover is on the path to its critical section's completion,
-// so its operation lives until the leftover has run, and its release (which
-// reuses the storage) can't happen before.
+// list now; whatever one leaves erased runs later, deferred at P in the
+// waiter's own node. A waiter's admission is erased, so each is one call,
+// which follows its typed chain and returns what it leaves: that waiter's
+// own work, on the path to its critical section's completion, so its
+// operation lives until the leftover has run, and its release can't happen
+// before. The last waiter is called here too, not returned: it isn't the
+// launch's work. The storage is the list's head.
 template <placement P>
 class par_list {
   public:
@@ -198,22 +190,19 @@ class par_list {
         return deferring_handle<par_list>(this);
     }
 
-    TH_INLINE rw_gate::admission defer(deferrer& d) noexcept {
+    TH_INLINE no_operation defer(deferrer& d) noexcept {
         rw_gate::waiter* w = first_;
-        for (;;) {
-            rw_gate::waiter* next = w->next; // before w can complete
-            if (next == nullptr) {
-                return {w};
-            }
-            erased_handle e = w->admit(d); // erased: one call, which follows its chain
+        do {
+            rw_gate::waiter* next  = rw_gate::next_of(w); // before w can complete
+            erased_handle    admit = w->then;
+            erased_handle    e     = admit(d); // erased: one call, which follows its chain
             if (e) {
-                auto* s = reinterpret_cast<rw_waiter_storage*>(w);
-                std::construct_at(&s->left);
-                s->left.then = e;
-                defer_at<P>(d, s->left);
+                w->then = e; // out of the queue, and not yet released
+                defer_at<P>(d, *w);
             }
             w = next;
-        }
+        } while (w != nullptr);
+        return {};
     }
 
   private:
@@ -254,20 +243,20 @@ struct rw_locked_op {
     [[no_unique_address]] receiver_member_t<R, rw_locked_op> rcvr;
     connect_result_t<Child, rcvr_t>                          child;
 #if TH_MODE == TH_DEFER
-    // The waiter's storage (queue place, then a leftover's node) and the
-    // release's never live at once: the release follows the critical
-    // section, which follows any leftover.
+    // The waiter (queue place, then the node of its admission or of a
+    // leftover) and the release's storage never live at once: the release
+    // follows the critical section, which follows any leftover.
     struct admit_readers {
         seq<placement::back, deferring_handle<par_list<placement::back>>> fork;
         par_list<placement::back>                                          launch;
     };
     union {
-        rw_waiter_storage                            waiting{};
-        seq<placement::back, rw_gate::admission>     handoff;   // W, then R
-        admit_readers                                readers;   // the readers, then R
-        seq<placement::back, no_operation>           yield;     // nothing, then R
+        rw_gate::waiter                    waiting{};
+        seq_deferred<>                     handoff; // W at the front, R at the back
+        admit_readers                      readers; // the readers, then R
+        seq<placement::back, no_operation> yield;   // nothing, then R
     };
-    TH_INLINE rw_gate::waiter& w() noexcept { return waiting.q; }
+    TH_INLINE rw_gate::waiter& w() noexcept { return waiting; }
 #else
     rw_gate::waiter waiting;
     TH_INLINE rw_gate::waiter& w() noexcept { return waiting; }
@@ -282,7 +271,7 @@ struct rw_locked_op {
 #if TH_MODE == TH_DEFER
         std::construct_at(&waiting);
 #endif
-        w().admit  = operation_handle<connect_result_t<Child, rcvr_t>>(&child);
+        w().then   = operation_handle<connect_result_t<Child, rcvr_t>>(&child);
         w().writer = !Shared;
         return either(
             gate->acquire(w()),
@@ -303,7 +292,7 @@ struct rw_locked_op {
                 return later<Sig>(rcvr);
             } else if constexpr (n == rw_gate::next_t::writer) {
                 std::construct_at(&handoff);
-                return handoff(rw_gate::admission{h.first}, r());
+                return handoff(*h.first, r());
             } else if constexpr (n == rw_gate::next_t::readers) {
                 std::construct_at(&readers);
                 return readers.fork(readers.launch(h.first), r());
@@ -314,11 +303,11 @@ struct rw_locked_op {
         });
 #else
         if (h.next == rw_gate::next_t::writer) {
-            th::run(rw_gate::admission{h.first}); // nested
+            th::run(h.first->then); // nested
         } else if (h.next == rw_gate::next_t::readers) {
             for (rw_gate::waiter* w = h.first; w != nullptr;) {
-                rw_gate::waiter* next = w->next; // before w can complete
-                th::run(rw_gate::admission{w});  // nested, one after another
+                rw_gate::waiter* next = rw_gate::next_of(w); // before w can complete
+                th::run(w->then);                            // nested, one after another
                 w = next;
             }
         }

@@ -443,6 +443,45 @@ TH_INLINE void defer_at(deferrer& d, deferral& n) noexcept {
     }
 }
 
+// seq_deferred<PFirst, PLater>: as seq, for a first that is another
+// operation's work, such as a gate's next waiter. Following an operation's
+// handles may return only that operation's own work, because whoever follows
+// it (a launch, say) keeps what's returned in a node of its own, and a node
+// may hold only work of the operation it lives in. So first isn't returned:
+// it's deferred at PFirst in its own node, which lives in the operation
+// whose work it is, and later at PLater in ours. The step returns nothing.
+// Where both placements allow it, first runs before later; with first at
+// the back and later at the front, later runs first.
+template <placement PFirst = placement::front, placement PLater = placement::back>
+class seq_deferred {
+  public:
+    constexpr seq_deferred() noexcept {}
+
+    // first: a node holding the other operation's work, already set.
+    TH_INLINE deferring_handle<seq_deferred> operator()(deferral& first,
+                                                        erased_handle later) noexcept {
+        first_     = &first;
+        node_.then = later;
+        return deferring_handle<seq_deferred>(this);
+    }
+
+    TH_INLINE no_operation defer(deferrer& d) noexcept {
+        deferral* first = first_; // nothing reads *this once both are queued
+        if constexpr (PLater == placement::front) {
+            d.push_front(node_);
+            defer_at<PFirst>(d, *first);
+        } else {
+            defer_at<PFirst>(d, *first);
+            d.push_back(node_);
+        }
+        return {};
+    }
+
+  private:
+    deferral  node_;
+    deferral* first_ = nullptr;
+};
+
 // par<P>: start every child now; whatever a child leaves erased runs later,
 // deferred at P. Each child but the last is followed inline, here; the last
 // is started in tail position, and nothing touches *this after it, so the
