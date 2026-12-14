@@ -65,11 +65,23 @@ consteval auto transform_channel(Sigs sigs, Fn fn) {
     }
 }
 
+// ---- Inline completion ------------------------------------------------------
+// A sender completes inline if following its start handle reaches its
+// receiver's completion through typed handles alone, without a deferrer: by
+// the time following returns, on whatever driver started it, it has
+// completed. A sender says so with a static member `inline_completion`. It's
+// static, so algorithms can act on it at compile time: affine returns such a
+// child unchanged, and a task's awaiter starts it without atomics.
+template <class S>
+inline constexpr bool completes_inline_v =
+    requires { requires std::remove_cvref_t<S>::inline_completion; };
+
 // ---- just, just_error, just_stopped ---------------------------------------
 template <class Tag, class... Ts>
 struct just_sender {
     using sig                     = Tag(Ts...);
     static constexpr bool nothrow = (std::is_nothrow_move_constructible_v<Ts> && ...);
+    static constexpr bool inline_completion = true;
     std::tuple<Ts...>     vals;
 
     template <class Env>
@@ -314,8 +326,9 @@ struct then_op {
 
 template <class Tag, class Child, class F>
 struct then_sender {
-    Child child;
-    F     f;
+    static constexpr bool inline_completion = completes_inline_v<Child>;
+    Child                 child;
+    F                     f;
 
     template <class Env>
     static consteval auto get_completion_signatures() {

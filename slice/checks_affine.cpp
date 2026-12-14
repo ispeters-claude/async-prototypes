@@ -4,9 +4,11 @@
 //   - the executor runs its tasks one at a time and in order;
 //   - work a task defers (a gate's release, here) runs before the executor's
 //     next task: each drain has a driver of its own;
-//   - affine delivers where the operation started: DEFER skips the hop when
-//     the child completes on that resource, and hops when it completes on a
-//     pool worker outside the executor; other modes always hop.
+//   - affine delivers where the operation started: a child that completes
+//     inline by its type comes back unchanged, in every mode; otherwise DEFER
+//     skips the hop when the child completes on that resource (inline at run
+//     time, or on the executor), and hops when it completes on a pool worker
+//     outside the executor; other modes always hop.
 //
 // Built with SLICE_COUNT and SLICE_RESOURCE_PROBE.
 #include "gate.hpp"
@@ -97,6 +99,24 @@ struct note {
     template <class R>
     op<R> connect(R r) && noexcept {
         return {std::move(r), what};
+    }
+};
+
+// Completes inline, but its type doesn't say so: as far as affine can tell
+// at compile time, it might complete anywhere.
+struct runtime_inline {
+    template <class Env>
+    static consteval auto get_completion_signatures() {
+        return completion_signatures<set_value_t()>();
+    }
+    template <class R>
+    struct op {
+        R    rcvr;
+        auto start() & noexcept { return erased_handle(later<set_value_t()>(rcvr)); }
+    };
+    template <class R>
+    op<R> connect(R r) && noexcept {
+        return {std::move(r)};
     }
 };
 
@@ -196,7 +216,9 @@ static bool check_affine(const char* what, serial_executor& ex, Child child, lon
     done.wait();
     long hops = g_affine_hops.load() - hops0;
 #if TH_MODE != TH_DEFER
-    want_hops = 1; // no tokens: always hop
+    if (!completes_inline_v<Child>) {
+        want_hops = 1; // no tokens: always hop
+    }
 #endif
     char line[96];
     std::snprintf(line, sizeof line, "affine, %s: on the executor, %ld hop(s)", what, hops);
@@ -211,7 +233,10 @@ int main() {
     bool            ok = true;
     ok                 = check_serial(ex) && ok;
     ok                 = check_fork_in_executor(ex) && ok;
-    ok = check_affine("child completes inline", ex, just(), 0) && ok;
+    static_assert(completes_inline_v<decltype(then(just(), []() noexcept {}))>);
+    static_assert(!completes_inline_v<runtime_inline>);
+    ok = check_affine("child completes inline, by its type", ex, then(just(), []() noexcept {}), 0) && ok;
+    ok = check_affine("child completes inline, at run time", ex, runtime_inline{}, 0) && ok;
     ok = check_affine("child completes on the executor", ex, schedule(ex.get_scheduler()), 0) &&
          ok;
     ok = check_affine("child completes on a pool worker", ex, schedule(pool.get_scheduler()), 1) &&

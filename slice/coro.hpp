@@ -188,6 +188,10 @@ struct sender_awaiter {
                                                   nth<0, value_list>,
                                                   std::type_identity<set_value_t()>>::type;
     using list      = as_list_t<sigs>;
+    // A sender that completes inline by its type is started in await_ready,
+    // with no atomics and no suspension unless it stops (as stdexec's awaiter
+    // does for a sender whose completion behaviour is inline).
+    static constexpr bool inline_sender = completes_inline_v<S>;
 
     struct rcvr_t : operation_handle<rcvr_t, sender_awaiter> {
         using base_t = operation_handle<rcvr_t, sender_awaiter>;
@@ -202,7 +206,9 @@ struct sender_awaiter {
         template <class Sig>
         TH_INLINE static auto resume(sender_awaiter& self) noexcept {
             self.which = int(index_in<Sig, list>);
-            if constexpr (same_as<Sig, set_stopped_t()>) {
+            if constexpr (inline_sender) {
+                return no_operation{}; // await_ready is still starting us
+            } else if constexpr (same_as<Sig, set_stopped_t()>) {
                 // Unhandled: the task completes with set_stopped; its frame
                 // stays suspended until its operation is destroyed. (If the
                 // sender stops inline, await_suspend completes it.)
@@ -237,13 +243,34 @@ struct sender_awaiter {
     deferral             late; // resumes us after work an inline completion left
     slot<op_t>           op;
 
-    bool await_ready() noexcept { return false; }
+    bool await_ready() noexcept {
+        if constexpr (inline_sender) {
+            // Typed all the way to our receiver, which returns nothing: no
+            // deferrer, no driver, and the record stays where it is.
+            op.emplace_from([&] { return th::connect(std::move(sndr), rcvr_t{this}); });
+            [[maybe_unused]] erased_handle e = settle(operation_handle<op_t>(&*op));
+            assert(!e && "a sender that completes inline left work over");
+            return !stopped_inline();
+        } else {
+            return false;
+        }
+    }
 
     // Start the sender here, following its chain as far as types allow. If
     // it completes before that's done, don't suspend at all: no driver
     // round trip, no resumption. Otherwise suspend, and whatever the chain
     // left goes to the driver, as before.
     bool await_suspend(std::coroutine_handle<P>) noexcept {
+        if constexpr (inline_sender) { // it stopped, in await_ready
+            resumption* rec = std::exchange(owner->current, nullptr);
+            if (rec != nullptr) {
+                rec->next = after_inline();
+            } else {
+                trampoline t; // foreign: complete the task here, touch nothing after
+                t.run(after_inline());
+            }
+            return true;
+        }
         op.emplace_from([&] { return th::connect(std::move(sndr), rcvr_t{this}); });
         resumption* rec = owner->current;
         if (rec == nullptr) {

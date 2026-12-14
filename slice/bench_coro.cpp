@@ -12,7 +12,13 @@
 //   CORO_AWAIT=1   the coroutine awaits just(i) instead of a child task:
 //                  affinely, as std::execution::task does; th::task through
 //                  affine(just(i), sch), run on a run_loop (CORO_AWAIT=2:
-//                  just(i) itself, not affinely)
+//                  just(i) itself, not affinely). just completes inline by
+//                  its type, so affine returns it unchanged, and the awaiter
+//                  starts it without atomics.
+//   CORO_AWAIT=3   the coroutine awaits hidden_inline(i): a sender that completes
+//                  inline but whose type doesn't say so, affinely. stdexec's
+//                  task reschedules onto its scheduler after it; th::task
+//                  compares context tokens and doesn't.
 //
 //   bench_coro <n>
 #include <cstdio>
@@ -25,11 +31,33 @@ struct inline_env {
     using start_scheduler_type = ex::inline_scheduler;
 };
 using env_t = std::conditional_t<CORO_STD == 1, inline_env, ex::env<>>;
+// Completes inline, with no completion behaviour declared.
+struct hidden_inline {
+    using sender_concept = ex::sender_t;
+    long v;
+    template <class Self, class... Env>
+    static consteval auto get_completion_signatures() {
+        return ex::completion_signatures<ex::set_value_t(long)>();
+    }
+    template <class R>
+    struct op {
+        using operation_state_concept = ex::operation_state_t;
+        R    r;
+        long v;
+        void start() & noexcept { ex::set_value(std::move(r), v); }
+    };
+    template <class R>
+    op<R> connect(R r) && noexcept {
+        return {std::move(r), v};
+    }
+};
 ex::task<long, env_t> child(long i) { co_return i; }
 ex::task<long, env_t> parent(long n) {
     long s = 0;
     for (long i = 0; i < n; ++i) {
-    #if CORO_AWAIT
+    #if CORO_AWAIT == 3
+        s += co_await hidden_inline{i};
+    #elif CORO_AWAIT
         s += co_await ex::just(i);
     #else
         s += co_await child(i);
@@ -58,10 +86,33 @@ static long run(long n) { return parent(n).run(); }
     #include "sched.hpp"
 using namespace th;
 queue_scheduler g_sch;
-task<long>      parent(long n) {
+// Completes inline with set_value_t(long), but its type doesn't say so.
+struct hidden_inline {
+    long v;
+    template <class Env>
+    static consteval auto get_completion_signatures() {
+        return completion_signatures<set_value_t(long)>();
+    }
+    template <class R>
+    struct op {
+        R    rcvr;
+        long v;
+        TH_INLINE auto start() & noexcept {
+            construct_payload<set_value_t(long)>(destination_of<R, set_value_t(long)>(rcvr), v);
+            return later<set_value_t(long)>(rcvr);
+        }
+    };
+    template <class R>
+    op<R> connect(R r) && noexcept {
+        return {std::move(r), v};
+    }
+};
+task<long> parent(long n) {
     long s = 0;
     for (long i = 0; i < n; ++i) {
-    #if CORO_AWAIT == 2
+    #if CORO_AWAIT == 3
+        s += co_await affine(hidden_inline{i}, g_sch);
+    #elif CORO_AWAIT == 2
         s += co_await just(i);
     #else
         s += co_await affine(just(i), g_sch);

@@ -40,7 +40,7 @@ things are.
 | `gate.hpp` | `serial_gate` and `locked(gate, child)`: a contended release is `seq<back>(W, R)` in DEFER, a nested driver elsewhere |
 | `rw_gate.hpp` | `rw_gate`, `read_locked` and `write_locked`: a writer's release to readers is `seq<back>(par_list<back>(readers), R)`, and a reader that isn't last yields its continuation, so every reader a release admits starts before any reader's continuation, on the releasing driver only |
 | `algos.hpp` | `when_all` launches through `par<back>` in DEFER; `when_any`, through `par_until<back>` |
-| `sched.hpp` | drains with context tokens; `serial_executor`; `affine(child, sch)` |
+| `sched.hpp` | drains with context tokens; `serial_executor`; `affine(child, sch)`, which returns a child that completes inline (`completes_inline_v`, in `algos.hpp`) unchanged |
 | `coro.hpp` | `task<T>` for DEFER (resumption records, the foreign path, S1 and S2) and the C++26-style `sym_task<T>` |
 | `stop.hpp` | `stop_leaf`, which completes from a stop callback (in DEFER, by returning its completion) |
 | `checks_defer.cpp` | gate cascades, loops, a 10-child when_all, when_any: order and stack depth by N |

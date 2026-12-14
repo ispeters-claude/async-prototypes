@@ -546,10 +546,18 @@ continues_on_sender<std::decay_t<Child>, std::decay_t<Sch>> continues_on(Child&&
     return {std::forward<Child>(c), std::forward<Sch>(sch)};
 }
 // Completes as the child does, on the resource it started on, which must be
-// sch's: [exec.affine]. The token check is DEFER's.
+// sch's: [exec.affine]. A child that completes inline is already affine, and
+// comes back unchanged, in every mode (as stdexec's affine does with a
+// child whose completion behaviour is inline). Otherwise the token check is
+// DEFER's.
 template <class Child, class Sch>
-continues_on_sender<std::decay_t<Child>, std::decay_t<Sch>, true> affine(Child&& c, Sch&& sch) {
-    return {std::forward<Child>(c), std::forward<Sch>(sch)};
+auto affine(Child&& c, Sch&& sch) {
+    if constexpr (completes_inline_v<Child>) {
+        return std::decay_t<Child>(std::forward<Child>(c));
+    } else {
+        return continues_on_sender<std::decay_t<Child>, std::decay_t<Sch>, true>{
+            std::forward<Child>(c), std::forward<Sch>(sch)};
+    }
 }
 
 // ---- starts_on ------------------------------------------------------------

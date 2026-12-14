@@ -28,6 +28,8 @@ for c in $CONFIGS; do
     awstd) defs="-DCORO_STD=2 -DCORO_AWAIT=1"; what="await just: stdexec task" ;;
     awth) defs="-DCORO_S1=1 -DCORO_S2=1 -DCORO_AWAIT=1"; what="await just: affine, DEFER" ;;
     awplain) defs="-DCORO_S1=1 -DCORO_S2=1 -DCORO_AWAIT=2"; what="await just: plain, DEFER" ;;
+    opstd) defs="-DCORO_STD=2 -DCORO_AWAIT=3"; what="await hidden_inline: stdexec task" ;;
+    opth) defs="-DCORO_S1=1 -DCORO_S2=1 -DCORO_AWAIT=3"; what="await hidden_inline: affine, DEFER" ;;
     base) defs="";                           what="DEFER" ;;
     s1)   defs="-DCORO_S1=1";                what="DEFER +S1" ;;
     s12)  defs="-DCORO_S1=1 -DCORO_S2=1";    what="DEFER +S1+S2" ;;
@@ -36,7 +38,7 @@ for c in $CONFIGS; do
   # Static, except for the run_loop: a static libstdc++ there calls a null
   # pthread_cond_signal. (Nothing in an await's loop goes through the PLT.)
   link=-static
-  case $c in aw*) link="" ;; esac
+  case $c in aw*|op*) link="" ;; esac
   "$CXX" -std=${STD:-c++26} -O2 -DNDEBUG ${link:-} -DTH_MODE=4 $defs ${DEFS:-} \
     -isystem "$STDEXEC" -I"$DIR" "$DIR/bench_coro.cpp" -o "$OUT/bench"
   for k in 1 3; do
