@@ -70,8 +70,13 @@ consteval auto transform_channel(Sigs sigs, Fn fn) {
 // receiver's completion through typed handles alone, without a deferrer: by
 // the time following returns, on whatever driver started it, it has
 // completed. A sender says so with a static member `inline_completion`. It's
-// static, so algorithms can act on it at compile time: affine returns such a
-// child unchanged, and a task's awaiter starts it without atomics.
+// static, so algorithms can act on it at compile time: a task's awaiter
+// starts such a sender without atomics.
+//
+// A sender that completes on the execution resource it was started on
+// offers an `affine()` member, as [exec.affine]/5 and /6 recommend: affine
+// returns what it returns (for just: itself), with no hop. Completing
+// inline is the commonest reason, but not the only one.
 template <class S>
 inline constexpr bool completes_inline_v =
     requires { requires std::remove_cvref_t<S>::inline_completion; };
@@ -83,6 +88,8 @@ struct just_sender {
     static constexpr bool nothrow = (std::is_nothrow_move_constructible_v<Ts> && ...);
     static constexpr bool inline_completion = true;
     std::tuple<Ts...>     vals;
+
+    constexpr just_sender affine() && noexcept(nothrow) { return std::move(*this); }
 
     template <class Env>
     static consteval auto get_completion_signatures() {
@@ -329,6 +336,14 @@ struct then_sender {
     static constexpr bool inline_completion = completes_inline_v<Child>;
     Child                 child;
     F                     f;
+
+    // then completes where its child does.
+    constexpr auto affine() &&
+        requires requires(Child&& c) { std::move(c).affine(); }
+    {
+        using C = std::decay_t<decltype(std::move(child).affine())>;
+        return then_sender<Tag, C, F>{std::move(child).affine(), std::move(f)};
+    }
 
     template <class Env>
     static consteval auto get_completion_signatures() {

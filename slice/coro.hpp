@@ -1,7 +1,19 @@
 // Coroutines and the deferral protocol (DEFER only).
 //
-// th::task<T>: a lazily started coroutine that is a sender, and that can
-// co_await senders.
+// th::task<T, Environment>: a lazily started coroutine that is a sender, and
+// that can co_await senders.
+//
+// Affinity ([task.promise], [exec.affine]): the task's start scheduler,
+// SCHED, is start_scheduler_type(get_start_scheduler(get_env(rcvr))), or
+// start_scheduler_type() if the receiver has none. Environment's
+// start_scheduler_type, else task_scheduler (erased). The promise's
+// environment answers get_start_scheduler with it, and await_transform
+// wraps every awaited sender in affine, unless start_scheduler_type is
+// inline_scheduler (affinity to it means nothing). A task's own completion
+// is on SCHED's resource unless it's inline_scheduler, so a task offers
+// affine() then, and awaiting a task wraps nothing. SCHED is set at connect
+// rather than at start, as [task.state] has it: the receiver's environment
+// is the same at both, and S1 starts a child without calling its start.
 //
 // operation_handle<coroutine_handle<P>> resumes a coroutine: its behaviour
 // depends on what P supports. A promise that opts in (it has a `current`
@@ -49,6 +61,7 @@
 // symmetric transfer both ways and no protocol at all.
 #pragma once
 #include "algos.hpp"
+#include "sched.hpp"
 
 #include <atomic>
 #include <coroutine>
@@ -74,7 +87,20 @@ struct resumption {
     erased_handle next;
 };
 
-template <class T>
+// [task.class]/2: the start scheduler's type.
+template <class E>
+struct start_scheduler_of {
+    using type = task_scheduler;
+};
+template <class E>
+    requires requires { typename E::start_scheduler_type; }
+struct start_scheduler_of<E> {
+    using type = typename E::start_scheduler_type;
+};
+
+struct default_task_environment {};
+
+template <class T, class Environment = default_task_environment>
 class task;
 
 // A promise that opts in to resumption records.
@@ -157,8 +183,18 @@ struct task_link {
     std::coroutine_handle<> parent;
 };
 
-template <class P>
+template <class P, class Sch>
 struct promise_base {
+    using start_scheduler_type = Sch;
+
+    // The promise's environment ([task.promise]/12): the start scheduler.
+    struct env_t {
+        const promise_base* p;
+        TH_INLINE Sch query(get_start_scheduler_t) const noexcept { return p->sched; }
+    };
+    TH_INLINE env_t get_env() const noexcept { return {this}; }
+
+    Sch                    sched{}; // SCHED(*this)
     resumption*            current = nullptr;
     void*                  op      = nullptr;
     const completer_table* table   = nullptr;
@@ -241,9 +277,22 @@ TH_INLINE resume_handle<P> resume_of(P* p) noexcept {
 // co_await sndr, inside a coroutine whose promise is P: a task's, or any
 // other (then every resumption is foreign, and an unhandled stop or an
 // error that isn't an exception_ptr ends the program).
+// What an awaited sender sees of the coroutine: its promise's environment,
+// if it has one.
+template <class P>
+TH_INLINE auto promise_env(P& p) noexcept {
+    if constexpr (requires { p.get_env(); }) {
+        return p.get_env();
+    } else {
+        return empty_env{};
+    }
+}
+template <class P>
+using promise_env_t = decltype(promise_env(std::declval<P&>()));
+
 template <class P, class S>
 struct sender_awaiter {
-    using sigs       = completions_of_t<S, empty_env>;
+    using sigs       = completions_of_t<S, promise_env_t<P>>;
     using value_list = select_t<set_value_t, sigs>;
     static_assert(size_of<value_list> <= 1, "co_await takes one value completion at most");
     // With none, await_resume never returns normally.
@@ -266,6 +315,9 @@ struct sender_awaiter {
         template <class Sig>
         constexpr static void* destination_for(sender_awaiter& self) noexcept {
             return self.result.template destination<Sig>();
+        }
+        TH_INLINE static promise_env_t<P> env_for(sender_awaiter& self) noexcept {
+            return promise_env(*self.owner);
         }
         template <class Sig>
         TH_INLINE static auto resume(sender_awaiter& self) noexcept {
@@ -453,27 +505,29 @@ struct sender_awaiter {
 #if CORO_S1
 // co_await child_task, inside a task whose promise is P: as a sender, but the
 // child is started by transferring to it with the record.
-template <class P, class U>
+template <class P, class Task>
 struct task_awaiter;
 #endif
 
-template <class P>
+template <class P, class Sch>
 template <class S>
-auto promise_base<P>::await_transform(S&& s) noexcept {
+auto promise_base<P, Sch>::await_transform(S&& s) noexcept {
 #if CORO_S1
     if constexpr (requires { typename std::remove_cvref_t<S>::is_th_task; }) {
-        return task_awaiter<P, typename std::remove_cvref_t<S>::value_type>{
-            static_cast<P*>(this), std::forward<S>(s)};
+        return task_awaiter<P, std::remove_cvref_t<S>>{static_cast<P*>(this), std::forward<S>(s)};
     } else
 #endif
-    {
+        if constexpr (std::same_as<Sch, inline_scheduler>) {
         return sender_awaiter<P, std::decay_t<S>>{static_cast<P*>(this), std::forward<S>(s)};
+    } else {
+        using A = decltype(affine(std::forward<S>(s)));
+        return sender_awaiter<P, A>{static_cast<P*>(this), affine(std::forward<S>(s))};
     }
 }
 
-template <class T>
-struct promise : promise_base<promise<T>> {
-    task<T> get_return_object() noexcept;
+template <class T, class E>
+struct promise : promise_base<promise<T, E>, typename start_scheduler_of<E>::type> {
+    task<T, E> get_return_object() noexcept;
     template <class V>
     void return_value(V&& v) noexcept(std::is_nothrow_constructible_v<T, V>) {
 #if CORO_S2
@@ -487,20 +541,29 @@ struct promise : promise_base<promise<T>> {
         this->chosen = completion_index::value;
     }
 };
-template <>
-struct promise<void> : promise_base<promise<void>> {
-    task<void> get_return_object() noexcept;
+template <class E>
+struct promise<void, E> : promise_base<promise<void, E>, typename start_scheduler_of<E>::type> {
+    task<void, E> get_return_object() noexcept;
     void       return_void() noexcept { this->chosen = completion_index::value; }
 };
 
 } // namespace coro_detail
 
-template <class T>
+template <class T, class Environment>
 class task {
   public:
-    using promise_type = coro_detail::promise<T>;
-    using value_type   = T;
-    using is_th_task   = void;
+    using promise_type         = coro_detail::promise<T, Environment>;
+    using value_type           = T;
+    using is_th_task           = void;
+    using start_scheduler_type = typename start_scheduler_of<Environment>::type;
+
+    // Completes on SCHED's resource, which is its receiver's start
+    // scheduler's, unless that's inline_scheduler.
+    task affine() && noexcept
+        requires(!std::same_as<start_scheduler_type, inline_scheduler>)
+    {
+        return std::move(*this);
+    }
 
     explicit task(std::coroutine_handle<promise_type> h) noexcept : h_(h) {}
     task(task&& o) noexcept : h_(std::exchange(o.h_, {})) {}
@@ -527,6 +590,9 @@ class task {
         op(R r, std::coroutine_handle<promise_type> c) noexcept : rcvr(std::move(r)), h(c) {
             h.promise().op    = this;
             h.promise().table = &table;
+            if constexpr (requires { start_scheduler_type(get_start_scheduler(th::get_env(rcvr))); }) {
+                h.promise().sched = start_scheduler_type(get_start_scheduler(th::get_env(rcvr)));
+            }
         }
         op(op&&) = delete;
         ~op() { h.destroy(); }
@@ -579,18 +645,20 @@ class task {
 };
 
 namespace coro_detail {
-template <class T>
-task<T> promise<T>::get_return_object() noexcept {
-    return task<T>(std::coroutine_handle<promise<T>>::from_promise(*this));
+template <class T, class E>
+task<T, E> promise<T, E>::get_return_object() noexcept {
+    return task<T, E>(std::coroutine_handle<promise<T, E>>::from_promise(*this));
 }
-inline task<void> promise<void>::get_return_object() noexcept {
-    return task<void>(std::coroutine_handle<promise<void>>::from_promise(*this));
+template <class E>
+task<void, E> promise<void, E>::get_return_object() noexcept {
+    return task<void, E>(std::coroutine_handle<promise<void, E>>::from_promise(*this));
 }
 
 #if CORO_S1
-template <class P, class U>
+template <class P, class Task>
 struct task_awaiter {
-    using Q        = promise<U>;
+    using U         = typename Task::value_type;
+    using Q         = typename Task::promise_type;
     using value_sig = value_sig_of<U>;
 
     struct rcvr_t : operation_handle<rcvr_t, task_awaiter> {
@@ -613,6 +681,9 @@ struct task_awaiter {
         constexpr static void* destination_for(task_awaiter& self) noexcept {
             return self.result.template destination<Sig>();
         }
+        TH_INLINE static promise_env_t<P> env_for(task_awaiter& self) noexcept {
+            return promise_env(*self.owner);
+        }
         template <class Sig>
         TH_INLINE static auto resume(task_awaiter& self) noexcept {
             self.which = int(index_in<Sig, list>);
@@ -624,11 +695,11 @@ struct task_awaiter {
             }
         }
     };
-    using list = as_list_t<decltype(task<U>::template get_completion_signatures<empty_env>())>;
-    using op_t = typename task<U>::template op<rcvr_t>;
+    using list = as_list_t<decltype(Task::template get_completion_signatures<empty_env>())>;
+    using op_t = typename Task::template op<rcvr_t>;
 
     P*                  owner;
-    task<U>             child;
+    Task                child;
     storage_for_t<list> result;
     int                 which = -1;
     slot<op_t>          op;

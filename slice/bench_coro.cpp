@@ -9,16 +9,18 @@
 //                  (task_scheduler, type-erased, over sync_wait's run_loop)
 //   otherwise      th::task in DEFER, with CORO_S1 and CORO_S2
 //
-//   CORO_AWAIT=1   the coroutine awaits just(i) instead of a child task:
-//                  affinely, as std::execution::task does; th::task through
-//                  affine(just(i), sch), run on a run_loop (CORO_AWAIT=2:
-//                  just(i) itself, not affinely). just completes inline by
-//                  its type, so affine returns it unchanged, and the awaiter
-//                  starts it without atomics.
+//   CORO_AWAIT=1   the coroutine awaits just(i) instead of a child task, run
+//                  on a run_loop. Both tasks wrap it in affine, with their
+//                  default (erased) start scheduler; just has an affine()
+//                  member, so it comes back unchanged, and th::task's awaiter
+//                  starts it without atomics. (CORO_AWAIT=2: a th::task whose
+//                  start scheduler type is inline_scheduler, which wraps
+//                  nothing.)
 //   CORO_AWAIT=3   the coroutine awaits hidden_inline(i): a sender that completes
-//                  inline but whose type doesn't say so, affinely. stdexec's
-//                  task reschedules onto its scheduler after it; th::task
-//                  compares context tokens and doesn't.
+//                  inline but whose type doesn't say so, wrapped in affine by
+//                  the task. stdexec's task reschedules onto its scheduler
+//                  after it; th::task compares the driver's token with the
+//                  one its task_scheduler captured, and doesn't.
 //   CORO_AWAIT=4   a coroutine whose promise doesn't opt in to resumption
 //                  records, resumed directly, awaits hidden_inline(i): every
 //                  await is foreign.
@@ -145,15 +147,17 @@ static long run(long n) {
     return c.h.promise().value;
 }
     #else
-task<long> parent(long n) {
+struct inline_env {
+    using start_scheduler_type = inline_scheduler;
+};
+using parent_env = std::conditional_t<CORO_AWAIT == 2, inline_env, default_task_environment>;
+task<long, parent_env> parent(long n) {
     long s = 0;
     for (long i = 0; i < n; ++i) {
     #if CORO_AWAIT == 3
-        s += co_await affine(hidden_inline{i}, g_sch);
-    #elif CORO_AWAIT == 2
-        s += co_await just(i);
+        s += co_await hidden_inline{i};
     #else
-        s += co_await affine(just(i), g_sch);
+        s += co_await just(i);
     #endif
     }
     co_return s;

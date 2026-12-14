@@ -13,6 +13,9 @@
 // Built with SLICE_COUNT and SLICE_RESOURCE_PROBE.
 #include "gate.hpp"
 #include "sched.hpp"
+#if TH_MODE == TH_DEFER
+    #include "coro.hpp"
+#endif
 
 #include <atomic>
 #include <cstdio>
@@ -204,26 +207,61 @@ static bool check_fork_in_executor(serial_executor& ex) {
 }
 
 // affine: where does the completion run, and how often did it hop?
-template <class Child>
+// The start scheduler is the executor's own, or (erased) a task_scheduler
+// made from it, which captured its token.
+template <class Sch = serial_executor::scheduler, class Child>
 static bool check_affine(const char* what, serial_executor& ex, Child child, long want_hops) {
     latch       done(1);
     const void* where = nullptr;
     long        hops0 = g_affine_hops.load();
-    root_task   t(then(starts_on(ex.get_scheduler(), affine(std::move(child), ex.get_scheduler())),
+    root_task   t(then(starts_on(Sch(ex.get_scheduler()), affine(std::move(child))),
                        [&]() noexcept { where = g_current_resource; }),
                   done);
     t.start();
     done.wait();
     long hops = g_affine_hops.load() - hops0;
 #if TH_MODE != TH_DEFER
-    if (!completes_inline_v<Child>) {
+    if (!requires { std::move(child).affine(); }) {
         want_hops = 1; // no tokens: always hop
     }
 #endif
     char line[96];
-    std::snprintf(line, sizeof line, "affine, %s: on the executor, %ld hop(s)", what, hops);
+    std::snprintf(line, sizeof line, "affine%s, %s: on the executor, %ld hop(s)",
+                  std::same_as<Sch, task_scheduler> ? " (erased)" : "", what, hops);
     return expect(line, where == &ex && hops == want_hops);
 }
+
+#if TH_MODE == TH_DEFER
+// A task's awaits are affine ([task.promise]/6): started on the executor, it
+// resumes there after each co_await, wherever the sender completed, and
+// reports where it is. With inline_scheduler as its start scheduler type
+// nothing is wrapped, and it resumes wherever the sender completed.
+struct inline_env {
+    using start_scheduler_type = inline_scheduler;
+};
+template <class E, class S>
+task<const void*, E> where_after(S s) {
+    co_await std::move(s);
+    co_return g_current_resource;
+}
+template <class E = default_task_environment, class S>
+static bool check_task(const char* what, serial_executor& ex, S s, const void* want, long want_hops) {
+    latch       done(1);
+    const void* where = nullptr;
+    long        hops0 = g_affine_hops.load();
+    root_task   t(upon_error(then(starts_on(ex.get_scheduler(), where_after<E>(std::move(s))),
+                                  [&](const void* w) noexcept { where = w; }),
+                             [](std::exception_ptr) noexcept {}),
+                  done);
+    t.start();
+    done.wait();
+    long hops = g_affine_hops.load() - hops0;
+    char line[112];
+    std::snprintf(line, sizeof line, "task%s, %s: %ld hop(s)",
+                  std::same_as<E, inline_env> ? " (inline_scheduler)" : "", what, hops);
+    return expect(line, where == want && hops == want_hops);
+}
+#endif
 
 int main() {
     static const char* modes[] = {"EAGER", "ERASED", "TYPED", "VARIANT", "DEFER"};
@@ -241,6 +279,35 @@ int main() {
          ok;
     ok = check_affine("child completes on a pool worker", ex, schedule(pool.get_scheduler()), 1) &&
          ok;
+    // Para 5: a child with an affine() member comes back as itself; any
+    // other is wrapped.
+    static_assert(std::same_as<decltype(affine(just(1))), decltype(just(1))>);
+    static_assert(!std::same_as<decltype(affine(runtime_inline{})), runtime_inline>);
+    ok = check_affine<task_scheduler>("child completes inline, at run time", ex, runtime_inline{}, 0) &&
+         ok;
+    ok = check_affine<task_scheduler>("child completes on the executor", ex,
+                                      schedule(ex.get_scheduler()), 0) &&
+         ok;
+    ok = check_affine<task_scheduler>("child completes on a pool worker", ex,
+                                      schedule(pool.get_scheduler()), 1) &&
+         ok;
+#if TH_MODE == TH_DEFER
+    {
+        // The pool's drivers' token is its queue.
+        const void* pool_token = pool.get_scheduler().context();
+        ok = check_task("awaits a sender done on a pool worker", ex,
+                        schedule(pool.get_scheduler()), &ex, 1) &&
+             ok;
+        ok = check_task("awaits a sender done on the executor", ex, schedule(ex.get_scheduler()),
+                        &ex, 0) &&
+             ok;
+        ok = check_task("awaits a sender done inline, at run time", ex, runtime_inline{}, &ex, 0) &&
+             ok;
+        ok = check_task<inline_env>("awaits a sender done on a pool worker", ex,
+                                    schedule(pool.get_scheduler()), pool_token, 0) &&
+             ok;
+    }
+#endif
     std::printf("affine checks: %s\n", ok ? "all pass" : "FAIL");
     return ok ? 0 : 1;
 }

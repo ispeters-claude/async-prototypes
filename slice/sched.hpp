@@ -202,9 +202,13 @@ using schedule_sender = basic_schedule_sender<task_queue>;
 
 // A scheduler: something to schedule() on, and a queue that something
 // drains.
+//
+// A scheduler's context() is the token its resource's drivers pass to their
+// trampolines (deferrer::context()): for a queue, the queue.
 struct queue_scheduler {
     task_queue*     queue;
     schedule_sender schedule() const noexcept { return {queue}; }
+    const void*     context() const noexcept { return queue; }
     friend bool     operator==(queue_scheduler, queue_scheduler) = default;
 };
 
@@ -267,6 +271,7 @@ class serial_executor {
     struct scheduler {
         serial_executor* ex;
         basic_schedule_sender<serial_executor> schedule() const noexcept { return {ex}; }
+        const void* context() const noexcept { return ex; } // its drains' token
         friend bool operator==(scheduler, scheduler) = default;
     };
     scheduler get_scheduler() noexcept { return {this}; }
@@ -359,17 +364,23 @@ inline std::atomic<long> g_affine_fast{0}, g_affine_hops{0};
 #endif
 
 // Affine (affine below): the same, but in DEFER the hop is skipped where the
-// child completes on the resource the operation started on. The start
-// records its driver's token; the child's completion compares it with its
-// own driver's. Equal: deliver now. Different, or either unknown: hop. The
-// hop's completion delivers unconditionally. Elsewhere there is no token, and
-// affine always hops, as C++26's does.
+// child completes on sch's resource. The child's completion compares its
+// driver's token with sch's (sch.context(), known at connect: an erased
+// scheduler captures it when it's made, so this is a pointer comparison and
+// no call). Equal: deliver now. Different, or either unknown: hop. The
+// hop's completion delivers unconditionally. A scheduler with no context()
+// leaves the start to record its driver's token, which [exec.affine]/7 makes
+// sch's. Elsewhere there is no token, and affine always hops, as C++26's
+// does. Affine's hop is unstoppable ([exec.affine]/4): its schedule sees no
+// stop token.
 template <class Child, class Sch, class R, bool Affine = false>
 struct continues_on_op {
     using env_t                    = env_of_t<R>;
     using child_list               = as_list_t<completions_of_t<Child, env_t>>;
     using hop_sender               = decltype(th::schedule(std::declval<Sch>()));
+    using hop_env_t                = std::conditional_t<Affine, empty_env, env_t>;
     static constexpr std::size_t n = size_of<child_list>;
+    static constexpr bool sch_token = requires(const Sch& s) { s.context(); };
 
     struct child_rcvr : operation_handle<child_rcvr, continues_on_op> {
         using base_t = operation_handle<child_rcvr, continues_on_op>;
@@ -437,8 +448,12 @@ struct continues_on_op {
                           "a scheduler's completion carries nothing here");
             return nullptr;
         }
-        TH_INLINE static env_t env_for(continues_on_op& self) noexcept {
-            return th::get_env(self.rcvr);
+        TH_INLINE static hop_env_t env_for(continues_on_op& self) noexcept {
+            if constexpr (Affine) {
+                return {};
+            } else {
+                return th::get_env(self.rcvr);
+            }
         }
 
         template <class Sig>
@@ -495,12 +510,18 @@ struct continues_on_op {
     continues_on_op(Child&& c, Sch sch, R r)
         : rcvr(std::move(r)),
           child(th::connect(std::move(c), child_rcvr(this))),
-          hop(th::connect(th::schedule(sch), hop_rcvr(this))) {}
+          hop(th::connect(th::schedule(sch), hop_rcvr(this))) {
+#if TH_MODE == TH_DEFER
+        if constexpr (Affine && sch_token) {
+            token = sch.context();
+        }
+#endif
+    }
     continues_on_op(continues_on_op&&) = delete;
 
     TH_INLINE auto start() & noexcept {
 #if TH_MODE == TH_DEFER
-        if constexpr (Affine) {
+        if constexpr (Affine && !sch_token) {
             return deferring_handle<start_step>(&start_);
         } else
 #endif
@@ -562,7 +583,8 @@ struct continues_on_sender {
             return concat_t<completion_signatures<>,
                             completion_signatures<decayed_t<S>>...>();
         }(child_list()));
-        return concat_t<decayed, hop_extra_sigs<Sch, Env>, eptr_unless<nothrow_copies>>();
+        using hop_env = std::conditional_t<Affine, empty_env, Env>; // affine's hop is unstoppable
+        return concat_t<decayed, hop_extra_sigs<Sch, hop_env>, eptr_unless<nothrow_copies>>();
     }
 
     template <class R>
@@ -575,26 +597,151 @@ continues_on_sender<std::decay_t<Child>, std::decay_t<Sch>> continues_on(Child&&
                                                                          Sch&&   sch) {
     return {std::forward<Child>(c), std::forward<Sch>(sch)};
 }
-// Completes as the child does, on the resource it started on, which must be
-// sch's: [exec.affine]. A child that completes inline is already affine, and
-// comes back unchanged, in every mode (as stdexec's affine does with a
-// child whose completion behaviour is inline). Otherwise the token check is
-// DEFER's.
-template <class Child, class Sch>
-auto affine(Child&& c, Sch&& sch) {
-    if constexpr (completes_inline_v<Child>) {
-        return std::decay_t<Child>(std::forward<Child>(c));
+// ---- inline_scheduler and task_scheduler ---------------------------------
+// [exec.inline.scheduler]: schedule() completes at once, where it starts. No
+// resource, so no context().
+struct inline_scheduler {
+    constexpr auto schedule() const noexcept { return just(); }
+    friend constexpr bool operator==(inline_scheduler, inline_scheduler) noexcept = default;
+};
+
+// An erased scheduler (task's default start scheduler, as [exec.task.scheduler]
+// is C++26's): any scheduler that schedules onto a queue with push(work_item*),
+// as a function and the queue, plus its context token, captured when it's
+// made. Made from inline_scheduler, or default-constructed, it schedules
+// inline and has no token. Scheduling makes one indirect call; the token
+// costs nothing to read.
+class task_scheduler {
+  public:
+    using push_fn = void (*)(void* queue, work_item*) noexcept;
+
+    constexpr task_scheduler() noexcept = default;
+    constexpr task_scheduler(inline_scheduler) noexcept {}
+    template <class Sch>
+        requires(!std::same_as<std::remove_cvref_t<Sch>, task_scheduler>) &&
+                    requires(const Sch& s) {
+                        s.schedule().queue;
+                        s.context();
+                    }
+    task_scheduler(const Sch& s) noexcept
+        : push_(&push_to<std::remove_pointer_t<decltype(s.schedule().queue)>>),
+          queue_(s.schedule().queue),
+          token_(s.context()) {}
+
+    struct sender;
+    sender      schedule() const noexcept;
+    const void* context() const noexcept { return token_; }
+    friend bool operator==(const task_scheduler& a, const task_scheduler& b) noexcept {
+        return a.push_ == b.push_ && a.queue_ == b.queue_;
+    }
+
+  private:
+    template <class Queue>
+    static void push_to(void* q, work_item* t) noexcept {
+        static_cast<Queue*>(q)->push(t);
+    }
+
+    push_fn     push_  = nullptr;
+    void*       queue_ = nullptr;
+    const void* token_ = nullptr;
+};
+
+struct task_scheduler::sender {
+    push_fn push;
+    void*   queue;
+
+    template <class Env>
+    static consteval auto get_completion_signatures() {
+        return basic_schedule_sender<task_queue>::get_completion_signatures<Env>();
+    }
+
+    template <class R>
+    struct op : work_item {
+        [[no_unique_address]] receiver_member_t<R, op> rcvr;
+        push_fn push;
+        void*   queue;
+
+        op(R r, push_fn p, void* q) noexcept : rcvr(std::move(r)), push(p), queue(q) {}
+        op(op&&) = delete;
+
+        static erased_handle execute(TH_ERASED_PARAMS(p)) noexcept {
+            auto& self = *static_cast<op*>(p);
+            erased_handle e = TH_SETTLE(self.complete());
+            TH_CONTINUE(e);
+        }
+        TH_INLINE auto complete() noexcept {
+            if constexpr (unstoppable<stop_token_of_t<R>>) {
+                return th::set_value(rcvr);
+            } else {
+                return either(
+                    get_stop_token(th::get_env(rcvr)).stop_requested(),
+                    [&] { return th::set_stopped(rcvr); },
+                    [&] { return th::set_value(rcvr); });
+            }
+        }
+
+        // Inline (no queue): complete now. Otherwise queue, through the
+        // erased push.
+        TH_INLINE auto start() & noexcept {
+            return either(
+                push == nullptr,
+                [this] { return complete(); },
+                [this] {
+                    this->work = erased_handle(&execute, static_cast<void*>(this));
+                    push(queue, this);
+                    return no_operation{};
+                });
+        }
+    };
+
+    template <class R>
+    op<R> connect(R rcvr) && noexcept {
+        return op<R>(std::move(rcvr), push, queue);
+    }
+};
+inline task_scheduler::sender task_scheduler::schedule() const noexcept { return {push_, queue_}; }
+
+// ---- affine ---------------------------------------------------------------
+// [exec.affine]: completes as the child does, on the resource associated
+// with its receiver's start scheduler, on which it must have been started.
+// A child with an affine() member (one that completes where it started) is
+// replaced by what that returns, with no hop (para 5). Otherwise the child
+// is connected through continues_on, to the receiver's
+// get_start_scheduler, with an unstoppable hop and DEFER's token check
+// (para 7 allows completing early on the same resource).
+template <class Child>
+struct affine_sender {
+    Child child;
+
+    template <class Env>
+    static consteval auto get_completion_signatures() {
+        using Sch = decltype(get_start_scheduler(std::declval<const Env&>()));
+        return continues_on_sender<Child, Sch, true>::template get_completion_signatures<Env>();
+    }
+
+    template <class R>
+    auto connect(R rcvr) && {
+        auto sch = get_start_scheduler(th::get_env(rcvr));
+        return continues_on_op<Child, decltype(sch), R, true>(std::move(child), sch,
+                                                               std::move(rcvr));
+    }
+};
+template <class Child>
+auto affine(Child&& c) {
+    if constexpr (requires { std::move(c).affine(); }) {
+        return std::forward<Child>(c).affine();
     } else {
-        return continues_on_sender<std::decay_t<Child>, std::decay_t<Sch>, true>{
-            std::forward<Child>(c), std::forward<Sch>(sch)};
+        return affine_sender<std::decay_t<Child>>{std::forward<Child>(c)};
     }
 }
 
 // ---- starts_on ------------------------------------------------------------
 // Schedules on sch, then starts the child there; the child's environment
 // says its scheduler is sch.
+// (SCHED-ENV: get_start_scheduler, and here get_scheduler too.)
 template <class Sch, class Env>
-using scheduler_env = env<prop<get_scheduler_t, Sch>, Env>;
+using scheduler_env =
+    env<prop<get_start_scheduler_t, Sch>, env<prop<get_scheduler_t, Sch>, Env>>;
 
 template <class Sch, class Child, class R>
 struct starts_on_op {
@@ -620,7 +767,7 @@ struct starts_on_op {
             return destination_of<R, Sig>(self.rcvr);
         }
         TH_INLINE static env_t env_for(starts_on_op& self) noexcept {
-            return {{self.sch}, th::get_env(self.rcvr)};
+            return {{self.sch}, {{self.sch}, th::get_env(self.rcvr)}};
         }
 
         template <class Sig>
@@ -735,7 +882,8 @@ on_sender<std::decay_t<Sch>, std::decay_t<Child>> on(Sch&& sch, Child&& c) {
 // calling thread, starts, and drains that loop until the operation
 // completes. Returns the values as a tuple, or nothing if stopped; rethrows
 // an exception_ptr and throws any other error.
-using sync_wait_env = prop<get_scheduler_t, queue_scheduler>;
+using sync_wait_env =
+    env<prop<get_scheduler_t, queue_scheduler>, prop<get_start_scheduler_t, queue_scheduler>>;
 
 template <class Sigs>
 struct sync_wait_state {
@@ -766,7 +914,7 @@ struct sync_wait_rcvr : operation_handle<sync_wait_rcvr<Sigs>, sync_wait_state<S
     friend base_t;
 
     TH_INLINE static sync_wait_env env_for(sync_wait_state<Sigs>& self) noexcept {
-        return {self.loop.get_scheduler()};
+        return {{self.loop.get_scheduler()}, {self.loop.get_scheduler()}};
     }
     template <class Sig>
     static void* destination_for(sync_wait_state<Sigs>& self) noexcept {
