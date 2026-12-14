@@ -5,38 +5,41 @@
 // ([stoptoken.concepts]/3), so a callback that completes an operation has
 // to run the completion itself: inside the request, on the stack of
 // whoever asked, before the next callback runs. Here a callback may instead
-// return the handle that completes its operation, and the request defers
-// the callback itself: it runs on the requester's driver, after the request
-// has visited every callback, in the order the request reached them, and
-// its handle is followed there, typed. The request itself is then a bounded
-// step, and the completions it causes are ordinary handles on one
-// trampoline. Each deferred callback costs one indirect call, as running it
-// in the request would.
+// return the handle that completes its operation. The request runs every
+// callback as C++26 does, in order, and defers only the handles they
+// return: those run on the requester's driver, after the request has
+// visited every callback, in the order the request reached them. The
+// request itself is then a bounded step, and the completions it causes are
+// ordinary handles on one trampoline. A deferred handle is erased, so it
+// costs one indirect call beyond running the callback.
 //
 // A callback is one of:
 //
 //   f()                    returns void: as in C++26, so any C++26 callback
 //                          works unchanged
-//   f()                    returns a handle: f is deferred
+//   f()                    returns a handle: run in the request, as in
+//                          C++26; a handle that isn't empty is deferred
 //   f(deferrer&)           returns void: it may add to the requester's list,
 //                          as forwarding a request to another source does
 //
 // A callback that returns a handle hands its owner's completion to that
-// handle, and its node lives in the callback, so the owner must not destroy
-// the callback until it has run. A callback that returns its owner's
-// completion meets this by construction: the owner can't complete, so
-// destroys nothing, before the callback runs. (Deregistering such a
-// callback from another thread would wait until it had run, which could be
-// arbitrarily late; by the same argument nothing does.)
+// handle: the owner completes only through it, and destroys the callback
+// only once it has run. The handle's node lives in the callback, which is
+// in the owner, so it lives until the handle has run. An operation that can
+// complete another way too (a timer, say) arbitrates in the callback, as it
+// must in C++26: a callback that loses returns an empty handle, and nothing
+// is deferred. Running the callbacks in the request, and not deferring
+// them, is what makes that sound: by the time the request has finished,
+// each callback has made its choice, and a deregistration after that waits
+// for nothing.
 //
 // A request made where there's no driver (request_stop()) runs the deferred
-// callbacks on a local trampoline, once the request has visited every
+// handles on a local trampoline, once the request has visited every
 // callback. A request made from a step (request_stop(d)) puts them at the
-// back of d's list; forwarding from
-// one source to another is such a request, so a whole tree of stop sources
-// is stopped on the trampoline of whoever asked first. Its recursion is one
-// level per source in the tree: bounded by the program, not by how often
-// it runs.
+// back of d's list; forwarding from one source to another is such a
+// request, so a whole tree of stop sources is stopped on the trampoline of
+// whoever asked first. Its recursion is one level per source in the tree:
+// bounded by the program, not by how often it runs.
 //
 // A callback registered after stop was requested runs in its constructor,
 // as in C++26, and its handle on a local trampoline: there is no driver to
@@ -106,10 +109,8 @@ class callback_base {
   protected:
     using execute_fn_t = void(callback_base*, deferrer&) noexcept;
 
-    callback_base(const inplace_stop_source* source,
-                  execute_fn_t*              fn,
-                  deferral*                  node = nullptr) noexcept
-        : source_(source), execute_(fn), node_(node) {}
+    callback_base(const inplace_stop_source* source, execute_fn_t* fn) noexcept
+        : source_(source), execute_(fn) {}
     ~callback_base() = default;
 
     void register_callback() noexcept;
@@ -131,8 +132,6 @@ class callback_base {
     // The request sets this to null, under the lock, when it takes the
     // callback off the list; that also switches the union's active member.
     execute_fn_t* execute_;
-    // A callback that returns a handle: the node that defers it. Set once.
-    deferral* node_;
     union {
         list_members    list_{};
         execute_members exec_;
@@ -250,10 +249,7 @@ class inplace_stop_callback : stop_detail::callback_base {
         requires std::constructible_from<F, G>
     explicit inplace_stop_callback(inplace_stop_token token, G&& g) noexcept(
         std::is_nothrow_constructible_v<F, G>)
-        : callback_base(token.source_, &execute_impl, node()), f_(std::forward<G>(g)) {
-        if constexpr (returns_handle) {
-            node_->then = erased_handle(&run_deferred, static_cast<callback_base*>(this));
-        }
+        : callback_base(token.source_, &execute_impl), f_(std::forward<G>(g)) {
         register_callback();
     }
     ~inplace_stop_callback() {
@@ -267,15 +263,10 @@ class inplace_stop_callback : stop_detail::callback_base {
     inplace_stop_callback(inplace_stop_callback&&) = delete;
 
   private:
-    deferral* node() noexcept {
-        if constexpr (returns_handle) {
-            return &deferred_;
-        } else {
-            return nullptr;
-        }
-    }
-
-    // Run by the request (or, registered too late, by the constructor).
+    // Run by the request (or, registered too late, by the constructor). A
+    // handle the callback returns is deferred to the back of d's list, in
+    // the callback's node: after the request, or the constructor, has
+    // finished with the callback.
     static void execute_impl(callback_base* b, deferrer& d) noexcept {
         auto& self = *static_cast<inplace_stop_callback*>(b);
         if constexpr (takes_deferrer) {
@@ -283,21 +274,12 @@ class inplace_stop_callback : stop_detail::callback_base {
         } else if constexpr (!returns_handle) {
             std::move(self.f_)();
         } else {
-            d.push_back(self.deferred_); // the constructor's trampoline runs it
+            erased_handle e = erased_handle(std::move(self.f_)());
+            if (e) {
+                self.deferred_.then = e;
+                d.push_back(self.deferred_);
+            }
         }
-    }
-
-    // A deferred callback, on the requester's driver: run it, then follow
-    // its handle. It has completed, for deregistration, before the handle
-    // runs: the handle may destroy it.
-    static erased_handle run_deferred(TH_ERASED_PARAMS(data)) noexcept {
-        auto& self = *static_cast<inplace_stop_callback*>(static_cast<callback_base*>(data));
-        auto  h    = std::move(self.f_)();
-        if (self.source_ != nullptr) { // null: run from the constructor
-            self.exec_.completed.store(true, std::memory_order_release);
-        }
-        erased_handle e = TH_SETTLE(h);
-        TH_CONTINUE(e);
     }
 
     [[no_unique_address]] F f_;
@@ -337,13 +319,6 @@ inline bool inplace_stop_source::request_stop(deferrer& d) noexcept {
         // once remove_callback sees execute_ null, it reads these.
         auto* execute = std::exchange(cb->execute_, nullptr);
         std::construct_at(&cb->exec_);
-
-        if (cb->node_ != nullptr) {
-            // Deferred: it runs once the list is done, and nothing it does
-            // can reach us here. Still locked.
-            d.push_back(*cb->node_);
-            continue;
-        }
 
         bool removed_during_callback        = false;
         cb->exec_.removed_during_callback = &removed_during_callback;
