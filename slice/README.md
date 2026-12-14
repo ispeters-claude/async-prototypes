@@ -49,6 +49,9 @@ things are.
 | `checks_constexpr.cpp` | small programs in `static_assert` (with `TH_CONSTEXPR_ALL`), and again at run time |
 | `bench_defer.cpp`, `cg_defer.sh` | rt4's delivery (with function pointers and with the function in the type), a gate's and the reader-writer gate's releases, a stop request on a tree of `when_all`s, and `when_any` racing a stop leaf, counted alone |
 | `bench_coro.cpp`, `cg_coro.sh` | task awaits task, and a task awaits `just`, against `sym_task` and stdexec's `std::execution::task` |
+| `th_c.h`, `th_c.cpp` | the C binding (W-170): `th_handle`, a visible `th_deferral`, an opaque `th_deferrer` with out-of-line `th_push_back`/`th_push_front`, `th_context` and `th_run` |
+| `c_gate.h`, `c_gate.c`, `c_binding.hpp` | a serial gate and a leaf written in C, and C++ senders over them (`c_locked`, `c_leaf`) |
+| `checks_c.cpp`, `bench_c.cpp`, `cg_c.sh` | the C gate's cascade (order, stack depth by N), the C leaf, a C entry point; and their costs against the C++ ones, with the out-of-line push |
 | `ptx_check.cpp`, `ptx_check.sh` | a closed typed chain and an erased boundary built for nvptx64 with Clang's CUDA support |
 
 The checks run in CMake as `slice.checks_defer.*`, `slice.checks_rw.*`, `slice.checks_coro.*`,

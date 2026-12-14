@@ -412,6 +412,36 @@ foreach(mode 0 3 4 4t)
     )
 endforeach()
 
+# The C binding (W-170): a serial gate and a leaf written in C, over th_c.h's
+# opaque deferrer. Calling a C function through the C++ erased handle's
+# function type (and back) is a call through an incompatible function type,
+# which the layouts make work on these ABIs; Clang's -fsanitize=function
+# rejects it, so that one check is off here (see c_binding.hpp).
+foreach(mode 4 4t)
+    foreach(program checks_c bench_c)
+        set(target async_prototypes.slice.${program}.${mode})
+        add_executable(${target})
+        target_sources(${target} PRIVATE ${program}.cpp th_c.cpp c_gate.c)
+        slice_mode_definitions(${target} ${mode})
+        target_compile_options(
+            ${target}
+            PRIVATE $<$<CXX_COMPILER_ID:Clang>:-fno-sanitize=function>
+        )
+        target_link_libraries(${target} PRIVATE async_prototypes.stdexec.5afe072)
+    endforeach()
+    add_test(NAME slice.checks_c.${mode} COMMAND async_prototypes.slice.checks_c.${mode})
+    set_tests_properties(
+        slice.checks_c.${mode}
+        PROPERTIES ENVIRONMENT "ASAN_OPTIONS=detect_stack_use_after_return=0"
+    )
+    foreach(scenario c_gate_alone c_gate_handoff c_leaf c_push)
+        add_test(
+            NAME slice.bench_c.${mode}.${scenario}
+            COMMAND async_prototypes.slice.bench_c.${mode} ${scenario} 100
+        )
+    endforeach()
+endforeach()
+
 # Constrained builds (Target 7): DEFER's checks without exceptions or RTTI.
 foreach(program checks_defer checks_rw checks_stop checks_constexpr)
     set(target async_prototypes.slice.${program}.noexcept)
