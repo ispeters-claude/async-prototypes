@@ -302,6 +302,27 @@ foreach(mode 0 3 4 4t)
     )
 endforeach()
 
+# The reader-writer gate (stage 6): bursts of readers, cascades of writers and
+# readers, and rt5 across threads (also run under ThreadSanitizer by hand). The
+# nested baselines stop at 1000.
+foreach(mode 0 3 4 4t)
+    set(target async_prototypes.slice.checks_rw.${mode})
+    add_executable(${target})
+    target_sources(${target} PRIVATE checks_rw.cpp)
+    slice_mode_definitions(${target} ${mode})
+    target_link_libraries(${target} PRIVATE async_prototypes.stdexec.5afe072)
+    if(mode STREQUAL "0" OR mode STREQUAL "3")
+        set(cap 1000)
+    else()
+        set(cap 1000000)
+    endif()
+    add_test(NAME slice.checks_rw.${mode} COMMAND ${target} ${cap} 50)
+    set_tests_properties(
+        slice.checks_rw.${mode}
+        PROPERTIES ENVIRONMENT "ASAN_OPTIONS=detect_stack_use_after_return=0"
+    )
+endforeach()
+
 # The deferral protocol's measured scenarios (cg_defer.sh), as a short run.
 foreach(mode 0 3 4 4t)
     add_executable(async_prototypes.slice.bench_defer.${mode})
@@ -311,7 +332,18 @@ foreach(mode 0 3 4 4t)
         async_prototypes.slice.bench_defer.${mode}
         PRIVATE async_prototypes.stdexec.5afe072
     )
-    foreach(scenario rt4 gate_alone gate_handoff)
+    foreach(
+        scenario
+        rt4
+        rt4_typed
+        gate_alone
+        gate_handoff
+        rw_read_alone
+        rw_write_alone
+        rw_to_writer
+        rw_to_readers1
+        rw_to_readers4
+    )
         add_test(
             NAME slice.bench_defer.${mode}.${scenario}
             COMMAND async_prototypes.slice.bench_defer.${mode} ${scenario} 100
@@ -381,7 +413,7 @@ foreach(mode 0 3 4 4t)
 endforeach()
 
 # Constrained builds (Target 7): DEFER's checks without exceptions or RTTI.
-foreach(program checks_defer checks_stop checks_constexpr)
+foreach(program checks_defer checks_rw checks_stop checks_constexpr)
     set(target async_prototypes.slice.${program}.noexcept)
     add_executable(${target})
     target_sources(${target} PRIVATE ${program}.cpp)

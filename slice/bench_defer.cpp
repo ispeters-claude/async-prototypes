@@ -4,12 +4,25 @@
 //
 //   rt4          one asynchronous completion delivered through four `then`s,
 //                each of which may throw (two outcomes: VARIANT needs a
-//                choice), as the clean-room red team's rt4 measured
+//                choice), as the clean-room red team's rt4 measured: each
+//                `then` calls add1 through a function pointer
+//   rt4_typed    the same, with the function in each `then`'s type (a
+//                lambda calling add1), as real code usually has it
 //   gate_alone   acquire and release a serial_gate nobody waits on: the whole
 //                locked operation, uncontended
 //   gate_handoff the holder's child completes with one waiter queued: the
 //                release admits the waiter, whose child completes inline, and
 //                completes the holder's parent
+//
+//   rw_read_alone, rw_write_alone
+//                acquire and release an rw_gate nobody else holds, as a reader
+//                and as a writer: the whole operation, uncontended
+//   rw_to_writer a writer's release to one queued writer, whose child
+//                completes inline (gate_handoff, on an rw_gate)
+//   rw_to_readers1, rw_to_readers4
+//                a writer's release to 1 or 4 queued readers, whose children
+//                complete inline: the launch, each reader's yield (all but
+//                the last), and every completion
 //
 //   stop_tree    a stop request on a tree of when_alls of stop_leafs,
 //                when_all(when_all(L, L), when_all(L, L)): forwarding the
@@ -19,6 +32,7 @@
 //
 //   bench_defer <scenario> <n>
 #include "gate.hpp"
+#include "rw_gate.hpp"
 #include "stop.hpp"
 
 #include <cstdio>
@@ -117,7 +131,10 @@ static int add1(int x) { // may throw, as far as `then` knows
 
 int main(int argc, char** argv) {
     if (argc < 3) {
-        std::fprintf(stderr, "usage: bench_defer rt4|gate_alone|gate_handoff|stop_tree|any_stop <n>\n");
+        std::fprintf(stderr,
+                     "usage: bench_defer rt4|rt4_typed|gate_alone|gate_handoff|rw_read_alone|"
+                     "rw_write_alone|rw_to_writer|rw_to_readers1|rw_to_readers4|stop_tree|"
+                     "any_stop <n>\n");
         return 2;
     }
     const char* s = argv[1];
@@ -129,6 +146,64 @@ int main(int argc, char** argv) {
             auto f = [] { th::run(g_pending); };
             measured(f);
             g_sink += t.st.template get<set_value_t(int)>();
+        }
+    } else if (!std::strcmp(s, "rt4_typed")) {
+        auto f1 = [](int x) { return add1(x); };
+        for (long i = 0; i < n; ++i) {
+            task t(then(then(then(then(async_leaf{}, f1), f1), f1), f1));
+            t.start();
+            auto f = [] { th::run(g_pending); };
+            measured(f);
+            g_sink += t.st.template get<set_value_t(int)>();
+        }
+    } else if (!std::strcmp(s, "rw_read_alone") || !std::strcmp(s, "rw_write_alone")) {
+        rw_gate g;
+        if (s[3] == 'r') {
+            for (long i = 0; i < n; ++i) {
+                task t(read_locked(g, inline_leaf{}));
+                auto f = [&] { t.start(); };
+                measured(f);
+                g_sink += t.st.which;
+            }
+        } else {
+            for (long i = 0; i < n; ++i) {
+                task t(write_locked(g, inline_leaf{}));
+                auto f = [&] { t.start(); };
+                measured(f);
+                g_sink += t.st.which;
+            }
+        }
+    } else if (!std::strcmp(s, "rw_to_writer")) {
+        rw_gate g;
+        for (long i = 0; i < n; ++i) {
+            task holder(write_locked(g, manual_leaf{}));
+            holder.start();
+            task waiter(write_locked(g, inline_leaf{}));
+            waiter.start(); // queued
+            auto f = [] { th::run(g_pending); };
+            measured(f);
+            g_sink += holder.st.which + waiter.st.which;
+        }
+    } else if (!std::strcmp(s, "rw_to_readers1") || !std::strcmp(s, "rw_to_readers4")) {
+        rw_gate g;
+        int     k = s[13] - '0';
+        using reader_t = task<decltype(read_locked(g, inline_leaf{}))>;
+        for (long i = 0; i < n; ++i) {
+            task holder(write_locked(g, manual_leaf{}));
+            holder.start();
+            alignas(reader_t) unsigned char buf[4][sizeof(reader_t)];
+            reader_t*                        rs[4];
+            for (int j = 0; j < k; ++j) {
+                rs[j] = ::new (buf[j]) reader_t(read_locked(g, inline_leaf{}));
+                rs[j]->start(); // queued
+            }
+            auto f = [] { th::run(g_pending); };
+            measured(f);
+            g_sink += holder.st.which;
+            for (int j = 0; j < k; ++j) {
+                g_sink += rs[j]->st.which;
+                rs[j]->~reader_t();
+            }
         }
     } else if (!std::strcmp(s, "gate_alone")) {
         serial_gate g;
