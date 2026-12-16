@@ -303,49 +303,39 @@ foreach(mode 0 3 4 4t)
     )
 endforeach()
 
-# SLOT: the same checks, as far as it's written (no when_all or when_any),
-# with each way of restarting a loop (TH_SLOT_RESTART), and its scenarios.
-foreach(restart 0 1 2)
-    set(target async_prototypes.slice.checks_defer.5.${restart})
+# SLOT: the same checks, as far as it's written (no when_all or when_any), and
+# its scenarios.
+foreach(name checks_defer bench_defer)
+    set(target async_prototypes.slice.${name}.5)
     add_executable(${target})
-    target_sources(${target} PRIVATE checks_defer.cpp)
+    target_sources(${target} PRIVATE ${name}.cpp)
     slice_mode_definitions(${target} 5)
-    target_compile_definitions(
-        ${target}
-        PRIVATE TH_SLOT_RESTART=${restart} TH_CHECK_NODES
-    )
+    target_compile_definitions(${target} PRIVATE TH_CHECK_NODES)
     target_link_libraries(${target} PRIVATE async_prototypes.stdexec.5afe072)
-    add_test(NAME slice.checks_defer.5.${restart} COMMAND ${target} 1000000)
-    set_tests_properties(
-        slice.checks_defer.5.${restart}
-        PROPERTIES ENVIRONMENT "ASAN_OPTIONS=detect_stack_use_after_return=0"
+endforeach()
+add_test(
+    NAME slice.checks_defer.5
+    COMMAND async_prototypes.slice.checks_defer.5 1000000
+)
+set_tests_properties(
+    slice.checks_defer.5
+    PROPERTIES ENVIRONMENT "ASAN_OPTIONS=detect_stack_use_after_return=0"
+)
+foreach(
+    scenario
+    rt4
+    rt4_typed
+    erased4
+    loop_typed
+    loop_erased
+    loop_mixed
+    gate_alone
+    gate_handoff
+)
+    add_test(
+        NAME slice.bench_defer.5.${scenario}
+        COMMAND async_prototypes.slice.bench_defer.5 ${scenario} 100
     )
-
-    set(target async_prototypes.slice.bench_defer.5.${restart})
-    add_executable(${target})
-    target_sources(${target} PRIVATE bench_defer.cpp)
-    slice_mode_definitions(${target} 5)
-    target_compile_definitions(
-        ${target}
-        PRIVATE TH_SLOT_RESTART=${restart} TH_CHECK_NODES
-    )
-    target_link_libraries(${target} PRIVATE async_prototypes.stdexec.5afe072)
-    foreach(
-        scenario
-        rt4
-        rt4_typed
-        erased4
-        loop_typed
-        loop_erased
-        loop_mixed
-        gate_alone
-        gate_handoff
-    )
-        add_test(
-            NAME slice.bench_defer.5.${restart}.${scenario}
-            COMMAND ${target} ${scenario} 100
-        )
-    endforeach()
 endforeach()
 
 # The reader-writer gate (stage 6): bursts of readers, cascades of writers and

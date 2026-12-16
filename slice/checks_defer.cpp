@@ -199,12 +199,12 @@ struct vleaf {
             g_trace.push_back(id);
             return either(
                 v >= 0,
-                [this TH_AND_CAPTURE] {
+                [this TH_AND_CAPTURE] TH_BRANCH {
                     construct_payload<set_value_t(int)>(
                         destination_of<R, set_value_t(int)>(rcvr), v);
                     return later<set_value_t(int)>(rcvr TH_AND_PASS);
                 },
-                [this TH_AND_CAPTURE] {
+                [this TH_AND_CAPTURE] TH_BRANCH {
                     return later<set_stopped_t()>(rcvr TH_AND_PASS);
                 });
         }
@@ -234,6 +234,53 @@ static bool check_when_all(int n) {
     }
     std::printf("when_all x10: %7d trips,   stack %8ld B: %s\n", n, depth(), ok ? "ok" : "FAIL");
     return ok;
+}
+#endif
+
+#if TH_MODE != TH_EAGER // see check_loop
+// Loops inside loops, and two loops of one type in sequence, each of whose
+// children completes inline or (through an erased boundary) doesn't: n laps of
+// the outer loop, three of each inner one, the second inner loop starting
+// inside the first's completion.
+template <class Make>
+static bool check_nested(const char* name, int n, Make make) {
+    int laps = 0, inner = 0, i = 0;
+    mark_top();
+    run_root(repeat_until(then(let_value(then(make(inner, i), [] { return 0; }),
+                                         [&](int&) noexcept { return make(inner, i); }),
+                               [&]() noexcept { return ++laps == n; })),
+             [](auto&) {});
+    bool ok = laps == n && inner == 6 * n && depth() < 65536;
+    std::printf("%s: %7d laps,    stack %8ld B: %s\n",
+                name,
+                n,
+                long(depth()),
+                ok ? "ok" : "FAIL");
+    return ok;
+}
+static bool check_nested_loops(int n) {
+    auto last = [](int& count, int& i) {
+        return [&]() noexcept {
+            ++count;
+            return ++i % 3 == 0;
+        };
+    };
+    bool ok = check_nested("inner typed ", n, [=](int& c, int& i) {
+        return repeat_until(then(leaf{0}, last(c, i)));
+    });
+    ok      = check_nested("inner erased",
+                      n,
+                      [=](int& c, int& i) {
+                          return repeat_until(erase_boundary(then(leaf{0}, last(c, i))));
+                      }) &&
+         ok;
+    return check_nested("outer erased",
+                        n,
+                        [=](int& c, int& i) {
+                            return erase_boundary(
+                                repeat_until(then(leaf{0}, last(c, i))));
+                        }) &&
+           ok;
 }
 #endif
 
@@ -294,6 +341,7 @@ int main(int argc, char** argv) {
 #if TH_MODE != TH_EAGER
         ok = check_loop(int(n)) && ok;
         ok = check_erased_loop(int(n)) && ok;
+        ok = check_nested_loops(int(n)) && ok;
 #endif
     }
 #if TH_MODE != TH_SLOT

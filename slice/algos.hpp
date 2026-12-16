@@ -81,18 +81,6 @@ template <class S>
 inline constexpr bool completes_inline_v =
     requires { requires std::remove_cvref_t<S>::inline_completion; };
 
-// The opposite promise: starting the sender never completes its receiver
-// before start returns. Its completion comes through a driver: from a
-// queue, or through an erased boundary, whose receiver leaves it in `next`. A
-// sender says so with a static member `completes_later`. Only SLOT asks: a
-// loop needs to know whether a child it starts can come straight back to
-// it, which DEFER reads off the type that start returns. Leaving the promise
-// out costs a loop a trip through the driver; a false one lets the stack
-// grow.
-template <class S>
-inline constexpr bool completes_later_v =
-    requires { requires std::remove_cvref_t<S>::completes_later; };
-
 // ---- just, just_error, just_stopped ---------------------------------------
 template <class Tag, class... Ts>
 struct just_sender {
@@ -115,7 +103,7 @@ struct just_sender {
 
         TH_INLINE auto start(TH_DRIVER) & noexcept {
             return std::apply(
-                [&](Ts&... vs) {
+                [&](Ts&... vs) TH_BRANCH_ATTR {
                     return try_complete_with<sig>(rcvr TH_AND_PASS, std::move(vs)...);
                 },
                 vals);
@@ -163,7 +151,7 @@ struct just_unless_stopped_sender {
 
         TH_INLINE auto values(TH_DRIVER) noexcept {
             return std::apply(
-                [&](Ts&... vs) {
+                [&](Ts&... vs) TH_BRANCH_ATTR {
                     return try_complete_with<sig>(rcvr TH_AND_PASS, std::move(vs)...);
                 },
                 vals);
@@ -175,8 +163,8 @@ struct just_unless_stopped_sender {
             } else {
                 return either(
                     get_stop_token(th::get_env(rcvr)).stop_requested(),
-                    [&] { return th::set_stopped(rcvr TH_AND_PASS); },
-                    [&] { return values(TH_PASS); });
+                    [&] TH_BRANCH { return th::set_stopped(rcvr TH_AND_PASS); },
+                    [&] TH_BRANCH { return values(TH_PASS); });
             }
         }
     };
@@ -330,6 +318,14 @@ struct then_op {
             }
         };
         if constexpr (nothrow_apply<F, Sig>) {
+#if TH_MODE == TH_SLOT
+            if constexpr (completes_through_next<R, Out>) { // as complete_with
+                later<Out>(rcvr, th_deferrer_);
+                construct_payload_from<Out>(dest(), call);
+                destroy_payload<Sig>(p);
+                return;
+            }
+#endif
             construct_payload_from<Out>(dest(), call);
             destroy_payload<Sig>(p); // before completing: the parent may destroy *this
             return later<Out>(rcvr TH_AND_PASS);
@@ -345,8 +341,10 @@ struct then_op {
             destroy_payload<Sig>(p);
             return either(
                 ok,
-                [&] { return later<Out>(rcvr TH_AND_PASS); },
-                [&] { return later<set_error_t(exception_ptr)>(rcvr TH_AND_PASS); });
+                [&] TH_BRANCH { return later<Out>(rcvr TH_AND_PASS); },
+                [&] TH_BRANCH {
+                    return later<set_error_t(exception_ptr)>(rcvr TH_AND_PASS);
+                });
         }
     }
 };
@@ -354,7 +352,6 @@ struct then_op {
 template <class Tag, class Child, class F>
 struct then_sender {
     static constexpr bool inline_completion = completes_inline_v<Child>;
-    static constexpr bool completes_later   = completes_later_v<Child>;
     Child                 child;
     F                     f;
 
@@ -580,14 +577,15 @@ struct let_op {
             return either(
                 s != nullptr,
                 [&] { return start_later(*s TH_AND_PASS); },
-                [&] { return later<set_error_t(exception_ptr)>(rcvr TH_AND_PASS); });
+                [&] TH_BRANCH {
+                    return later<set_error_t(exception_ptr)>(rcvr TH_AND_PASS);
+                });
         }
     }
 };
 
 template <class Tag, class Child, class F>
 struct let_sender {
-    static constexpr bool completes_later = completes_later_v<Child>;
     Child child;
     F     f;
 
@@ -1395,45 +1393,53 @@ struct repeat_until_op {
             }
             return either(
                 c != nullptr,
-                [&] { return how(*c); },
-                [&] { return later<set_error_t(exception_ptr)>(rcvr TH_AND_PASS); });
+                [&] TH_BRANCH { return how(*c); },
+                [&] TH_BRANCH {
+                    return later<set_error_t(exception_ptr)>(rcvr TH_AND_PASS);
+                });
         }
     }
 
-    TH_INLINE auto start(TH_DRIVER) & noexcept {
 #if TH_MODE == TH_SLOT
-        return connect_then(
-            [&](child_op_t& c) {
-                operation_handle<child_op_t>::start_laps(&c, th_deferrer_);
-            },
-            th_deferrer_);
-#else
-        return connect_then([](child_op_t& c) { return th::start(c); });
-#endif
+    // Run laps from a fresh child, until one ends without asking for another
+    // from inside its start. *this may be gone by then, so a lap asks here.
+    template <class D>
+    TH_INLINE static void run_laps(void* c, D d) noexcept {
+        do {
+            void* asked = nullptr;
+            static_cast<child_op_t*>(c)->start(d.template within<repeat_until_op>(asked));
+            c = asked;
+        } while (c != nullptr);
     }
 
-#if TH_MODE == TH_SLOT
-    // A child that can complete inside its start would come back here from
-    // inside this call, a level deeper each lap: it's restarted through
-    // `next`. One that can't is started by a call, as DEFER does. The types
-    // no longer say which, so the child has to.
-    TH_INLINE void again(bool done, deferrer& th_deferrer_) noexcept {
+    TH_INLINE void start(auto d) & noexcept {
+        connect_then([&](child_op_t& c) TH_BRANCH_ATTR { run_laps(&c, d); }, d);
+    }
+
+    // If the child completed inside its start, starting another here would
+    // go a level deeper each lap, so ask run_laps for it. If not, it came
+    // from the driver, and this is the bottom: start it.
+    template <class D>
+    TH_INLINE void again(bool done, D d) noexcept {
         child_op.reset(); // the child has completed
         if (done) {
-            later<set_value_t()>(rcvr, th_deferrer_);
+            later<set_value_t()>(rcvr, d);
             return;
         }
         connect_then(
-            [&](child_op_t& c) {
-                if constexpr (TH_SLOT_RESTART != 1 && completes_later_v<Child>) {
-                    c.start(th_deferrer_);
+            [&](child_op_t& c) TH_BRANCH_ATTR {
+                if constexpr (D::template inside<repeat_until_op>) {
+                    d.template ask<repeat_until_op>(&c);
                 } else {
-                    th_deferrer_.set_next(operation_handle<child_op_t>(&c));
+                    run_laps(&c, d);
                 }
             },
-            th_deferrer_);
+            d);
     }
 #else
+    TH_INLINE auto start() & noexcept {
+        return connect_then([](child_op_t& c) { return th::start(c); });
+    }
 
     // again()'s type has to be named: in EAGER mode the restart nests a call
     // that ends in again() itself, so it can't be deduced. A restart returns
@@ -1460,7 +1466,7 @@ struct repeat_until_op {
         child_op.reset(); // the child has completed
         return either(
             done,
-            [&] { return later<set_value_t()>(rcvr TH_AND_PASS); },
+            [&] TH_BRANCH { return later<set_value_t()>(rcvr TH_AND_PASS); },
             [&] { return connect_then([](child_op_t& c) { return start_later(c); }); });
     }
 #endif
@@ -1468,7 +1474,6 @@ struct repeat_until_op {
 
 template <class Child>
 struct repeat_until_sender {
-    static constexpr bool completes_later = completes_later_v<Child>;
     Child child;
 
     template <class Env>
@@ -1614,17 +1619,17 @@ struct boundary_op : boundary_base<completions_of_t<Child, erased_env>, R> {
               erased_receiver<sigs>{opaque<record*>(static_cast<record*>(this))})) {}
 
     // The callee's start, as if called through an entry in another TU.
-    [[gnu::noinline]] constexpr static erased_result
-    start_child(child_op_t* c TH_AND_DRIVER) noexcept {
 #if TH_MODE == TH_SLOT
-        th::start(*c, th_deferrer_);
+    [[gnu::noinline]] static void start_child(child_op_t* c, deferrer& d) noexcept {
+        th::start(*c, driver_ref<>(d));
+    }
+    TH_INLINE void start(auto d) & noexcept { start_child(opaque(&child), d.erased()); }
 #else
+    [[gnu::noinline]] constexpr static erased_handle start_child(child_op_t* c) noexcept {
         return settle(th::start(*c));
+    }
+    TH_INLINE erased_handle start() & noexcept { return start_child(opaque(&child)); }
 #endif
-    }
-    TH_INLINE erased_result start(TH_DRIVER) & noexcept {
-        return start_child(opaque(&child) TH_AND_PASS);
-    }
 };
 
 // A boundary whose callee is compiled separately. Callee declares its
@@ -1673,7 +1678,6 @@ remote_sender<Callee, std::decay_t<Args>...> remote(Args&&... args) {
 
 template <class Child>
 struct boundary_sender {
-    static constexpr bool completes_later = true; // its receiver is erased
     Child child;
 
     // What the child declares against the erased environment, whatever ours.

@@ -76,13 +76,18 @@ Built so far: `just`, `then`, `let_value` and its siblings, `repeat_until`, the
 erased boundary and `serial_gate`. `when_all`, `when_any`, the reader-writer
 gate and `function` aren't.
 
-A loop has to know whether a child it starts can complete inside that start:
-if it can, the restart must go through the driver, or the stack grows. DEFER
-reads that off the type that `start` returns. With `void` there's nothing to
-read, so a sender says so itself (`completes_later`), and nothing checks it.
-`TH_SLOT_RESTART` picks what a loop does about it: use the promise (0), always
-go through the driver (1), or use the promise and also run a loop of known
-types without going back to the driver (2).
+A loop has to know whether its child completed inside its start: if it did,
+starting another there would grow the stack. DEFER reads that off the type that
+`start` returns. Here it's in the type that's passed: a `driver_ref<Loops...>`,
+which is the `deferrer&` and the loops whose child's start we're inside of. A
+loop adds itself as it starts a child, with a place on its own frame where
+another lap can be asked for, and the driver starts again with none. So a typed
+loop never goes to the driver, and passing on less than one was given doesn't
+compile, short of `erased()`, which an erased boundary uses.
+
+A step may leave `next` before it has finished, because nothing runs until it
+returns. A completion through an erased receiver does, so that it needn't keep
+the deferrer across the call that asks where the payload goes.
 
 By hand, under ThreadSanitizer:
 

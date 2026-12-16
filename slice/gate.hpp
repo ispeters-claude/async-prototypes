@@ -347,7 +347,7 @@ struct locked_op {
 #endif
         return either(
             gate->acquire(waiting),
-            [this TH_AND_CAPTURE] {
+            [this TH_AND_CAPTURE] TH_BRANCH {
                 return th::start(child TH_AND_PASS);
             },                              // ours now: start in tail position
             [] { return no_operation{}; }); // queued: admitted later
@@ -417,7 +417,6 @@ struct locked_op {
 
 template <class Child>
 struct locked_sender {
-    static constexpr bool completes_later = completes_later_v<Child>;
     serial_gate* gate;
     Child        child;
 

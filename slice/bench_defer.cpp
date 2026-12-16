@@ -110,16 +110,17 @@ struct mixed_leaf {
         R              rcvr;
         int*           count;
         TH_INLINE auto start(TH_DRIVER) & noexcept {
-            return either((++*count & 1) != 0,
-                          [&] { return later<set_value_t()>(rcvr TH_AND_PASS); },
-                          [&] {
-                              erased_handle h = rcvr.template complete<set_value_t()>();
+            return either(
+                (++*count & 1) != 0,
+                [&] TH_BRANCH { return later<set_value_t()>(rcvr TH_AND_PASS); },
+                [&] {
+                    erased_handle h = rcvr.template complete<set_value_t()>();
 #if TH_MODE == TH_SLOT
-                              th_deferrer_.set_next(h);
+                    th_deferrer_.set_next(h);
 #else
-                              return h;
+                    return h;
 #endif
-                          });
+                });
         }
     };
     template <class R>
