@@ -834,18 +834,18 @@ TH_INLINE void defer_at(deferrer& d, deferral& n) noexcept {
 template <placement PFirst = placement::front, placement PLater = placement::back>
 class seq_deferred {
   public:
-    constexpr seq_deferred() noexcept {}
+    constexpr seq_deferred() noexcept : pending_{} {}
 
     // first: a node holding the other operation's work, already set.
     TH_INLINE deferring_handle<seq_deferred> operator()(deferral& first,
                                                         erased_handle later) noexcept {
-        node_.next = &first;
-        node_.then = later;
+        pending_ = {&first, later};
         return deferring_handle<seq_deferred>(this);
     }
 
     TH_INLINE no_operation defer(deferrer& d) noexcept {
-        deferral* first = node_.next; // nothing reads *this once both are queued
+        auto [first, later]             = pending_; // from here on there's only the node
+        std::construct_at(&node_)->then = later;
         if constexpr (PLater == placement::front) {
             d.push_front(node_);
             defer_at<PFirst>(d, *first);
@@ -857,7 +857,14 @@ class seq_deferred {
     }
 
   private:
-    deferral node_; // until it's queued, its link holds first's address
+    struct pending {
+        deferral*     first;
+        erased_handle later;
+    };
+    union {
+        pending  pending_; // until the step runs
+        deferral node_;    // from then on, in the driver's list
+    };
 };
 
 // defer_and<P>: defer other, a node holding another operation's work, at P,
