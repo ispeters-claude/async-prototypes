@@ -278,7 +278,7 @@ struct no_deferrer {};
 // The erased handle: returned in two registers on x86-64 and AArch64. In
 // DEFER its function takes the driver's deferrer too.
 template <>
-class operation_handle<> {
+class [[nodiscard]] operation_handle<> {
   public:
 #if TH_MODE == TH_DEFER
     using fn_t = operation_handle (*)(void*, deferrer&) noexcept;
@@ -779,7 +779,7 @@ class trampoline : deferrer {
 // the driver's list and returns whatever runs next, typed or not. One handle
 // for every such step: a fork, a yield, a launch, a gate's release.
 template <class F>
-class deferring_handle {
+class [[nodiscard]] deferring_handle {
   public:
     TH_INLINE explicit deferring_handle(F* f) noexcept : f_(f) {}
 
@@ -1019,7 +1019,7 @@ TH_INLINE erased_handle settle(H h, deferrer& d) noexcept;
 
 // Start Op.
 template <operation_state Op>
-class operation_handle<Op> {
+class [[nodiscard]] operation_handle<Op> {
   public:
     TH_INLINE explicit operation_handle(Op* op) noexcept : op_(op) {}
 
@@ -1147,7 +1147,7 @@ class operation_handle<R, Op> {
 // Complete a receiver of type R with Tag(Args...). The pointer is to R's
 // operation; only R's base makes these, and only it turns the pointer back.
 template <class R, class Tag, class... Args>
-class operation_handle<R, Tag(Args...)> {
+class [[nodiscard]] operation_handle<R, Tag(Args...)> {
   public:
     TH_INLINE decltype(auto) operator()(TH_DRIVER) const noexcept {
         return R::template run<Tag(Args...)>(op_ TH_AND_PASS);
@@ -1263,7 +1263,7 @@ using choice_index_t = std::conditional_t<
 // it branches on the index, and each branch carries on along its own chain at compile
 // time. There is no limit on the number of alternatives beyond the compiler's own.
 template <class... Hs>
-class choice {
+class [[nodiscard]] choice {
     static_assert(sizeof...(Hs) >= 2);
     static_assert(all_of<std::is_trivially_copyable_v<Hs>...>());
 
