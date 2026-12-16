@@ -295,8 +295,8 @@ struct locked_op {
 #if TH_MODE == TH_DEFER && TH_GATE_RELEASE == 0
     // Our place in the gate's queue, until we hold the gate (the driver pops
     // it before running it, if we waited); then, if we release the gate to a
-    // waiter, the release's storage. The two are never live at once, so the
-    // release costs only the waiter's address beyond the node.
+    // waiter, the release's storage. The two are never live at once, and the
+    // release needs only a node, so it costs nothing beyond ours.
     union {
         serial_gate::waiter waiting{};
 #ifdef TH_GATE_W_BACK

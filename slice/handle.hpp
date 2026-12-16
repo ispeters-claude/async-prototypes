@@ -839,13 +839,13 @@ class seq_deferred {
     // first: a node holding the other operation's work, already set.
     TH_INLINE deferring_handle<seq_deferred> operator()(deferral& first,
                                                         erased_handle later) noexcept {
-        first_     = &first;
+        node_.next = &first;
         node_.then = later;
         return deferring_handle<seq_deferred>(this);
     }
 
     TH_INLINE no_operation defer(deferrer& d) noexcept {
-        deferral* first = first_; // nothing reads *this once both are queued
+        deferral* first = node_.next; // nothing reads *this once both are queued
         if constexpr (PLater == placement::front) {
             d.push_front(node_);
             defer_at<PFirst>(d, *first);
@@ -857,8 +857,7 @@ class seq_deferred {
     }
 
   private:
-    deferral  node_;
-    deferral* first_ = nullptr;
+    deferral node_; // until it's queued, its link holds first's address
 };
 
 // defer_and<P>: defer other, a node holding another operation's work, at P,
