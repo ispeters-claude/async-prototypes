@@ -73,8 +73,8 @@ list. `TH_DRIVER`, `TH_PASS` and their `TH_AND_` forms are the extra parameter
 and argument, empty in the other modes.
 
 Built so far: `just`, `then`, `let_value` and its siblings, `repeat_until`, the
-erased boundary and `serial_gate`. `when_all`, `when_any`, the reader-writer
-gate and `function` aren't.
+erased boundary, `serial_gate`, and `function` in its default design. `when_all`,
+`when_any`, the reader-writer gate and schedulers aren't.
 
 A loop has to know whether its child completed inside its start: if it did,
 starting another there would grow the stack. DEFER reads that off the type that
@@ -84,6 +84,12 @@ loop adds itself as it starts a child, with a place on its own frame where
 another lap can be asked for, and the driver starts again with none. So a typed
 loop never goes to the driver, and passing on less than one was given doesn't
 compile, short of `erased()`, which an erased boundary uses.
+
+Two switches give the versions compared, two of each protocol.
+`TH_SLOT_PLAIN=1` passes the deferrer with no loops in its type, so starts and
+completions aren't templates and a loop always restarts through the driver.
+`TH_CHOICE_ERASED=0` (DEFER) makes a branch erased if either side is, as it was
+before `defer-tuning`.
 
 A step may leave `next` before it has finished, because nothing runs until it
 returns. A completion through an erased receiver does, so that it needn't keep

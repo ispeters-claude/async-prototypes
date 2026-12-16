@@ -15,6 +15,10 @@
 //   loop_erased  the same, with the child behind an erased boundary
 //   loop_mixed   the same, with a child that completes inline every other lap
 //                and through the driver in between
+//   empty0 to empty100, parse0 to parse100
+//                a loop of which that percentage of laps complete inline, with
+//                nothing else to do, or folding a 32-byte record into a
+//                checksum
 //   gate_alone   acquire and release a serial_gate nobody waits on: the whole
 //                locked operation, uncontended
 //   gate_handoff the holder's child completes with one waiter queued: the
@@ -129,6 +133,37 @@ struct mixed_leaf {
     }
 };
 
+// As mixed_leaf, but hits where the caller's pattern says so, one entry a lap.
+struct pattern_leaf {
+    const unsigned char** at;
+    template <class Env>
+    static consteval auto get_completion_signatures() {
+        return completion_signatures<set_value_t()>();
+    }
+    template <class R>
+    struct op {
+        R                     rcvr;
+        const unsigned char** at;
+        TH_INLINE auto        start(TH_DRIVER) & noexcept {
+            return either(
+                *(*at)++ != 0,
+                [&] TH_BRANCH { return later<set_value_t()>(rcvr TH_AND_PASS); },
+                [&] TH_BRANCH {
+                    erased_handle h = rcvr.template complete<set_value_t()>();
+#if TH_MODE == TH_SLOT
+                    th_deferrer_.set_next(h);
+#else
+                    return h;
+#endif
+                });
+        }
+    };
+    template <class R>
+    op<R> connect(R r) && noexcept {
+        return {std::move(r), at};
+    }
+};
+
 // Completes with set_value_t() when g_pending is run.
 struct manual_leaf {
     template <class Env>
@@ -175,12 +210,36 @@ static int add1(int x) { // may throw, as far as `then` knows
     return x + 1;
 }
 
+#if TH_MODE != TH_EAGER // EAGER can't build them
+// n runs of a loop of `laps` laps, of which share% complete inline, spread
+// evenly. body() is what a lap does.
+template <class Body>
+static void share_loop(long n, int share, Body body) {
+    unsigned char inline_lap[laps];
+    for (int i = 0; i < laps; ++i) {
+        inline_lap[i] = i * 37 % 100 < share; // 37 and 100 share no factor
+    }
+    for (long i = 0; i < n; ++i) {
+        const unsigned char* at = inline_lap;
+        int                  k  = 0;
+        task                 t(repeat_until(then(pattern_leaf{&at}, [&]() noexcept {
+            body(k);
+            return ++k == laps;
+        })));
+        auto                 f = [&] { t.start(); };
+        measured(f);
+        g_sink += t.st.which;
+    }
+}
+#endif
+
 int main(int argc, char** argv) {
     if (argc < 3) {
         std::fprintf(
             stderr,
             "usage: bench_defer "
-            "rt4|rt4_typed|erased4|loop_typed|loop_erased|loop_mixed|gate_alone|gate_"
+            "rt4|rt4_typed|erased4|loop_typed|loop_erased|loop_mixed|emptyP|parseP|gate_"
+            "alone|gate_"
             "handoff|rw_read_alone|"
             "rw_write_alone|rw_to_writer|rw_to_readers1|rw_to_readers4|stop_tree|"
             "any_stop <n>\n");
@@ -215,6 +274,24 @@ int main(int argc, char** argv) {
             measured(f);
             g_sink += t.st.which;
         }
+    } else if (!std::strncmp(s, "empty", 5)) {
+        share_loop(n, std::atoi(s + 5), [](int) {});
+    } else if (!std::strncmp(s, "parse", 5)) {
+        // A buffered reader: each lap folds a 32-byte record into a checksum.
+        static unsigned char buffer[laps * 32];
+        for (int i = 0; i < int(sizeof buffer); ++i) {
+            buffer[i] = static_cast<unsigned char>(i * 31);
+        }
+        unsigned sum = 0;
+        share_loop(n, std::atoi(s + 5), [&](int k) {
+            unsigned h = 2166136261u; // FNV-1a
+            for (const unsigned char* b = buffer + k * 32; b != buffer + k * 32 + 32;
+                 ++b) {
+                h = (h ^ *b) * 16777619u;
+            }
+            sum += h;
+        });
+        g_sink += int(sum);
     } else if (!std::strcmp(s, "loop_mixed")) {
         for (long i = 0; i < n; ++i) {
             int  k = 0, c = 0;

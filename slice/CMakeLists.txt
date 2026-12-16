@@ -329,6 +329,8 @@ foreach(
     loop_typed
     loop_erased
     loop_mixed
+    empty50
+    parse50
     gate_alone
     gate_handoff
 )
@@ -336,6 +338,43 @@ foreach(
         NAME slice.bench_defer.5.${scenario}
         COMMAND async_prototypes.slice.bench_defer.5 ${scenario} 100
     )
+endforeach()
+
+# The four versions compared: SLOT's starts and completions as templates on the
+# loops they're inside of, or not, and DEFER's choices with and without erased
+# alternatives. The other value of each switch is the default, checked above;
+# SLOT's `function` is checked with both.
+foreach(variant 4.TH_CHOICE_ERASED 5.TH_SLOT_PLAIN)
+    string(SUBSTRING ${variant} 0 1 mode)
+    string(SUBSTRING ${variant} 2 -1 switch)
+    if(mode EQUAL 4)
+        set(value 0)
+    else()
+        set(value 1)
+    endif()
+    set(target async_prototypes.slice.checks_defer.${variant})
+    add_executable(${target})
+    target_sources(${target} PRIVATE checks_defer.cpp)
+    slice_mode_definitions(${target} ${mode})
+    target_compile_definitions(${target} PRIVATE ${switch}=${value} TH_CHECK_NODES)
+    target_link_libraries(${target} PRIVATE async_prototypes.stdexec.5afe072)
+    add_test(NAME slice.checks_defer.${variant} COMMAND ${target} 1000000)
+    set_tests_properties(
+        slice.checks_defer.${variant}
+        PROPERTIES ENVIRONMENT "ASAN_OPTIONS=detect_stack_use_after_return=0"
+    )
+endforeach()
+foreach(plain 0 1)
+    set(target async_prototypes.slice.checks_slot.${plain})
+    add_executable(${target})
+    target_sources(${target} PRIVATE checks.cpp stores.cpp)
+    slice_mode_definitions(${target} 5)
+    target_compile_definitions(
+        ${target}
+        PRIVATE TH_SLOT_PLAIN=${plain} TH_CHECK_NODES SLICE_COUNT
+    )
+    target_link_libraries(${target} PRIVATE async_prototypes.stdexec.5afe072)
+    add_test(NAME slice.checks_slot.${plain} COMMAND ${target})
 endforeach()
 
 # The reader-writer gate (stage 6): bursts of readers, cascades of writers and

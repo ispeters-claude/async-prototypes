@@ -147,6 +147,7 @@ class task_queue {
     bool                    finishing_ = false;
 };
 
+#if TH_MODE != TH_SLOT // SLOT has only the queue so far
 // ---- schedule() -----------------------------------------------------------
 // Onto any queue with push(task*).
 template <class Queue>
@@ -309,23 +310,23 @@ class serial_executor {
     static erased_handle drain(TH_ERASED_PARAMS(p)) noexcept {
         auto& self = *static_cast<serial_executor*>(p);
         {
-#ifdef SLICE_RESOURCE_PROBE
+    #ifdef SLICE_RESOURCE_PROBE
             resource_scope scope(&self);
-#endif
-#if TH_MODE == TH_DEFER
+    #endif
+    #if TH_MODE == TH_DEFER
             trampoline driver(&self);
-#endif
+    #endif
             for (int i = 0; i < self.batch_; ++i) {
                 work_item* t = self.pop();
                 if (t == nullptr) {
                     return {}; // inactive: the next push starts a drain
                 }
                 erased_handle work = t->work;
-#if TH_MODE == TH_DEFER
+    #if TH_MODE == TH_DEFER
                 driver.run(work); // the task and everything it deferred
-#else
+    #else
                 th::run(work);
-#endif
+    #endif
             }
         }
         // Still active: give the thread back and carry on later.
@@ -358,10 +359,10 @@ template <class Tag, class... As>
 inline constexpr bool nothrow_decay_copy<Tag(As...)> =
     nothrow_payload<Tag(std::decay_t<As>...), As...>;
 
-#ifdef SLICE_COUNT
+    #ifdef SLICE_COUNT
 // affine's fast paths and reschedules, for the checks.
 inline std::atomic<long> g_affine_fast{0}, g_affine_hops{0};
-#endif
+    #endif
 
 // Affine (affine below): the same, but in DEFER the hop is skipped where the
 // child completes on sch's resource. The child's completion compares its
@@ -412,17 +413,17 @@ struct continues_on_op {
         template <class Sig>
         TH_INLINE static auto resume(continues_on_op& self) noexcept {
             self.which = int(index_in<Sig, child_list>);
-#if TH_MODE == TH_DEFER
+    #if TH_MODE == TH_DEFER
             if constexpr (Affine) {
                 return deferring_handle<check_step>(&self.check_);
             } else
-#endif
+    #endif
             {
-#ifdef SLICE_COUNT
+    #ifdef SLICE_COUNT
                 if constexpr (Affine) {
                     g_affine_hops.fetch_add(1, std::memory_order_relaxed);
                 }
-#endif
+    #endif
                 return start_later(self.hop);
             }
         }
@@ -467,7 +468,7 @@ struct continues_on_op {
         }
     };
 
-#if TH_MODE == TH_DEFER
+    #if TH_MODE == TH_DEFER
     // affine's two steps that read the driver's token.
     struct start_step {
         continues_on_op* op;
@@ -483,15 +484,15 @@ struct continues_on_op {
             return either(
                 op->token != nullptr && op->token == here,
                 [this] {
-    #ifdef SLICE_COUNT
+        #ifdef SLICE_COUNT
                     g_affine_fast.fetch_add(1, std::memory_order_relaxed);
-    #endif
+        #endif
                     return op->deliver();
                 },
                 [this] {
-    #ifdef SLICE_COUNT
+        #ifdef SLICE_COUNT
                     g_affine_hops.fetch_add(1, std::memory_order_relaxed);
-    #endif
+        #endif
                     return start_later(op->hop);
                 });
         }
@@ -499,7 +500,7 @@ struct continues_on_op {
     const void* token = nullptr;
     start_step  start_{this};
     check_step  check_{this};
-#endif
+    #endif
 
     [[no_unique_address]] receiver_member_t<R, continues_on_op> rcvr;
     int                                    which = -1;
@@ -511,20 +512,20 @@ struct continues_on_op {
         : rcvr(std::move(r)),
           child(th::connect(std::move(c), child_rcvr(this))),
           hop(th::connect(th::schedule(sch), hop_rcvr(this))) {
-#if TH_MODE == TH_DEFER
+    #if TH_MODE == TH_DEFER
         if constexpr (Affine && sch_token) {
             token = sch.context();
         }
-#endif
+    #endif
     }
     continues_on_op(continues_on_op&&) = delete;
 
     TH_INLINE auto start() & noexcept {
-#if TH_MODE == TH_DEFER
+    #if TH_MODE == TH_DEFER
         if constexpr (Affine && !sch_token) {
             return deferring_handle<start_step>(&start_);
         } else
-#endif
+    #endif
         {
             return th::start(child);
         }
@@ -973,5 +974,7 @@ auto sync_wait(S&& s) {
     });
     return result(); // stopped
 }
+
+#endif
 
 } // namespace th

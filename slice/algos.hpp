@@ -1401,6 +1401,7 @@ struct repeat_until_op {
     }
 
 #if TH_MODE == TH_SLOT
+    #if !TH_SLOT_PLAIN
     // Run laps from a fresh child, until one ends without asking for another
     // from inside its start. *this may be gone by then, so a lap asks here.
     template <class D>
@@ -1436,6 +1437,24 @@ struct repeat_until_op {
             },
             d);
     }
+    #else
+    static void lap(void* c, deferrer& d) noexcept {
+        static_cast<child_op_t*>(c)->start(driver_ref<>(d));
+    }
+    TH_INLINE void start(driver_ref<> d) & noexcept {
+        connect_then([&](child_op_t& c) TH_BRANCH_ATTR { c.start(d); }, d);
+    }
+    // The child may have completed inside its start, and nothing says, so
+    // always start the next one from the driver.
+    TH_INLINE void again(bool done, driver_ref<> d) noexcept {
+        child_op.reset(); // the child has completed
+        if (done) {
+            later<set_value_t()>(rcvr, d);
+            return;
+        }
+        connect_then([&](child_op_t& c) TH_BRANCH_ATTR { d.set_next({&lap, &c}); }, d);
+    }
+    #endif
 #else
     TH_INLINE auto start() & noexcept {
         return connect_then([](child_op_t& c) { return th::start(c); });

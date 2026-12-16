@@ -350,6 +350,16 @@ TH_INLINE strand* frame_allocator_of(const R& r) noexcept {
 
 // either(), for a branch that pushes: where a push can fail, the failure
 // passes through to the entry point that reports it.
+#if TH_MODE == TH_SLOT
+template <class F, class G>
+TH_INLINE void either_pushing(bool first, F f, G g) SLICE_PUSH_NOEXCEPT {
+    if (first) {
+        f();
+    } else {
+        g();
+    }
+}
+#else
 template <class F, class G>
 TH_INLINE auto either_pushing(bool first, F f, G g) SLICE_PUSH_NOEXCEPT
     -> common_handle_t<std::invoke_result_t<F>, std::invoke_result_t<G>> {
@@ -358,5 +368,6 @@ TH_INLINE auto either_pushing(bool first, F f, G g) SLICE_PUSH_NOEXCEPT
     }
     return g();
 }
+#endif
 
 } // namespace th

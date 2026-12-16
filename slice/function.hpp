@@ -54,6 +54,11 @@
 // In statically composed code every build uses the member template
 // destination<Sig>(), the half of 5A that every design shares.
 #pragma once
+#if TH_MODE == 5 && (defined(SLICE_ALLOC_CONNECT) || defined(SLICE_DIRECT_ENTRY) || \
+                     defined(SLICE_PUSH_THROWS) || defined(SLICE_PUSH_RETURNS) ||   \
+                     defined(SLICE_PUSH_ABANDON))
+    #error "SLOT has only `function`'s default design"
+#endif
 #include "algos.hpp"
 #include "stack.hpp"
 
@@ -137,8 +142,10 @@ struct fn_entry {
                      strand* sp) SLICE_CONNECT_NOEXCEPT;
     erased_handle (*start)(void* op) noexcept;
 #else
-    erased_handle (*submit)(const void* obj, args_t* args, fn_record<N>* k SLICE_OUT_PARAM,
-                            strand* sp) noexcept;
+    erased_result (*submit)(const void*     obj,
+                            args_t*         args,
+                            fn_record<N>* k SLICE_OUT_PARAM,
+                            strand* sp      TH_AND_DEFERRER) noexcept;
 #endif
 };
 
@@ -299,10 +306,10 @@ struct owned_op {
         }
         // The child's code has returned by the time this runs.
         template <class Sig>
-        TH_INLINE static auto resume(owned_op& self) noexcept {
+        TH_INLINE static auto resume(owned_op& self TH_AND_DRIVER) noexcept {
             R r = std::move(self.rcvr);
             std::destroy_at(&self);
-            return later<Sig>(r);
+            return later<Sig>(r TH_AND_PASS);
         }
         TH_INLINE static erased_handle abandon_for(owned_op& self) noexcept {
             R r = std::move(self.rcvr);
@@ -321,21 +328,23 @@ struct owned_op {
 
 // Not noexcept where a push can fail: the failure goes to the entry point.
 template <class S, class R>
-TH_INLINE auto submit(S&& sndr, R rcvr) SLICE_PUSH_NOEXCEPT {
-    if constexpr (requires { std::forward<S>(sndr).submit(std::move(rcvr)); }) {
-        return std::forward<S>(sndr).submit(std::move(rcvr));
+TH_INLINE auto submit(S&& sndr, R rcvr TH_AND_DRIVER) SLICE_PUSH_NOEXCEPT {
+    if constexpr (requires {
+                      std::forward<S>(sndr).submit(std::move(rcvr) TH_AND_PASS);
+                  }) {
+        return std::forward<S>(sndr).submit(std::move(rcvr) TH_AND_PASS);
     } else {
         using op_t = connect_result_t<S, R>;
         if constexpr (std::is_trivially_destructible_v<op_t> || dead_at_completion<op_t>) {
             SLICE_WITH_FRAME(rcvr, op_t, p, {
                 auto* op = ::new (p) op_t(th::connect(std::forward<S>(sndr), std::move(rcvr)));
-                return th::start(*op);
+                return th::start(*op TH_AND_PASS);
             });
         } else {
             using own_t = owned_op<std::decay_t<S>, R>;
             SLICE_WITH_FRAME(rcvr, own_t, p, {
                 auto* own = ::new (p) own_t(std::forward<S>(sndr), std::move(rcvr));
-                return th::start(own->child);
+                return th::start(own->child TH_AND_PASS);
             });
         }
     }
@@ -390,12 +399,20 @@ struct fn_gen {
 #ifdef SLICE_DIRECT_ENTRY
     TH_INLINE
 #endif
-    static erased_handle submit(const void* obj, args_t* args, fn_record<n>* k SLICE_OUT_PARAM,
-                                strand* sp) noexcept {
+    static erased_result submit(const void*     obj,
+                                args_t*         args,
+                                fn_record<n>* k SLICE_OUT_PARAM,
+                                strand* sp      TH_AND_DEFERRER) noexcept {
         // Expanded in place, not through std::apply: see body_sender::submit.
         auto run = [&]<std::size_t... I>(std::index_sequence<I...>) __attribute__((always_inline)) {
+#if TH_MODE == TH_SLOT
+            th::submit(Factory{}(*static_cast<const Obj*>(obj), std::get<I>(*args)...),
+                       rcvr_t{k SLICE_OUT_ARG, sp},
+                       driver_ref<>(th_deferrer_));
+#else
             return settle(th::submit(Factory{}(*static_cast<const Obj*>(obj), std::get<I>(*args)...),
                                      rcvr_t{k SLICE_OUT_ARG, sp}));
+#endif
         };
         if constexpr (push_throws) {
             // Only a push throws, and it throws before the frame it was for
@@ -515,8 +532,9 @@ class function {
     }
     erased_handle start_op(void* op) noexcept { return entry_->start(op); }
 #else
-    TH_INLINE erased_handle submit_to(fn_record<n>* k SLICE_OUT_PARAM, strand* sp) noexcept {
-        return entry_->submit(obj_, &args_, k SLICE_OUT_ARG, sp);
+    TH_INLINE erased_result submit_to(fn_record<n>* k SLICE_OUT_PARAM,
+                                      strand* sp      TH_AND_DEFERRER) noexcept {
+        return entry_->submit(obj_, &args_, k SLICE_OUT_ARG, sp TH_AND_PASS);
     }
 #endif
 
@@ -652,14 +670,14 @@ struct fn_op : fn_record<Fn::n> {
     fn_op(F&& f_, R r) noexcept : record_t(&table), fn(hold(f_)), rcvr(std::move(r)) {}
     fn_op(fn_op&&) = delete;
 
-    TH_INLINE erased_handle start() & noexcept {
+    TH_INLINE erased_result start(TH_DRIVER) & noexcept {
     #ifdef SLICE_COUNT
         ++g_starts;
     #endif
         resolve();
         strand* s = sp();
         mark      = s->top();
-        return f().submit_to(this SLICE_OUT_ARG_OP, s);
+        return f().submit_to(this SLICE_OUT_ARG_OP, s TH_AND_PASS_DEFERRER);
     }
 #endif
 
@@ -696,12 +714,11 @@ struct fn_op : fn_record<Fn::n> {
         return static_cast<fn_op*>(static_cast<record_t*>(k));
     }
     template <class Sig>
-    static constexpr erased_handle resume(TH_ERASED_PARAMS(k)) noexcept {
+    static constexpr erased_result resume(TH_ERASED_PARAMS(k)) noexcept {
         SLICE_NOTE_STACK(out);
         fn_op* self = self_of(k);
         self->sp()->pop_to(self->mark); // release at completion
-        erased_handle e = TH_SETTLE(self->rcvr.template complete<Sig>());
-        TH_CONTINUE(e);
+        TH_FINISH(self->rcvr.template complete<Sig>());
     }
     template <class Sig>
     static constexpr void* dest(void* k) noexcept {
@@ -726,7 +743,7 @@ struct fn_op : fn_record<Fn::n> {
     static constexpr bool offered =
         !std::same_as<Sig, push_failure_sig> || allocator_reports<env_of_t<R>>
         || index_in<Sig, as_list_t<typename Fn::declared_t>> < size_of<as_list_t<typename Fn::declared_t>>;
-    static erased_handle not_offered(TH_ERASED_PARAMS(k)) noexcept {
+    static erased_result not_offered(TH_ERASED_PARAMS(k)) noexcept {
         (void)k;
         std::terminate();
     }

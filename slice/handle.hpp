@@ -148,9 +148,27 @@
 // parameters, where the lambda is a branch of either(). SLOT does its work in
 // there, where the others choose a handle, and Clang may then leave the
 // lambda out of line: a closure in memory and a call, for an `if`.
+//
+// TH_AND_DEFERRER and TH_AND_PASS_DEFERRER are for a function whose type is
+// fixed, such as a function's entry: the deferrer alone.
+//
+// TH_SLOT_PLAIN: starts and completions aren't templates. What they're passed
+// says nothing of loops, so a loop always restarts through the driver.
+#ifndef TH_SLOT_PLAIN
+    #define TH_SLOT_PLAIN 0
+#endif
 #if TH_MODE == TH_SLOT
-    #define TH_DRIVER [[maybe_unused]] auto th_deferrer_
-    #define TH_AND_DRIVER , [[maybe_unused]] auto th_deferrer_
+    #if TH_SLOT_PLAIN
+        #define TH_DRIVER_TYPE ::th::driver_ref<>
+    #else
+        #define TH_DRIVER_TYPE auto
+    #endif
+    #define TH_DRIVER [[maybe_unused]] TH_DRIVER_TYPE th_deferrer_
+    #define TH_AND_DRIVER , [[maybe_unused]] TH_DRIVER_TYPE th_deferrer_
+    #define TH_DRIVER_AND [[maybe_unused]] TH_DRIVER_TYPE th_deferrer_,
+    #define TH_PASS_AND th_deferrer_,
+    #define TH_AND_DEFERRER , [[maybe_unused]] ::th::deferrer& th_deferrer_
+    #define TH_AND_PASS_DEFERRER , th_deferrer_.erased()
     #define TH_PASS th_deferrer_
     #define TH_AND_PASS , th_deferrer_
     #define TH_CAPTURE &th_deferrer_
@@ -160,6 +178,10 @@
 #else
     #define TH_DRIVER
     #define TH_AND_DRIVER
+    #define TH_DRIVER_AND
+    #define TH_PASS_AND
+    #define TH_AND_DEFERRER
+    #define TH_AND_PASS_DEFERRER
     #define TH_PASS
     #define TH_AND_PASS
     #define TH_CAPTURE
@@ -1495,6 +1517,11 @@ TH_INLINE void run_in(const void*, H h) noexcept {
 }
 #endif
 
+// DEFER: whether a choice may hold an erased handle (see merge).
+#ifndef TH_CHOICE_ERASED
+    #define TH_CHOICE_ERASED 1
+#endif
+
 // The common type of handles: the same handle; or, for two different ones,
 // the erased handle, or in VARIANT mode a choice of all their alternatives
 // unless one is erased, or in DEFER a choice of all of them.
@@ -1542,14 +1569,16 @@ struct choice_of<type_list<Hs...>> {
 template <class A, class B>
 struct merge {
 #if TH_MODE == TH_DEFER
-    // An erased handle is an alternative like any other, so that one erased
-    // branch doesn't send the typed ones through the driver too. But with no
-    // typed ones there's nothing to follow, and an empty erased handle already
-    // says no_operation.
+    // TH_CHOICE_ERASED: an erased handle is an alternative like any other, so that one
+    // erased branch doesn't send the typed ones through the driver too. But with no typed
+    // ones there's nothing to follow, and an empty erased handle already says
+    // no_operation.
     static constexpr bool nothing_typed = (is_erased<A> || is_none<A>) &&
                                           (is_erased<B> || is_none<B>) &&
                                           !std::same_as<A, B>;
-    using type = std::conditional_t<nothing_typed,
+    static constexpr bool erase =
+        TH_CHOICE_ERASED ? nothing_typed : is_erased<A> || is_erased<B>;
+    using type = std::conditional_t<erase,
                                     erased_handle,
                                     typename choice_of<typename union_of<
                                         typename alternatives<A>::type,
@@ -1589,7 +1618,7 @@ TH_INLINE void either(bool first, F f, G g) noexcept {
 }
 template <std::size_t N, class F>
 TH_INLINE void by_index(int i, F f) noexcept {
-    [&]<std::size_t... I>(std::index_sequence<I...>) {
+    [&]<std::size_t... I>(std::index_sequence<I...>) TH_BRANCH_ATTR {
         (void)((i == int(I) && (f.template operator()<I>(), true)) || ...);
     }(std::make_index_sequence<N>{});
 }

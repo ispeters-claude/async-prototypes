@@ -35,7 +35,7 @@ for c in $CONFIGS; do
   m=${c%%:*}; d=${c#*:}; i=0; tail=0
   case $d in *:*) i=${d#*:}; d=${d%%:*} ;; esac
   case $m in *t) m=${m%t}; tail=1 ;; esac
-  mode=$(echo EAGER ERASED TYPED VARIANT DEFER | cut -d' ' -f$((m + 1)))
+  mode=$(echo EAGER ERASED TYPED VARIANT DEFER SLOT | cut -d' ' -f$((m + 1)))
   [ $tail = 1 ] && mode=DEFER+T
   dest=$(echo CHAIN ONCE RECORD OUT | cut -d' ' -f$((d + 1)))
   # The callees in their own translation unit, without LTO.
