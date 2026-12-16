@@ -1230,9 +1230,9 @@ using choice_index_t = std::conditional_t<
                        unsigned short,
                        std::size_t>>;
 
-// One of several typed handles (or no_operation). Following it branches on
-// the index, and each branch carries on along its own chain at compile time.
-// There is no limit on the number of alternatives beyond the compiler's own.
+// One of several typed handles (or no_operation, or in DEFER the erased one). Following
+// it branches on the index, and each branch carries on along its own chain at compile
+// time. There is no limit on the number of alternatives beyond the compiler's own.
 template <class... Hs>
 class choice {
     static_assert(sizeof...(Hs) >= 2);
@@ -1489,7 +1489,8 @@ TH_INLINE void run_in(const void*, H h) noexcept {
 #endif
 
 // The common type of handles: the same handle; or, for two different ones,
-// the erased handle, or in VARIANT mode a choice of all their alternatives.
+// the erased handle, or in VARIANT mode a choice of all their alternatives
+// unless one is erased, or in DEFER a choice of all of them.
 template <class... Hs>
 struct type_list {};
 
@@ -1533,7 +1534,20 @@ struct choice_of<type_list<Hs...>> {
 
 template <class A, class B>
 struct merge {
-#if TH_MODE == TH_VARIANT || TH_MODE == TH_DEFER
+#if TH_MODE == TH_DEFER
+    // An erased handle is an alternative like any other, so that one erased
+    // branch doesn't send the typed ones through the driver too. But with no
+    // typed ones there's nothing to follow, and an empty erased handle already
+    // says no_operation.
+    static constexpr bool nothing_typed = (is_erased<A> || is_none<A>) &&
+                                          (is_erased<B> || is_none<B>) &&
+                                          !std::same_as<A, B>;
+    using type = std::conditional_t<nothing_typed,
+                                    erased_handle,
+                                    typename choice_of<typename union_of<
+                                        typename alternatives<A>::type,
+                                        typename alternatives<B>::type>::type>::type>;
+#elif TH_MODE == TH_VARIANT
     using type = std::conditional_t<is_erased<A> || is_erased<B>,
                                     erased_handle,
                                     typename choice_of<typename union_of<
