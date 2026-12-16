@@ -48,7 +48,7 @@ things are.
 | `checks_rw.cpp` | the reader-writer gate: bursts of readers and cascades of writers and readers (order and stack depth by N), sharing and fairness, and rt5 across threads (also under ThreadSanitizer) |
 | `checks_coro.cpp`, `checks_affine.cpp`, `checks_stop.cpp` | coroutines; the executor, affine and a task's affine awaits (also under ThreadSanitizer); the stop leaf |
 | `checks_constexpr.cpp` | small programs in `static_assert` (with `TH_CONSTEXPR_ALL`), and again at run time |
-| `bench_defer.cpp`, `cg_defer.sh` | rt4's delivery (with function pointers and with the function in the type), a gate's and the reader-writer gate's releases, a stop request on a tree of `when_all`s, and `when_any` racing a stop leaf, counted alone |
+| `bench_defer.cpp`, `cg_defer.sh` | rt4's delivery (with function pointers and with the function in the type), a delivery through four erased boundaries, loops of 100 laps (typed, erased and mixed), a gate's and the reader-writer gate's releases, a stop request on a tree of `when_all`s, and `when_any` racing a stop leaf, counted alone |
 | `bench_coro.cpp`, `cg_coro.sh` | task awaits task, and a task awaits `just`, against `sym_task` and stdexec's `std::execution::task`; foreign awaits from a coroutine whose promise doesn't opt in |
 | `th_c.h`, `th_c.cpp` | the C binding (W-170): `th_handle`, a visible `th_deferral`, an opaque `th_deferrer` with out-of-line `th_push_back`/`th_push_front`, `th_context` and `th_run` |
 | `c_gate.h`, `c_gate.c`, `c_binding.hpp` | a serial gate and a leaf written in C, and C++ senders over them (`c_locked`, `c_leaf`) |
@@ -63,6 +63,27 @@ Stack depth under ASan needs `ASAN_OPTIONS=detect_stack_use_after_return=0`.
 operation that owns deferral nodes is destroyed while one of them is queued. `TH_COUNT_LIST` counts
 the deferral list's high-water mark and the steps drivers run (`checks_release` reports them), and
 `TH_GATE_W_BACK` puts a release's W at the back of the list instead of the front. `TH_GATE_RELEASE` (`checks_release`) swaps the contended release for a scheduler hop (1), a thread-local trampoline (2), an ambient store with the deferrer's verbs (3), or (DEFER) competitive succession, where the heir re-contends later and R runs now (4). `TH_RETURNED` (DEFER) builds the returned form of the store: each erased call gets a fresh accumulator and its deferrals are spliced into the driver's list after it returns, as if returned with the next handle.
+### SLOT: leaving the successor with the driver (branch `slice-push`, 2026-12-15)
+
+A sixth mode, `TH_MODE=5`, to compare with DEFER's returned handles. Every
+`start` and completion takes the `deferrer&` and returns `void`. A step calls a
+successor whose type it knows, as C++26 does, and leaves any other in the
+deferrer's one `next` entry, which the driver empties before it looks at its
+list. `TH_DRIVER`, `TH_PASS` and their `TH_AND_` forms are the extra parameter
+and argument, empty in the other modes.
+
+Built so far: `just`, `then`, `let_value` and its siblings, `repeat_until`, the
+erased boundary and `serial_gate`. `when_all`, `when_any`, the reader-writer
+gate and `function` aren't.
+
+A loop has to know whether a child it starts can complete inside that start:
+if it can, the restart must go through the driver, or the stack grows. DEFER
+reads that off the type that `start` returns. With `void` there's nothing to
+read, so a sender says so itself (`completes_later`), and nothing checks it.
+`TH_SLOT_RESTART` picks what a loop does about it: use the promise (0), always
+go through the driver (1), or use the promise and also run a loop of known
+types without going back to the driver (2).
+
 By hand, under ThreadSanitizer:
 
 ```sh

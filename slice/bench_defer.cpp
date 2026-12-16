@@ -8,6 +8,13 @@
 //                `then` calls add1 through a function pointer
 //   rt4_typed    the same, with the function in each `then`'s type (a
 //                lambda calling add1), as real code usually has it
+//   erased4      one asynchronous completion delivered through four erased
+//                boundaries, with a typed `then` after each
+//   loop_typed   repeat_until over a child that completes inline, 100 laps: a
+//                loop of known types, whole
+//   loop_erased  the same, with the child behind an erased boundary
+//   loop_mixed   the same, with a child that completes inline every other lap
+//                and through the driver in between
 //   gate_alone   acquire and release a serial_gate nobody waits on: the whole
 //                locked operation, uncontended
 //   gate_handoff the holder's child completes with one waiter queued: the
@@ -57,7 +64,7 @@ struct async_leaf {
     template <class R>
     struct op {
         R rcvr;
-        TH_INLINE no_operation start() & noexcept {
+        TH_INLINE no_operation start(TH_DRIVER) & noexcept {
             construct_payload<set_value_t(int)>(destination_of<R, set_value_t(int)>(rcvr), 1);
             g_pending = erased_handle(rcvr.template complete<set_value_t(int)>());
             return {};
@@ -78,11 +85,46 @@ struct inline_leaf {
     template <class R>
     struct op {
         R rcvr;
-        TH_INLINE auto start() & noexcept { return later<set_value_t()>(rcvr); }
+        TH_INLINE auto start(TH_DRIVER) & noexcept {
+            return later<set_value_t()>(rcvr TH_AND_PASS);
+        }
     };
     template <class R>
     op<R> connect(R r) && noexcept {
         return {std::move(r)};
+    }
+};
+
+// Completes with set_value_t() inside its start, or, every other time,
+// through the driver, as a cache does that hits or misses. A hit is a typed
+// completion and a miss an erased one, so it can't say that it always
+// completes later.
+struct mixed_leaf {
+    int* count;
+    template <class Env>
+    static consteval auto get_completion_signatures() {
+        return completion_signatures<set_value_t()>();
+    }
+    template <class R>
+    struct op {
+        R              rcvr;
+        int*           count;
+        TH_INLINE auto start(TH_DRIVER) & noexcept {
+            return either((++*count & 1) != 0,
+                          [&] { return later<set_value_t()>(rcvr TH_AND_PASS); },
+                          [&] {
+                              erased_handle h = rcvr.template complete<set_value_t()>();
+#if TH_MODE == TH_SLOT
+                              th_deferrer_.set_next(h);
+#else
+                              return h;
+#endif
+                          });
+        }
+    };
+    template <class R>
+    op<R> connect(R r) && noexcept {
+        return {std::move(r), count};
     }
 };
 
@@ -95,7 +137,7 @@ struct manual_leaf {
     template <class R>
     struct op {
         R rcvr;
-        TH_INLINE no_operation start() & noexcept {
+        TH_INLINE no_operation start(TH_DRIVER) & noexcept {
             g_pending = erased_handle(rcvr.template complete<set_value_t()>());
             return {};
         }
@@ -117,7 +159,7 @@ struct task {
         op.emplace_from([&] { return th::connect(std::move(s), root_rcvr<sigs, Token>{&st}); });
     }
     task(task&&) = delete;
-    TH_INLINE void start() noexcept { th::run(th::start(*op)); }
+    TH_INLINE void start() noexcept { th::run_start(*op); }
 };
 
 // Everything counted happens in here.
@@ -126,16 +168,21 @@ template <class F>
     f();
 }
 
+static constexpr int laps = 100; // of the loops
+
 static int add1(int x) { // may throw, as far as `then` knows
     return x + 1;
 }
 
 int main(int argc, char** argv) {
     if (argc < 3) {
-        std::fprintf(stderr,
-                     "usage: bench_defer rt4|rt4_typed|gate_alone|gate_handoff|rw_read_alone|"
-                     "rw_write_alone|rw_to_writer|rw_to_readers1|rw_to_readers4|stop_tree|"
-                     "any_stop <n>\n");
+        std::fprintf(
+            stderr,
+            "usage: bench_defer "
+            "rt4|rt4_typed|erased4|loop_typed|loop_erased|loop_mixed|gate_alone|gate_"
+            "handoff|rw_read_alone|"
+            "rw_write_alone|rw_to_writer|rw_to_readers1|rw_to_readers4|stop_tree|"
+            "any_stop <n>\n");
         return 2;
     }
     const char* s = argv[1];
@@ -157,6 +204,50 @@ int main(int argc, char** argv) {
             measured(f);
             g_sink += t.st.template get<set_value_t(int)>();
         }
+#if TH_MODE != TH_EAGER // EAGER can't build them
+    } else if (!std::strcmp(s, "loop_typed")) {
+        for (long i = 0; i < n; ++i) {
+            int  k = 0;
+            task t(repeat_until(
+                then(inline_leaf{}, [&]() noexcept { return ++k == laps; })));
+            auto f = [&] { t.start(); };
+            measured(f);
+            g_sink += t.st.which;
+        }
+    } else if (!std::strcmp(s, "loop_mixed")) {
+        for (long i = 0; i < n; ++i) {
+            int  k = 0, c = 0;
+            task t(repeat_until(
+                then(mixed_leaf{&c}, [&]() noexcept { return ++k == laps; })));
+            auto f = [&] { t.start(); };
+            measured(f);
+            g_sink += t.st.which;
+        }
+    } else if (!std::strcmp(s, "loop_erased")) {
+        for (long i = 0; i < n; ++i) {
+            int  k = 0;
+            task t(repeat_until(erase_boundary(
+                then(inline_leaf{}, [&]() noexcept { return ++k == laps; }))));
+            auto f = [&] { t.start(); };
+            measured(f);
+            g_sink += t.st.which;
+        }
+#endif
+    } else if (!std::strcmp(s, "erased4")) {
+        auto f1 = [](int x) noexcept { return x + 1; };
+        for (long i = 0; i < n; ++i) {
+            task t(
+                then(erase_boundary(then(
+                         erase_boundary(then(
+                             erase_boundary(then(erase_boundary(async_leaf{}), f1)), f1)),
+                         f1)),
+                     f1));
+            t.start();
+            auto f = [] { th::run(g_pending); };
+            measured(f);
+            g_sink += t.st.template get<set_value_t(int)>();
+        }
+#if TH_MODE != TH_SLOT // SLOT has no reader-writer gate yet
     } else if (!std::strcmp(s, "rw_read_alone") || !std::strcmp(s, "rw_write_alone")) {
         rw_gate g;
         if (s[3] == 'r') {
@@ -206,6 +297,7 @@ int main(int argc, char** argv) {
                 rs[j]->~reader_t();
             }
         }
+#endif
     } else if (!std::strcmp(s, "gate_alone")) {
         serial_gate g;
         for (long i = 0; i < n; ++i) {
@@ -236,7 +328,7 @@ int main(int argc, char** argv) {
             measured(f);
             g_sink += holder.st.which + waiter.st.which;
         }
-#if TH_MODE != TH_EAGER // EAGER can't build them
+#if TH_MODE != TH_EAGER && TH_MODE != TH_SLOT // EAGER can't build them
     } else if (!std::strcmp(s, "stop_tree")) {
         for (long i = 0; i < n; ++i) {
             inplace_stop_source src;

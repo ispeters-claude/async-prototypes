@@ -46,12 +46,12 @@ struct leaf {
     struct op {
         R   rcvr;
         int id;
-        TH_INLINE auto start() & noexcept {
+        TH_INLINE auto start(TH_DRIVER) & noexcept {
             touch();
             if (id != 0) {
                 g_trace.push_back(id);
             }
-            return later<set_value_t()>(rcvr);
+            return later<set_value_t()>(rcvr TH_AND_PASS);
         }
     };
     template <class R>
@@ -72,7 +72,7 @@ struct manual {
     struct op {
         R              rcvr;
         erased_handle* slot;
-        TH_INLINE no_operation start() & noexcept {
+        TH_INLINE no_operation start(TH_DRIVER) & noexcept {
             *slot = erased_handle(rcvr.template complete<set_value_t()>());
             return {};
         }
@@ -96,7 +96,7 @@ struct task {
         op.emplace_from([&] { return th::connect(std::move(s), root_rcvr<sigs>{&st}); });
     }
     task(task&&) = delete;
-    void start() noexcept { th::run(th::start(*op)); }
+    void start() noexcept { th::run_start(*op); }
     bool done() const noexcept { return st.which >= 0; }
 };
 
@@ -194,17 +194,19 @@ struct vleaf {
     struct op {
         R   rcvr;
         int id, v;
-        TH_INLINE auto start() & noexcept {
+        TH_INLINE auto start(TH_DRIVER) & noexcept {
             touch();
             g_trace.push_back(id);
             return either(
                 v >= 0,
-                [this] {
+                [this TH_AND_CAPTURE] {
                     construct_payload<set_value_t(int)>(
                         destination_of<R, set_value_t(int)>(rcvr), v);
-                    return later<set_value_t(int)>(rcvr);
+                    return later<set_value_t(int)>(rcvr TH_AND_PASS);
                 },
-                [this] { return later<set_stopped_t()>(rcvr); });
+                [this TH_AND_CAPTURE] {
+                    return later<set_stopped_t()>(rcvr TH_AND_PASS);
+                });
         }
     };
     template <class R>
@@ -215,7 +217,7 @@ struct vleaf {
 
 } // namespace th
 
-#if TH_MODE != TH_EAGER // EAGER: see check_loop
+#if TH_MODE != TH_EAGER && TH_MODE != TH_SLOT // EAGER: see check_loop; SLOT: unwritten
 // A 10-child when_all, run n times by a loop of known types: every child
 // starts once per trip, and the stack doesn't grow with n.
 static bool check_when_all(int n) {
@@ -235,6 +237,7 @@ static bool check_when_all(int n) {
 }
 #endif
 
+#if TH_MODE != TH_SLOT // unwritten
 // when_any: the first child to complete with a value wins.
 static bool check_when_any() {
     bool ok = true;
@@ -272,8 +275,10 @@ static bool check_when_any() {
     return ok;
 }
 
+#endif
+
 int main(int argc, char** argv) {
-    static const char* modes[] = {"EAGER", "ERASED", "TYPED", "VARIANT", "DEFER"};
+    static const char* modes[] = {"EAGER", "ERASED", "TYPED", "VARIANT", "DEFER", "SLOT"};
 #ifdef TH_MUSTTAIL
     std::printf("mode %s, guaranteed tail calls\n", modes[TH_MODE]);
 #else
@@ -291,8 +296,10 @@ int main(int argc, char** argv) {
         ok = check_erased_loop(int(n)) && ok;
 #endif
     }
+#if TH_MODE != TH_SLOT
     ok = check_when_any() && ok;
-#if TH_MODE != TH_EAGER
+#endif
+#if TH_MODE != TH_EAGER && TH_MODE != TH_SLOT
     for (long n : {1L, 1000L, 1000000L}) {
         if (n <= cap) {
             ok = check_when_all(int(n)) && ok;

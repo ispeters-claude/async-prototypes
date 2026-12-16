@@ -471,8 +471,11 @@ TH_INLINE void* destination_of(inlined_receiver<R, Self>& r) noexcept {
 #ifndef TH_SET_VALUE_CPO
     #define TH_SET_VALUE_CPO 0
 #endif
+#if TH_SET_VALUE_CPO && TH_MODE == TH_SLOT
+    #error "TH_SET_VALUE_CPO isn't written for SLOT"
+#endif
 template <class Sig, class R, class... Xs>
-TH_INLINE auto complete_with(R& rcvr, Xs&&... xs) noexcept {
+TH_INLINE auto complete_with(R& rcvr TH_AND_DRIVER, Xs&&... xs) noexcept {
     static_assert(nothrow_payload<Sig, Xs...>);
 #if TH_SET_VALUE_CPO
     if constexpr (requires { rcvr.template accept<Sig>(std::forward<Xs>(xs)...); }) {
@@ -483,16 +486,16 @@ TH_INLINE auto complete_with(R& rcvr, Xs&&... xs) noexcept {
         if constexpr (has_payload<Sig>) {
             construct_payload<Sig>(destination_of<R, Sig>(rcvr), std::forward<Xs>(xs)...);
         }
-        return later<Sig>(rcvr);
+        return later<Sig>(rcvr TH_AND_PASS);
     }
 }
 
 // As complete_with, but if constructing the payload may throw, an exception
 // becomes set_error_t(exception_ptr).
 template <class Sig, class R, class... Xs>
-TH_INLINE auto try_complete_with(R& rcvr, Xs&&... xs) noexcept {
+TH_INLINE auto try_complete_with(R& rcvr TH_AND_DRIVER, Xs&&... xs) noexcept {
     if constexpr (nothrow_payload<Sig, Xs...>) {
-        return complete_with<Sig>(rcvr, std::forward<Xs>(xs)...);
+        return complete_with<Sig>(rcvr TH_AND_PASS, std::forward<Xs>(xs)...);
     } else {
         bool ok = true;
         TH_TRY {
@@ -504,23 +507,24 @@ TH_INLINE auto try_complete_with(R& rcvr, Xs&&... xs) noexcept {
         }
         return either(
             ok,
-            [&] { return later<Sig>(rcvr); },
-            [&] { return later<set_error_t(std::exception_ptr)>(rcvr); });
+            [&] { return later<Sig>(rcvr TH_AND_PASS); },
+            [&] { return later<set_error_t(std::exception_ptr)>(rcvr TH_AND_PASS); });
     }
 }
 
 template <class R, class... Xs>
-TH_INLINE auto set_value(R& rcvr, Xs&&... xs) noexcept {
-    return try_complete_with<set_value_t(std::decay_t<Xs>...)>(rcvr,
+TH_INLINE auto set_value(R& rcvr TH_AND_DRIVER, Xs&&... xs) noexcept {
+    return try_complete_with<set_value_t(std::decay_t<Xs>...)>(rcvr TH_AND_PASS,
                                                                std::forward<Xs>(xs)...);
 }
 template <class R, class E>
-TH_INLINE auto set_error(R& rcvr, E&& e) noexcept {
-    return try_complete_with<set_error_t(std::decay_t<E>)>(rcvr, std::forward<E>(e));
+TH_INLINE auto set_error(R& rcvr TH_AND_DRIVER, E&& e) noexcept {
+    return try_complete_with<set_error_t(std::decay_t<E>)>(rcvr TH_AND_PASS,
+                                                           std::forward<E>(e));
 }
 template <class R>
-TH_INLINE auto set_stopped(R& rcvr) noexcept {
-    return complete_with<set_stopped_t()>(rcvr);
+TH_INLINE auto set_stopped(R& rcvr TH_AND_DRIVER) noexcept {
+    return complete_with<set_stopped_t()>(rcvr TH_AND_PASS);
 }
 
 } // namespace th

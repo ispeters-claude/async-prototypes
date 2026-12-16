@@ -25,7 +25,7 @@ CONFIGS=${CONFIGS:-0 3 4 4t}
 for c in $CONFIGS; do
   m=${c%t}; tail=0
   [ "$c" != "$m" ] && tail=1
-  mode=$(echo EAGER ERASED TYPED VARIANT DEFER | cut -d' ' -f$((m + 1)))
+  mode=$(echo EAGER ERASED TYPED VARIANT DEFER SLOT | cut -d' ' -f$((m + 1)))
   [ $tail = 1 ] && mode=DEFER+T
   "$CXX" -std=${STD:-c++26} -O2 -DNDEBUG ${LINK--static} -DTH_MODE=$m -DTH_TAIL=$tail ${DEFS:-} \
     -isystem "$STDEXEC" -I"$DIR" "$DIR/bench_defer.cpp" -o "$OUT/bench"

@@ -36,7 +36,7 @@ using std::exception_ptr;
 using std::same_as;
 
 template <class Sig, class R>
-using later_t = decltype(later<Sig>(std::declval<R&>()));
+using later_t = decltype(later<Sig>(std::declval<R&>())); // (not SLOT: void)
 
 // A receiver with environment Env, to ask whether connecting to one may
 // throw while computing completion signatures (connect is checked again
@@ -81,6 +81,18 @@ template <class S>
 inline constexpr bool completes_inline_v =
     requires { requires std::remove_cvref_t<S>::inline_completion; };
 
+// The opposite promise: starting the sender never completes its receiver
+// before start returns. Its completion comes through a driver: from a
+// queue, or through an erased boundary, whose receiver leaves it in `next`. A
+// sender says so with a static member `completes_later`. Only SLOT asks: a
+// loop needs to know whether a child it starts can come straight back to
+// it, which DEFER reads off the type that start returns. Leaving the promise
+// out costs a loop a trip through the driver; a false one lets the stack
+// grow.
+template <class S>
+inline constexpr bool completes_later_v =
+    requires { requires std::remove_cvref_t<S>::completes_later; };
+
 // ---- just, just_error, just_stopped ---------------------------------------
 template <class Tag, class... Ts>
 struct just_sender {
@@ -101,9 +113,11 @@ struct just_sender {
         [[no_unique_address]] receiver_member_t<R, op> rcvr;
         std::tuple<Ts...> vals;
 
-        TH_INLINE auto start() & noexcept {
+        TH_INLINE auto start(TH_DRIVER) & noexcept {
             return std::apply(
-                [&](Ts&... vs) { return try_complete_with<sig>(rcvr, std::move(vs)...); },
+                [&](Ts&... vs) {
+                    return try_complete_with<sig>(rcvr TH_AND_PASS, std::move(vs)...);
+                },
                 vals);
         }
     };
@@ -147,20 +161,22 @@ struct just_unless_stopped_sender {
         [[no_unique_address]] receiver_member_t<R, op> rcvr;
         std::tuple<Ts...> vals;
 
-        TH_INLINE auto values() noexcept {
+        TH_INLINE auto values(TH_DRIVER) noexcept {
             return std::apply(
-                [&](Ts&... vs) { return try_complete_with<sig>(rcvr, std::move(vs)...); },
+                [&](Ts&... vs) {
+                    return try_complete_with<sig>(rcvr TH_AND_PASS, std::move(vs)...);
+                },
                 vals);
         }
 
-        TH_INLINE auto start() & noexcept {
+        TH_INLINE auto start(TH_DRIVER) & noexcept {
             if constexpr (unstoppable<stop_token_of_t<R>>) {
-                return values();
+                return values(TH_PASS);
             } else {
                 return either(
                     get_stop_token(th::get_env(rcvr)).stop_requested(),
-                    [&] { return th::set_stopped(rcvr); },
-                    [&] { return values(); });
+                    [&] { return th::set_stopped(rcvr TH_AND_PASS); },
+                    [&] { return values(TH_PASS); });
             }
         }
     };
@@ -216,13 +232,14 @@ struct then_op {
         }
 
         template <class Sig>
-        TH_INLINE static auto resume(then_op& self) noexcept {
+        TH_INLINE static auto resume(then_op& self TH_AND_DRIVER) noexcept {
             if constexpr (same_as<tag_of_t<Sig>, Tag>) {
-                return self.template invoke<Sig>();
+                return self.template invoke<Sig>(TH_PASS);
             } else {
-                return later<Sig>(self.rcvr);
+                return later<Sig>(self.rcvr TH_AND_PASS);
             }
         }
+#if TH_MODE != TH_SLOT // only TH_SET_VALUE_CPO uses it
         // The completions F handles, taken as arguments: F is applied to
         // them where they are, and nothing is constructed in `held`.
         template <class Sig, class... Xs>
@@ -230,6 +247,7 @@ struct then_op {
         TH_INLINE static auto accept_for(then_op& self, Xs&&... xs) noexcept {
             return self.template invoke_with<Sig>(std::forward<Xs>(xs)...);
         }
+#endif
     };
 
     F                               f;
@@ -245,8 +263,9 @@ struct then_op {
           child(th::connect(std::move(c), rcvr_t{this})) {}
     then_op(then_op&&) = delete;
 
-    TH_INLINE auto start() & noexcept { return th::start(child); }
+    TH_INLINE auto start(TH_DRIVER) & noexcept { return th::start(child TH_AND_PASS); }
 
+#if TH_MODE != TH_SLOT
     template <class Sig, class... Xs>
     TH_INLINE auto invoke_with(Xs&&... xs) noexcept {
         using U   = apply_result_t<F, Sig>;
@@ -293,9 +312,10 @@ struct then_op {
             }
         }
     }
+#endif
 
     template <class Sig>
-    TH_INLINE auto invoke() noexcept {
+    TH_INLINE auto invoke(TH_DRIVER) noexcept {
         using U    = apply_result_t<F, Sig>;
         using Out  = result_sig_t<set_value_t, U>;
         void* p    = held.template address<Sig>();
@@ -312,7 +332,7 @@ struct then_op {
         if constexpr (nothrow_apply<F, Sig>) {
             construct_payload_from<Out>(dest(), call);
             destroy_payload<Sig>(p); // before completing: the parent may destroy *this
-            return later<Out>(rcvr);
+            return later<Out>(rcvr TH_AND_PASS);
         } else {
             bool ok = true;
             TH_TRY {
@@ -325,8 +345,8 @@ struct then_op {
             destroy_payload<Sig>(p);
             return either(
                 ok,
-                [&] { return later<Out>(rcvr); },
-                [&] { return later<set_error_t(exception_ptr)>(rcvr); });
+                [&] { return later<Out>(rcvr TH_AND_PASS); },
+                [&] { return later<set_error_t(exception_ptr)>(rcvr TH_AND_PASS); });
         }
     }
 };
@@ -334,6 +354,7 @@ struct then_op {
 template <class Tag, class Child, class F>
 struct then_sender {
     static constexpr bool inline_completion = completes_inline_v<Child>;
+    static constexpr bool completes_later   = completes_later_v<Child>;
     Child                 child;
     F                     f;
 
@@ -445,11 +466,11 @@ struct let_op {
         }
 
         template <class Sig>
-        TH_INLINE static auto resume(let_op& self) noexcept {
+        TH_INLINE static auto resume(let_op& self TH_AND_DRIVER) noexcept {
             if constexpr (same_as<tag_of_t<Sig>, Tag>) {
-                return self.template next<index_in<Sig, filtered>>();
+                return self.template next<index_in<Sig, filtered>>(TH_PASS);
             } else {
-                return later<Sig>(self.rcvr);
+                return later<Sig>(self.rcvr TH_AND_PASS);
             }
         }
     };
@@ -477,8 +498,8 @@ struct let_op {
         }
 
         template <class Sig>
-        TH_INLINE static auto resume(let_op& self) noexcept {
-            return later<Sig>(self.rcvr);
+        TH_INLINE static auto resume(let_op& self TH_AND_DRIVER) noexcept {
+            return later<Sig>(self.rcvr TH_AND_PASS);
         }
     };
 
@@ -524,10 +545,10 @@ struct let_op {
         });
     }
 
-    TH_INLINE auto start() & noexcept { return th::start(*first); }
+    TH_INLINE auto start(TH_DRIVER) & noexcept { return th::start(*first TH_AND_PASS); }
 
     template <std::size_t I>
-    TH_INLINE auto next() noexcept {
+    TH_INLINE auto next(TH_DRIVER) noexcept {
         using Sig = sig_at<I>;
         using D   = typename step_at<I>::decayed;
         using Op2 = op2_t<I>;
@@ -543,7 +564,7 @@ struct let_op {
                 Op2(th::connect(apply_lvalues<D>(kept.template address<D>(), f), rcvr2_t{this}));
         };
         if constexpr (nothrow_next<I>) {
-            return start_later(*make());
+            return start_later(*make() TH_AND_PASS);
         } else {
             Op2* s = nullptr;
             TH_TRY {
@@ -558,14 +579,15 @@ struct let_op {
             }
             return either(
                 s != nullptr,
-                [&] { return start_later(*s); },
-                [&] { return later<set_error_t(exception_ptr)>(rcvr); });
+                [&] { return start_later(*s TH_AND_PASS); },
+                [&] { return later<set_error_t(exception_ptr)>(rcvr TH_AND_PASS); });
         }
     }
 };
 
 template <class Tag, class Child, class F>
 struct let_sender {
+    static constexpr bool completes_later = completes_later_v<Child>;
     Child child;
     F     f;
 
@@ -677,6 +699,9 @@ struct when_all_types {
 
 template <class R, class... Ss>
 struct when_all_op {
+#if TH_MODE == TH_SLOT
+    static_assert(sizeof...(Ss) < 0, "when_all isn't written for SLOT yet");
+#endif
     using types                    = when_all_types<env_of_t<R>, Ss...>;
     static constexpr std::size_t n = sizeof...(Ss);
     template <std::size_t I>
@@ -1325,17 +1350,17 @@ struct repeat_until_op {
         }
 
         template <class Sig>
-        TH_INLINE static auto resume(repeat_until_op& self) noexcept {
+        TH_INLINE static auto resume(repeat_until_op& self TH_AND_DRIVER) noexcept {
             if constexpr (same_as<tag_of_t<Sig>, set_value_t>) {
                 bool done =
                     apply_payload<Sig>(self.flag.template address<Sig>(), [](auto&& b) noexcept {
                         return static_cast<bool>(b);
                     });
                 destroy_payload<Sig>(self.flag.template address<Sig>());
-                return self.again(done);
+                return self.again(done TH_AND_PASS);
             } else {
                 self.child_op.reset();
-                return later<Sig>(self.rcvr);
+                return later<Sig>(self.rcvr TH_AND_PASS);
             }
         }
     };
@@ -1356,7 +1381,7 @@ struct repeat_until_op {
     // Connect a fresh child, then hand back what starting it should be: a
     // plain start from start(), a deferred one from a completion.
     template <class Start>
-    TH_INLINE auto connect_then(Start how) noexcept {
+    TH_INLINE auto connect_then(Start how TH_AND_DRIVER) noexcept {
         auto make = [&] { return th::connect(Child(child), rcvr_t{this}); };
         if constexpr (nothrow_connect) {
             return how(child_op.emplace_from(make));
@@ -1371,23 +1396,54 @@ struct repeat_until_op {
             return either(
                 c != nullptr,
                 [&] { return how(*c); },
-                [&] { return later<set_error_t(exception_ptr)>(rcvr); });
+                [&] { return later<set_error_t(exception_ptr)>(rcvr TH_AND_PASS); });
         }
     }
 
-    TH_INLINE auto start() & noexcept {
+    TH_INLINE auto start(TH_DRIVER) & noexcept {
+#if TH_MODE == TH_SLOT
+        return connect_then(
+            [&](child_op_t& c) {
+                operation_handle<child_op_t>::start_laps(&c, th_deferrer_);
+            },
+            th_deferrer_);
+#else
         return connect_then([](child_op_t& c) { return th::start(c); });
+#endif
     }
+
+#if TH_MODE == TH_SLOT
+    // A child that can complete inside its start would come back here from
+    // inside this call, a level deeper each lap: it's restarted through
+    // `next`. One that can't is started by a call, as DEFER does. The types
+    // no longer say which, so the child has to.
+    TH_INLINE void again(bool done, deferrer& th_deferrer_) noexcept {
+        child_op.reset(); // the child has completed
+        if (done) {
+            later<set_value_t()>(rcvr, th_deferrer_);
+            return;
+        }
+        connect_then(
+            [&](child_op_t& c) {
+                if constexpr (TH_SLOT_RESTART != 1 && completes_later_v<Child>) {
+                    c.start(th_deferrer_);
+                } else {
+                    th_deferrer_.set_next(operation_handle<child_op_t>(&c));
+                }
+            },
+            th_deferrer_);
+    }
+#else
 
     // again()'s type has to be named: in EAGER mode the restart nests a call
     // that ends in again() itself, so it can't be deduced. A restart returns
     // what ending does there.
     using done_t = later_t<set_value_t(), R>;
-#if TH_MODE == TH_EAGER
+    #if TH_MODE == TH_EAGER
     using restart_t = done_t;
-#else
+    #else
     using restart_t = decltype(start_later(std::declval<child_op_t&>()));
-#endif
+    #endif
     using again_t = std::conditional_t<
         nothrow_connect,
         common_handle_t<done_t, restart_t>,
@@ -1395,22 +1451,24 @@ struct repeat_until_op {
 
     // One brace after both headers, so that tools that don't evaluate the
     // condition still see one function body.
-#ifdef TH_DEDUCE_AGAIN // see CMakeLists.txt
+    #ifdef TH_DEDUCE_AGAIN // see CMakeLists.txt
     TH_INLINE auto again(bool done) noexcept
-#else
+    #else
     TH_INLINE again_t again(bool done) noexcept
-#endif
+    #endif
     {
         child_op.reset(); // the child has completed
         return either(
             done,
-            [&] { return later<set_value_t()>(rcvr); },
+            [&] { return later<set_value_t()>(rcvr TH_AND_PASS); },
             [&] { return connect_then([](child_op_t& c) { return start_later(c); }); });
     }
+#endif
 };
 
 template <class Child>
 struct repeat_until_sender {
+    static constexpr bool completes_later = completes_later_v<Child>;
     Child child;
 
     template <class Env>
@@ -1507,9 +1565,8 @@ struct boundary_base : record {
         return static_cast<boundary_base*>(static_cast<record*>(k));
     }
     template <class Sig>
-    constexpr static erased_handle resume(TH_ERASED_PARAMS(k)) noexcept {
-        erased_handle e = TH_SETTLE(self_of(k)->rcvr.template complete<Sig>());
-        TH_CONTINUE(e);
+    static constexpr erased_result resume(TH_ERASED_PARAMS(k)) noexcept {
+        TH_FINISH(self_of(k)->rcvr.template complete<Sig>());
     }
     template <class Sig>
     constexpr static void* dest(void* k) noexcept {
@@ -1557,10 +1614,17 @@ struct boundary_op : boundary_base<completions_of_t<Child, erased_env>, R> {
               erased_receiver<sigs>{opaque<record*>(static_cast<record*>(this))})) {}
 
     // The callee's start, as if called through an entry in another TU.
-    [[gnu::noinline]] constexpr static erased_handle start_child(child_op_t* c) noexcept {
+    [[gnu::noinline]] constexpr static erased_result
+    start_child(child_op_t* c TH_AND_DRIVER) noexcept {
+#if TH_MODE == TH_SLOT
+        th::start(*c, th_deferrer_);
+#else
         return settle(th::start(*c));
+#endif
     }
-    TH_INLINE erased_handle start() & noexcept { return start_child(opaque(&child)); }
+    TH_INLINE erased_result start(TH_DRIVER) & noexcept {
+        return start_child(opaque(&child) TH_AND_PASS);
+    }
 };
 
 // A boundary whose callee is compiled separately. Callee declares its
@@ -1609,6 +1673,7 @@ remote_sender<Callee, std::decay_t<Args>...> remote(Args&&... args) {
 
 template <class Child>
 struct boundary_sender {
+    static constexpr bool completes_later = true; // its receiver is erased
     Child child;
 
     // What the child declares against the erased environment, whatever ours.
@@ -1696,7 +1761,7 @@ struct root_rcvr : operation_handle<root_rcvr<Sigs, Token>, root_state<Sigs, Tok
     }
 
     template <class Sig>
-    TH_INLINE static no_operation resume(state_t& self) noexcept {
+    TH_INLINE static no_operation resume(state_t& self TH_AND_DRIVER) noexcept {
         self.which = int(index_in<Sig, typename state_t::list>);
         return {};
     }
@@ -1715,7 +1780,7 @@ constexpr void run_root(S&& s, Use use, Token token = {}) {
     root_state<Sigs, Token> st;
     st.token = token;
     auto op  = th::connect(std::forward<S>(s), root_rcvr<Sigs, Token>{&st});
-    th::run(th::start(op));
+    th::run_start(op);
     use(st);
 }
 

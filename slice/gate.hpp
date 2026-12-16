@@ -12,6 +12,10 @@
 //           what it returns in a node of its own, which mustn't hold another
 //           operation's work. The stack stays flat however long a cascade of
 //           inline releases runs.
+//   SLOT:   the same two, in the same places in the list. The release has the
+//           deferrer in hand, so it needs no step of its own to run later and
+//           no storage beyond our node. W doesn't go in `next`: that holds a
+//           step's own successor, which a launch would move to its own node.
 //   others: the C++26 shape. W runs in a nested driver, then R: the stack
 //           grows with every release in a cascade.
 //
@@ -52,6 +56,10 @@
     #error "competitive succession (TH_GATE_RELEASE=4) defers the heir: DEFER only"
 #endif
 
+#if TH_MODE == TH_SLOT && TH_GATE_RELEASE != 0
+    #error "SLOT has only the protocol's own release (TH_GATE_RELEASE=0)"
+#endif
+
 #include <atomic>
 
 namespace th {
@@ -61,7 +69,7 @@ class serial_gate {
     // next: the queue's link; then: the admission, starting the protected
     // child. In DEFER a waiter is a deferral, so that once it's out of the
     // queue its release can defer it as it is.
-#if TH_MODE == TH_DEFER && (TH_GATE_RELEASE == 0 || TH_GATE_RELEASE == 4)
+#if TH_HAS_DEFERRER && (TH_GATE_RELEASE == 0 || TH_GATE_RELEASE == 4)
     using waiter = deferral;
 #else
     struct waiter {
@@ -276,8 +284,8 @@ struct locked_op {
         }
 
         template <class Sig>
-        TH_INLINE static auto resume(locked_op& self) noexcept {
-            return self.template release<Sig>();
+        TH_INLINE static auto resume(locked_op& self TH_AND_DRIVER) noexcept {
+            return self.template release<Sig>(TH_PASS);
         }
     };
 
@@ -315,6 +323,7 @@ struct locked_op {
     };
     contend_t contend{this};
 #else
+    // Our place in the queue; in SLOT, then R's node in the driver's list.
     serial_gate::waiter waiting;
     #if TH_GATE_RELEASE == 3
     serial_gate::waiter r_node; // R's node in the ambient store
@@ -327,7 +336,7 @@ struct locked_op {
     locked_op(locked_op&&) = delete;
     TH_CHECKS_NODES(locked_op)
 
-    TH_INLINE auto start() & noexcept {
+    TH_INLINE auto start(TH_DRIVER) & noexcept {
 #if TH_MODE == TH_DEFER && (TH_GATE_RELEASE == 0 || TH_GATE_RELEASE == 4)
         std::construct_at(&waiting);
 #endif
@@ -338,15 +347,30 @@ struct locked_op {
 #endif
         return either(
             gate->acquire(waiting),
-            [this] { return th::start(child); }, // ours now: start in tail position
-            [] { return no_operation{}; });      // queued: admitted later
+            [this TH_AND_CAPTURE] {
+                return th::start(child TH_AND_PASS);
+            },                              // ours now: start in tail position
+            [] { return no_operation{}; }); // queued: admitted later
     }
 
     // The protected child has completed with Sig, its payload already at our
     // parent's destination. Free the gate, or hand it to the next waiter.
     template <class Sig>
-    TH_INLINE auto release() noexcept {
-#if TH_GATE_RELEASE == 4
+    TH_INLINE auto release(TH_DRIVER) noexcept {
+#if TH_MODE == TH_SLOT
+        serial_gate::waiter* w = gate->release();
+        if (w == nullptr) {
+            later<Sig>(rcvr, th_deferrer_);
+            return;
+        }
+        waiting.then = erased_handle(rcvr.template complete<Sig>());
+    #ifdef TH_GATE_W_BACK
+        th_deferrer_.push_back(*w);
+    #else
+        th_deferrer_.push_front(*w);
+    #endif
+        th_deferrer_.push_back(waiting);
+#elif TH_GATE_RELEASE == 4
         serial_gate::waiter* w = gate->release_competitive();
         return either(
             w == nullptr,
@@ -393,6 +417,7 @@ struct locked_op {
 
 template <class Child>
 struct locked_sender {
+    static constexpr bool completes_later = completes_later_v<Child>;
     serial_gate* gate;
     Child        child;
 

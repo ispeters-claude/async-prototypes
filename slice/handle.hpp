@@ -126,8 +126,46 @@
 #define TH_VARIANT 3 // as TYPED, but a branch is a choice of typed handles
 #define TH_DEFER 4   // as VARIANT, and running an erased handle takes the
                      // driver's deferrer: a step can leave work for later
+#define TH_SLOT \
+    5 // nothing is returned: every start and completion takes the
+      // deferrer and returns void. A step calls a successor
+      // whose type it knows, as C++26 does, and leaves any
+      // other in the deferrer's one `next` entry
 #ifndef TH_MODE
     #define TH_MODE TH_TYPED
+#endif
+
+// Modes whose drivers keep a deferral list.
+#define TH_HAS_DEFERRER (TH_MODE == TH_DEFER || TH_MODE == TH_SLOT)
+
+// SLOT's extra parameter, for code written once for every mode: empty in the
+// others, so that their code is what it was. TH_DRIVER and TH_PASS are a
+// function's only parameter and argument; the TH_AND_ forms follow others.
+// TH_CAPTURE names it in a lambda that doesn't capture by default.
+#if TH_MODE == TH_SLOT
+    #define TH_DRIVER [[maybe_unused]] ::th::deferrer& th_deferrer_
+    #define TH_AND_DRIVER , [[maybe_unused]] ::th::deferrer& th_deferrer_
+    #define TH_PASS th_deferrer_
+    #define TH_AND_PASS , th_deferrer_
+    #define TH_CAPTURE &th_deferrer_
+    #define TH_AND_CAPTURE , &th_deferrer_
+#else
+    #define TH_DRIVER
+    #define TH_AND_DRIVER
+    #define TH_PASS
+    #define TH_AND_PASS
+    #define TH_CAPTURE
+    #define TH_AND_CAPTURE
+#endif
+
+// SLOT: how a loop restarts its child (repeat_until).
+//   0: through the driver (`next`), unless the child says that it never
+//      completes inside its start (completes_later_v), and then by a call
+//   1: always through the driver
+//   2: as 0, but whoever started the loop's last lap looks in `next` when it
+//      returns, and runs a restart of its own loop there and then
+#ifndef TH_SLOT_RESTART
+    #define TH_SLOT_RESTART 0
 #endif
 
 namespace th {
@@ -163,7 +201,7 @@ inline void reset() noexcept { queued = high_water = steps = 0; }
 
 // In an operation that owns deferral nodes: with TH_CHECK_NODES in DEFER, a
 // destructor that checks none of them is queued (see deferral, below).
-#if TH_MODE == TH_DEFER && defined(TH_CHECK_NODES)
+#if TH_HAS_DEFERRER && defined(TH_CHECK_NODES)
     #define TH_CHECKS_NODES(T)                                                         \
         constexpr ~T() {                                                               \
             if !consteval {                                                            \
@@ -222,6 +260,8 @@ class operation_handle<> {
   public:
 #if TH_MODE == TH_DEFER
     using fn_t = operation_handle (*)(void*, deferrer&) noexcept;
+#elif TH_MODE == TH_SLOT
+    using fn_t = void (*)(void*, deferrer&) noexcept;
 #else
     using fn_t = operation_handle (*)(void*) noexcept;
 #endif
@@ -234,6 +274,8 @@ class operation_handle<> {
     constexpr operation_handle operator()(deferrer& d) const noexcept; // see accumulator
 #elif TH_MODE == TH_DEFER
     constexpr operation_handle operator()(deferrer& d) const noexcept { return fn_(data_, d); }
+#elif TH_MODE == TH_SLOT
+    constexpr void operator()(deferrer& d) const noexcept { fn_(data_, d); }
 #else
     constexpr operation_handle operator()() const noexcept { return fn_(data_); }
 #endif
@@ -244,6 +286,9 @@ class operation_handle<> {
     friend bool operator==(operation_handle, operation_handle) = default;
 
   private:
+#if TH_MODE == TH_SLOT
+    friend class deferrer; // empties `next` by its function alone
+#endif
     fn_t  fn_   = nullptr;
     void* data_ = nullptr;
 };
@@ -261,6 +306,20 @@ using erased_handle = operation_handle<>;
 // TH_TAIL it ends in a guaranteed tail call to e, whose function has the
 // same prototype. A macro because a guaranteed tail call has to be written
 // in the function whose frame it replaces.
+//
+// Where the two lines are all there is, they're TH_FINISH(some typed
+// handle), and the function returns erased_result. SLOT has only that form:
+// it runs the handle and returns nothing.
+#if TH_MODE == TH_SLOT
+    #define TH_ERASED_PARAMS(data) void *data, ::th::deferrer &th_deferrer_
+    #define TH_FINISH(...) ::th::settle((__VA_ARGS__), th_deferrer_)
+using erased_result = void;
+#else
+using erased_result = erased_handle;
+    #define TH_FINISH(...)                        \
+        erased_handle e = TH_SETTLE(__VA_ARGS__); \
+        TH_CONTINUE(e)
+#endif
 #if TH_MODE == TH_DEFER
     #define TH_ERASED_PARAMS(data) void* data, ::th::deferrer& th_deferrer_
     #define TH_SETTLE(...) ::th::settle((__VA_ARGS__), th_deferrer_)
@@ -275,7 +334,7 @@ using erased_handle = operation_handle<>;
     #else
         #define TH_CONTINUE(e) return (e)
     #endif
-#else
+#elif TH_MODE != TH_SLOT
     #define TH_ERASED_PARAMS(data) void* data
     #define TH_SETTLE(...) ::th::settle(__VA_ARGS__)
     #define TH_CONTINUE(e) return (e)
@@ -294,7 +353,7 @@ inline constexpr bool is_none = std::same_as<H, no_operation>;
 template <class H>
 inline constexpr bool is_deferring = false;
 
-#if TH_MODE == TH_DEFER
+#if TH_HAS_DEFERRER
 // ---- Deferral ---------------------------------------------------------------
 // One entry in a driver's list: a continuation to run once the current chain
 // runs out. It lives in an operation state, which stays alive until the
@@ -459,6 +518,31 @@ class deferrer {
     TH_INLINE void splice_front(deferral_list& l) noexcept { list_.splice_front(l); }
 #endif
 
+    #if TH_MODE == TH_SLOT
+    // What runs as soon as this step returns, before anything in the list.
+    // A chain has one immediate successor, so there is one entry, and a step
+    // that finds it full has named a second (checked with TH_CHECK_NODES).
+    TH_INLINE void set_next(erased_handle h) noexcept {
+        #ifdef TH_CHECK_NODES
+        if !consteval {
+            if (next_) {
+                std::fprintf(stderr, "TH_CHECK_NODES: `next` written while full\n");
+                std::abort();
+            }
+        }
+        #endif
+        next_ = h;
+    }
+    // TH_SLOT_RESTART=2: if `next` is a call of fn, empty it and return its data.
+    TH_INLINE void* take_if(erased_handle::fn_t fn) noexcept {
+        if (next_.fn() != fn) {
+            return nullptr;
+        }
+        next_.fn_ = nullptr;
+        return next_.data_;
+    }
+    #endif
+
     // The execution resource the driver runs: an opaque token, or null for
     // unknown. Equal tokens mean the same resource; a finer token only costs
     // reschedules, a coarser one would be unsound.
@@ -468,7 +552,7 @@ class deferrer {
     constexpr explicit deferrer(const void* context = nullptr) noexcept : context_(context) {}
     ~deferrer() = default;
 
-#ifdef TH_RETURNED
+    #ifdef TH_RETURNED
     TH_INLINE deferral* pop_front() noexcept {
         deferral* n = front_.pop_front();
         return n != nullptr ? n : back_.pop_front();
@@ -481,15 +565,30 @@ class deferrer {
     friend class operation_handle<>;
 
     deferral_list front_, back_;
-#else
+    #else
     TH_INLINE deferral* pop_front() noexcept { return list_.pop_front(); }
 
     deferral_list list_;
-#endif
+    #endif
+    #if TH_MODE == TH_SLOT
+    // What to run next: `next`, emptied, or else the front of the list; or
+    // an empty handle, if there's neither.
+    TH_INLINE erased_handle take() noexcept {
+        erased_handle e = next_;
+        if (e) {
+            next_.fn_ = nullptr;
+        } else if (deferral* n = pop_front()) {
+            e = n->then;
+        }
+        return e;
+    }
+
+    erased_handle next_;
+    #endif
     const void* context_;
 };
 
-#ifdef TH_RETURNED
+    #ifdef TH_RETURNED
 // What a callee returns its deferrals in.
 class accumulator : public deferrer {
   public:
@@ -502,11 +601,40 @@ constexpr erased_handle erased_handle::operator()(deferrer& d) const noexcept {
     d.absorb(acc);
     return next;
 }
-#endif
+    #endif
 
 template <class H>
-TH_INLINE erased_handle settle(H h, deferrer& d) noexcept;
+TH_INLINE erased_result settle(H h, deferrer& d) noexcept;
 
+    #if TH_MODE == TH_SLOT
+// SLOT's driver: runs h, then `next` for as long as a step leaves one, then
+// the list from the front, until both are empty.
+class trampoline : deferrer {
+  public:
+    constexpr explicit trampoline(const void* context = nullptr) noexcept
+        : deferrer(context) {}
+
+    template <class H>
+    TH_INLINE void run(H h) noexcept {
+        deferrer& d = *this;
+        if constexpr (std::same_as<H, erased_handle>) {
+            if (h) {
+                TH_COUNT_STEP();
+                h(d);
+            }
+        } else {
+            h(d);
+        }
+        while (erased_handle e = take()) {
+            TH_COUNT_STEP();
+            e(d);
+        }
+    }
+};
+    #endif
+#endif // TH_HAS_DEFERRER
+
+#if TH_MODE == TH_DEFER
 // Runs handles: the chain it's given, then its list from the front, until
 // both are empty. Every place that runs handles owns one. Code holding only
 // a deferrer& can add to the list but can't run a driver.
@@ -752,11 +880,19 @@ class par_until {
 #endif
 
 template <class O>
+#if TH_MODE == TH_SLOT
+concept operation_state =
+    std::is_object_v<O> && requires(O& o, deferrer& d) { o.start(d); };
+#else
 concept operation_state = std::is_object_v<O> && requires(O& o) { o.start(); };
+#endif
 
 // Follow h's chain as far as types allow, and return where it leaves off.
+// (SLOT's, below, runs h if its type is known, else leaves it in `next`.)
+#if TH_MODE != TH_SLOT
 template <class H>
 TH_INLINE erased_handle settle(H h) noexcept;
+#endif
 #if TH_MODE == TH_DEFER
 template <class H>
 TH_INLINE erased_handle settle(H h, deferrer& d) noexcept;
@@ -768,15 +904,30 @@ class operation_handle<Op> {
   public:
     TH_INLINE explicit operation_handle(Op* op) noexcept : op_(op) {}
 
-    TH_INLINE decltype(auto) operator()() const noexcept { return op_->start(); }
+    TH_INLINE decltype(auto) operator()(TH_DRIVER) const noexcept {
+        return op_->start(TH_PASS);
+    }
 
     // Erasure: {a function for this Op, the operation as data}.
     constexpr operator erased_handle() const noexcept { return {&thunk, static_cast<void*>(op_)}; }
 
+#if TH_MODE == TH_SLOT
+    // Start *op; with TH_SLOT_RESTART=2, also run its loop's later laps here.
+    // Once a lap returns, *op may be gone: `next`, in the driver, says.
+    TH_INLINE static void start_laps(void* op, deferrer& d) noexcept {
+        do {
+            static_cast<Op*>(op)->start(d);
+        } while (TH_SLOT_RESTART == 2 && (op = d.take_if(&thunk)) != nullptr);
+    }
+#endif
+
   private:
-    static constexpr erased_handle thunk(TH_ERASED_PARAMS(data)) noexcept {
-        erased_handle e = TH_SETTLE(operation_handle(static_cast<Op*>(data)));
-        TH_CONTINUE(e);
+    static constexpr erased_result thunk(TH_ERASED_PARAMS(data)) noexcept {
+#if TH_MODE == TH_SLOT
+        start_laps(data, th_deferrer_);
+#else
+        TH_FINISH(operation_handle(static_cast<Op*>(data)));
+#endif
     }
 
     Op* op_;
@@ -871,10 +1022,9 @@ class operation_handle<R, Op> {
     template <class...>
     friend class operation_handle;
 
-    static constexpr erased_handle abandon_thunk(TH_ERASED_PARAMS(op)) noexcept {
+    static constexpr erased_result abandon_thunk(TH_ERASED_PARAMS(op)) noexcept {
         if constexpr (requires(Op& o) { R::abandon_for(o); }) {
-            erased_handle e = TH_SETTLE(R::abandon_for(*static_cast<Op*>(op)));
-            TH_CONTINUE(e);
+            TH_FINISH(R::abandon_for(*static_cast<Op*>(op)));
         } else {
             std::terminate();
         }
@@ -882,8 +1032,8 @@ class operation_handle<R, Op> {
 
     // The one place the pointer goes back to Op*.
     template <class Sig>
-    TH_INLINE static auto run(void* op) noexcept {
-        return R::template resume<Sig>(*static_cast<Op*>(op));
+    TH_INLINE static auto run(void* op TH_AND_DRIVER) noexcept {
+        return R::template resume<Sig>(*static_cast<Op*>(op) TH_AND_PASS);
     }
 
     Op* op_;
@@ -894,8 +1044,8 @@ class operation_handle<R, Op> {
 template <class R, class Tag, class... Args>
 class operation_handle<R, Tag(Args...)> {
   public:
-    TH_INLINE decltype(auto) operator()() const noexcept {
-        return R::template run<Tag(Args...)>(op_);
+    TH_INLINE decltype(auto) operator()(TH_DRIVER) const noexcept {
+        return R::template run<Tag(Args...)>(op_ TH_AND_PASS);
     }
 
     // Erasure: {a function for this R and signature, the operation as data}.
@@ -907,9 +1057,8 @@ class operation_handle<R, Tag(Args...)> {
 
     TH_INLINE explicit operation_handle(void* op) noexcept : op_(op) {}
 
-    static constexpr erased_handle thunk(TH_ERASED_PARAMS(data)) noexcept {
-        erased_handle e = TH_SETTLE(operation_handle(data));
-        TH_CONTINUE(e);
+    static constexpr erased_result thunk(TH_ERASED_PARAMS(data)) noexcept {
+        TH_FINISH(operation_handle(data));
     }
 
     void* op_;
@@ -1209,16 +1358,31 @@ TH_INLINE erased_handle follow_(H h, D d) noexcept {
     }
 }
 
+#if TH_MODE == TH_SLOT
+// Nothing to follow: a typed handle's successors run inside it. An erased
+// one goes to the driver, exactly where DEFER returns it.
+template <class H>
+TH_INLINE void settle(H h, deferrer& d) noexcept {
+    if constexpr (is_erased<H>) {
+        d.set_next(h);
+    } else {
+        h(d);
+    }
+}
+#else
 template <class H>
 TH_INLINE erased_handle settle(H h) noexcept {
     return follow_<no_deferrer>(h, no_deferrer{});
 }
+#endif
 #if TH_MODE == TH_DEFER
 template <class H>
 TH_INLINE erased_handle settle(H h, deferrer& d) noexcept {
     return follow_<deferrer*>(h, &d);
 }
+#endif
 
+#if TH_HAS_DEFERRER
 // The driver: whoever is at the bottom of the machine stack. It follows h,
 // runs erased handles until the chain runs out, then runs what was
 // deferred, from the front of the list, until nothing is left.
@@ -1316,6 +1480,23 @@ struct common_handle<A, B, Rest...> : common_handle<typename merge<A, B>::type, 
 template <class... Hs>
 using common_handle_t = typename common_handle<Hs...>::type;
 
+#if TH_MODE == TH_SLOT
+// A branch: whatever either side does, it has done it.
+template <class F, class G>
+TH_INLINE void either(bool first, F f, G g) noexcept {
+    if (first) {
+        f();
+    } else {
+        g();
+    }
+}
+template <std::size_t N, class F>
+TH_INLINE void by_index(int i, F f) noexcept {
+    [&]<std::size_t... I>(std::index_sequence<I...>) {
+        (void)((i == int(I) && (f.template operator()<I>(), true)) || ...);
+    }(std::make_index_sequence<N>{});
+}
+#else
 // A branch between two handles.
 template <class F, class G>
 TH_INLINE auto either(bool first, F f, G g) noexcept
@@ -1347,6 +1528,7 @@ TH_INLINE auto by_index(int i, F f) noexcept {
     }(std::make_index_sequence<N>{}))::type;
     return by_index_<H, 0, N>(i, f);
 }
+#endif
 
 // A receiver r of type R provides
 //
@@ -1440,11 +1622,14 @@ using receiver_member_t =
 
 // Delivering a completion from inside another delivery: the one place the
 // mode shows. EAGER runs the completion at once (the call nests), unless the
-// receiver handed back an erased handle; the others return the handle.
+// receiver handed back an erased handle; SLOT does too, and leaves an erased
+// handle in `next`; the others return the handle.
 template <class Sig, class R>
-TH_INLINE auto later(R& rcvr) noexcept {
+TH_INLINE auto later(R& rcvr TH_AND_DRIVER) noexcept {
     auto h = rcvr.template complete<Sig>();
-#if TH_MODE == TH_EAGER
+#if TH_MODE == TH_SLOT
+    settle(h, th_deferrer_);
+#elif TH_MODE == TH_EAGER
     if constexpr (is_erased<decltype(h)>) {
         return h;
     } else {
@@ -1458,9 +1643,9 @@ TH_INLINE auto later(R& rcvr) noexcept {
 }
 
 template <class Op>
-TH_INLINE auto start_later(Op& op) noexcept {
-#if TH_MODE == TH_EAGER
-    return op.start();
+TH_INLINE auto start_later(Op& op TH_AND_DRIVER) noexcept {
+#if TH_MODE == TH_EAGER || TH_MODE == TH_SLOT
+    return op.start(TH_PASS);
 #elif TH_MODE == TH_ERASED
     return erased_handle(operation_handle<Op>(&op));
 #else // TYPED, VARIANT, DEFER
@@ -1470,8 +1655,18 @@ TH_INLINE auto start_later(Op& op) noexcept {
 
 // Starting in tail position is a plain call: start's result is the caller's.
 template <class Op>
-TH_INLINE auto start(Op& op) noexcept {
-    return op.start();
+TH_INLINE auto start(Op& op TH_AND_DRIVER) noexcept {
+    return op.start(TH_PASS);
+}
+
+// Start op from outside the protocol, and drive what follows.
+template <class Op>
+TH_INLINE void run_start(Op& op) noexcept {
+#if TH_MODE == TH_SLOT
+    th::run(operation_handle<Op>(&op)); // a start needs its driver
+#else
+    th::run(th::start(op));
+#endif
 }
 
 // The type is the sender's connect's, named rather than deduced, so that
