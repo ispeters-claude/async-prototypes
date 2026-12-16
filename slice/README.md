@@ -85,6 +85,9 @@ another lap can be asked for, and the driver starts again with none. So a typed
 loop never goes to the driver, and passing on less than one was given doesn't
 compile, short of `erased()`, which an erased boundary uses.
 
+`misuse.cpp` has small algorithms with one mistake each, written for both
+protocols, and `misuse.sh` reports the first thing that catches each one.
+
 Two switches give the versions compared, two of each protocol.
 `TH_SLOT_PLAIN=1` passes the deferrer with no loops in its type, so starts and
 completions aren't templates and a loop always restarts through the driver.

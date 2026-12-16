@@ -377,6 +377,27 @@ foreach(plain 0 1)
     add_test(NAME slice.checks_slot.${plain} COMMAND ${target})
 endforeach()
 
+# The misuse table's algorithms (misuse.sh), written without a mistake.
+foreach(mode 4 5)
+    set(target async_prototypes.slice.misuse.${mode})
+    add_executable(${target})
+    target_sources(${target} PRIVATE misuse.cpp)
+    slice_mode_definitions(${target} ${mode})
+    target_compile_definitions(${target} PRIVATE TH_CHECK_NODES)
+    target_link_libraries(${target} PRIVATE async_prototypes.stdexec.5afe072)
+    foreach(part loop gate)
+        set(args 20000)
+        if(part STREQUAL gate)
+            list(APPEND args gate)
+        endif()
+        add_test(NAME slice.misuse.${mode}.${part} COMMAND ${target} ${args})
+        set_tests_properties(
+            slice.misuse.${mode}.${part}
+            PROPERTIES PASS_REGULAR_EXPRESSION "^ok"
+        )
+    endforeach()
+endforeach()
+
 # The reader-writer gate (stage 6): bursts of readers, cascades of writers and
 # readers, and rt5 across threads (also run under ThreadSanitizer by hand). The
 # nested baselines stop at 1000.
