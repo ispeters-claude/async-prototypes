@@ -56,7 +56,7 @@ struct slow5_op : work_item {
     }
     static erased_result execute(TH_ERASED_PARAMS(p)) noexcept {
 #if TH_MODE == TH_SLOT
-        return static_cast<slow5_op*>(p)->answer(driver_ref<>(th_deferrer_));
+        TH_FINISH_STEP(static_cast<slow5_op*>(p)->answer(TH_BOTTOM));
 #else
         TH_FINISH(static_cast<slow5_op*>(p)->answer());
 #endif

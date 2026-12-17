@@ -175,7 +175,7 @@ struct basic_schedule_sender {
         static erased_result execute(TH_ERASED_PARAMS(p)) noexcept {
             auto& self = *static_cast<op*>(p);
 #if TH_MODE == TH_SLOT
-            return self.complete(driver_ref<>(th_deferrer_));
+            TH_FINISH_STEP(self.complete(TH_BOTTOM));
 #else
             TH_FINISH(self.complete());
 #endif
@@ -702,7 +702,7 @@ struct task_scheduler::sender {
         static erased_result execute(TH_ERASED_PARAMS(p)) noexcept {
             auto& self = *static_cast<op*>(p);
 #if TH_MODE == TH_SLOT
-            return self.complete(driver_ref<>(th_deferrer_));
+            TH_FINISH_STEP(self.complete(TH_BOTTOM));
 #else
             TH_FINISH(self.complete());
 #endif

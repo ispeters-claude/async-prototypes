@@ -12,6 +12,8 @@ async_prototypes_stdexec(5afe072)
 function(slice_mode_definitions target mode)
     if(mode STREQUAL "4t")
         target_compile_definitions(${target} PRIVATE TH_MODE=4 TH_TAIL=1)
+    elseif(mode STREQUAL "5t")
+        target_compile_definitions(${target} PRIVATE TH_MODE=5 TH_TAIL=1)
     else()
         target_compile_definitions(${target} PRIVATE TH_MODE=${mode})
     endif()
@@ -303,8 +305,8 @@ foreach(mode 0 3 4 4t)
     )
 endforeach()
 
-# SLOT: the same checks, as far as it's written (no when_all or when_any), and
-# its scenarios.
+# SLOT: the same checks, and its scenarios. (Its reader-writer, leftover and
+# stop checks are with the other modes', below.)
 foreach(name checks_defer bench_defer)
     set(target async_prototypes.slice.${name}.5)
     add_executable(${target})
@@ -333,6 +335,11 @@ foreach(
     parse50
     gate_alone
     gate_handoff
+    rw_to_readers4
+    stop_tree
+    any_stop
+    all3_typed
+    all3_erased
 )
     add_test(
         NAME slice.bench_defer.5.${scenario}
@@ -401,7 +408,7 @@ endforeach()
 # The reader-writer gate (stage 6): bursts of readers, cascades of writers and
 # readers, and rt5 across threads (also run under ThreadSanitizer by hand). The
 # nested baselines stop at 1000.
-foreach(mode 0 3 4 4t)
+foreach(mode 0 3 4 4t 5 5t)
     set(target async_prototypes.slice.checks_rw.${mode})
     add_executable(${target})
     target_sources(${target} PRIVATE checks_rw.cpp)
@@ -424,7 +431,7 @@ endforeach()
 # when_all's launch, and inside a reader-writer gate's launch of readers.
 # Before the fix, the first was a use after free under ASan and the second
 # looped for ever (the program's alarm fails it).
-foreach(mode 0 3 4 4t)
+foreach(mode 0 3 4 4t 5 5t)
     set(target async_prototypes.slice.checks_leftover.${mode})
     add_executable(${target})
     target_sources(${target} PRIVATE checks_leftover.cpp)
@@ -565,7 +572,7 @@ endforeach()
 
 # The stop-callback leaf: stopped before and after start, racing its start
 # from another thread, and inside when_any in a loop, with stack depth.
-foreach(mode 0 3 4 4t)
+foreach(mode 0 3 4 4t 5 5t)
     set(target async_prototypes.slice.checks_stop.${mode})
     add_executable(${target})
     target_sources(${target} PRIVATE checks_stop.cpp)

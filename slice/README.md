@@ -66,15 +66,26 @@ the deferral list's high-water mark and the steps drivers run (`checks_release` 
 ### SLOT: leaving the successor with the driver (branch `slice-push`, 2026-12-15)
 
 A sixth mode, `TH_MODE=5`, to compare with DEFER's returned handles. Every
-`start` and completion takes the `deferrer&` and returns `void`. A step calls a
-successor whose type it knows, as C++26 does, and leaves any other in the
-deferrer's one `next` entry, which the driver empties before it looks at its
-list. `TH_DRIVER`, `TH_PASS` and their `TH_AND_` forms are the extra parameter
+`start` and completion takes the `deferrer&`. A step calls a successor whose type
+it knows, as C++26 does, and leaves any other in the deferrer's one `next`
+entry, which the driver empties before it looks at its list. What a step
+returns is an empty `[[nodiscard]]` token (`passed_on`, or `no_operation` where
+`next` can't have been written), so that a step that forgets its successor, or
+names two, draws a warning. `TH_DRIVER`, `TH_PASS` and their `TH_AND_` forms are the extra parameter
 and argument, empty in the other modes.
 
-Built so far: `just`, `then`, `let_value` and its siblings, `repeat_until`, the
-erased boundary, `serial_gate`, and `function` in its default design. `when_all`,
-`when_any`, the reader-writer gate and schedulers aren't.
+Built: every algorithm here, both gates, the schedulers, the stop source and
+`function` in its default design. Coroutines, the C binding, constant
+evaluation and `function`'s other designs aren't.
+
+A launcher (`when_all`, `when_any`, a release to several readers) has to take what
+each child but the last leaves in `next`, and defer it in that child's node,
+before it starts another. The debug check for writing `next` while it's full
+catches one that doesn't.
+
+`TH_TAIL=1` works as for DEFER: an erased function takes `next` and jumps to it.
+`TH_PUSH=1` measures the alternative to `next`, the front of the driver's list,
+with a node in each boundary's record.
 
 A loop has to know whether its child completed inside its start: if it did,
 starting another there would grow the stack. DEFER reads that off the type that

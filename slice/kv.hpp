@@ -462,7 +462,7 @@ struct mem_body {
         }
         static erased_result execute(TH_ERASED_PARAMS(p)) noexcept {
 #if TH_MODE == TH_SLOT
-            return static_cast<op*>(p)->now(driver_ref<>(th_deferrer_));
+            TH_FINISH_STEP(static_cast<op*>(p)->now(TH_BOTTOM));
 #else
             TH_FINISH(static_cast<op*>(p)->now());
 #endif

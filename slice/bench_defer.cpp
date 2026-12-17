@@ -118,6 +118,9 @@ struct mixed_leaf {
     struct op {
         R              rcvr;
         int*           count;
+#if TH_PUSH
+        deferral node{};
+#endif
         TH_INLINE auto start(TH_DRIVER) & noexcept {
             return either(
                 (++*count & 1) != 0,
@@ -125,7 +128,11 @@ struct mixed_leaf {
                 [&] {
                     erased_handle h = rcvr.template complete<set_value_t()>();
 #if TH_MODE == TH_SLOT
+    #if TH_PUSH
+                    return th_deferrer_.set_next(h, node);
+    #else
                     return th_deferrer_.set_next(h);
+    #endif
 #else
                     return h;
 #endif
@@ -149,6 +156,9 @@ struct pattern_leaf {
     struct op {
         R                     rcvr;
         const unsigned char** at;
+#if TH_PUSH
+        deferral node{};
+#endif
         TH_INLINE auto        start(TH_DRIVER) & noexcept {
             return either(
                 *(*at)++ != 0,
@@ -156,7 +166,11 @@ struct pattern_leaf {
                 [&] TH_BRANCH {
                     erased_handle h = rcvr.template complete<set_value_t()>();
 #if TH_MODE == TH_SLOT
+    #if TH_PUSH
+                    return th_deferrer_.set_next(h, node);
+    #else
                     return th_deferrer_.set_next(h);
+    #endif
 #else
                     return h;
 #endif

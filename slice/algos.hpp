@@ -1555,6 +1555,9 @@ struct table_base {
 };
 struct record {
     const table_base* table;
+#if TH_PUSH
+    deferral node{}; // the completion's, in the driver's list
+#endif
 };
 template <std::size_t N>
 struct boundary_table : table_base {
@@ -1592,6 +1595,9 @@ struct erased_receiver {
     static constexpr std::size_t n = size_of<list>;
 
     TH_INLINE erased_env get_env() const noexcept { return {k}; }
+#if TH_PUSH
+    TH_INLINE deferral& node() const noexcept { return k->node; }
+#endif
 
     template <class Sig>
     constexpr void* destination() noexcept {
@@ -1619,7 +1625,11 @@ struct boundary_base : record {
     }
     template <class Sig>
     static constexpr erased_result resume(TH_ERASED_PARAMS(k)) noexcept {
+#if TH_MODE == TH_SLOT
+        TH_FINISH_STEP(later<Sig>(self_of(k)->rcvr, TH_BOTTOM));
+#else
         TH_FINISH(self_of(k)->rcvr.template complete<Sig>());
+#endif
     }
     template <class Sig>
     constexpr static void* dest(void* k) noexcept {

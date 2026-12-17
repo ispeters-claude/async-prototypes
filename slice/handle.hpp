@@ -159,6 +159,12 @@
 #ifndef TH_SLOT_PLAIN
     #define TH_SLOT_PLAIN 0
 #endif
+// TH_PUSH (with SLOT): PUSH, the other way to leave a successor with the driver.
+// There is no `next`: a completion through an erased receiver goes to the front
+// of the list, in a node in the record it completes. A measurement only.
+#ifndef TH_PUSH
+    #define TH_PUSH 0
+#endif
 #if TH_MODE == TH_SLOT
     #if TH_SLOT_PLAIN
         #define TH_DRIVER_TYPE ::th::driver_ref<>
@@ -236,12 +242,12 @@ inline void reset() noexcept { queued = high_water = steps = 0; }
     #define TH_CHECKS_NODES(T)
 #endif
 
-// DEFER with guaranteed tail calls between erased handles (TH_TAIL=1): an
-// erased handle's function jumps to the next erased handle instead of
-// returning it to the trampoline. Trusted where the red team found it
+// DEFER or SLOT with guaranteed tail calls between erased handles (TH_TAIL=1):
+// an erased handle's function jumps to the next erased handle instead of
+// returning it to the trampoline, or leaving it in `next`. Trusted where the red team found it
 // working: x86-64, i386 and AArch64. The stack is bounded either way; the
 // tail call only saves the trip back to the loop.
-#if TH_MODE == TH_DEFER && defined(TH_TAIL) && TH_TAIL
+#if TH_HAS_DEFERRER && defined(TH_TAIL) && TH_TAIL
     // (A CUDA device compile sees the host's macros too: not there.)
     #if (defined(__x86_64__) || defined(__i386__) || defined(__aarch64__)) && \
         !defined(__NVPTX__) && !defined(__CUDA_ARCH__)
@@ -354,8 +360,27 @@ using erased_handle = operation_handle<>;
 // it runs the handle and returns the token.
 #if TH_MODE == TH_SLOT
     #define TH_ERASED_PARAMS(data) void *data, ::th::deferrer &th_deferrer_
-    #define TH_FINISH(...) \
-        return ::th::settle((__VA_ARGS__), ::th::driver_ref<>(th_deferrer_))
+// TH_FINISH_STEP is the same, for a step that takes a driver_ref: where the
+// argument says TH_BOTTOM, it gets one that names no loops.
+    #define TH_FINISH(...) TH_FINISH_STEP(::th::settle((__VA_ARGS__), TH_BOTTOM))
+    #define TH_BOTTOM ::th::driver_ref<>(th_deferrer_)
+    #ifdef TH_MUSTTAIL
+        #define TH_FINISH_STEP(...)                                                    \
+            do {                                                                       \
+                if constexpr (::th::is_none<decltype(__VA_ARGS__)>) {                  \
+                    return __VA_ARGS__; /* never writes `next` */                      \
+                } else {                                                               \
+                    (void)(__VA_ARGS__);                                               \
+                    ::th::erased_handle e = th_deferrer_.take_next();                  \
+                    if (!e) {                                                          \
+                        return ::th::no_operation{};                                   \
+                    }                                                                  \
+                    TH_MUSTTAIL return e.fn()(e.data(), th_deferrer_);                 \
+                }                                                                      \
+            } while (false)
+    #else
+        #define TH_FINISH_STEP(...) return (__VA_ARGS__)
+    #endif
 using erased_result = passed_on;
 #else
 using erased_result = erased_handle;
@@ -383,7 +408,11 @@ using erased_result = erased_handle;
     #define TH_CONTINUE(e) return (e)
 #endif
 
+#if TH_MODE == TH_SLOT // a token there: dropping one may mean completing twice
+struct [[nodiscard]] no_operation {
+#else
 struct no_operation {
+#endif
     constexpr operator erased_handle() const noexcept { return {}; }
 };
 
@@ -569,6 +598,14 @@ class deferrer {
     // What runs as soon as this step returns, before anything in the list.
     // A chain has one immediate successor, so there is one entry, and a step
     // that finds it full has named a second (checked with TH_CHECK_NODES).
+    #if TH_PUSH
+    TH_INLINE passed_on set_next(erased_handle h, deferral& n) noexcept {
+        n.then = h;
+        push_front(n);
+        return passed_on();
+    }
+    TH_INLINE erased_handle take_next() noexcept { return {}; }
+    #else
     TH_INLINE passed_on set_next(erased_handle h) noexcept {
         #ifdef TH_CHECK_NODES
         if !consteval {
@@ -593,6 +630,7 @@ class deferrer {
         next_fn_ = nullptr;
         return e;
     }
+    #endif
     #endif
 
     // The execution resource the driver runs: an opaque token, or null for
@@ -630,14 +668,14 @@ class deferrer {
         return false;
     #else
         bool idle = list_.empty();
-        #if TH_MODE == TH_SLOT
+        #if TH_MODE == TH_SLOT && !TH_PUSH
         idle = idle && next_fn_ == nullptr;
         #endif
         return __builtin_constant_p(idle) && idle;
     #endif
     }
 
-    #if TH_MODE == TH_SLOT
+    #if TH_MODE == TH_SLOT && !TH_PUSH
     erased_handle::fn_t next_fn_ = nullptr;
     void*               next_data_; // only if next_fn_ isn't null
     #endif
@@ -683,8 +721,9 @@ class driver_ref {
   public:
     TH_INLINE void push_back(deferral& n) const noexcept { d_->push_back(n); }
     TH_INLINE void push_front(deferral& n) const noexcept { d_->push_front(n); }
-    TH_INLINE passed_on set_next(erased_handle h) const noexcept {
-        return d_->set_next(h);
+    template <class... Node>
+    TH_INLINE passed_on set_next(erased_handle h, Node&... n) const noexcept {
+        return d_->set_next(h, n...);
     }
 
     template <class Loop>
@@ -745,8 +784,9 @@ class driver_ref<> {
 
     TH_INLINE void push_back(deferral& n) const noexcept { d_->push_back(n); }
     TH_INLINE void push_front(deferral& n) const noexcept { d_->push_front(n); }
-    TH_INLINE passed_on set_next(erased_handle h) const noexcept {
-        return d_->set_next(h);
+    template <class... Node>
+    TH_INLINE passed_on set_next(erased_handle h, Node&... n) const noexcept {
+        return d_->set_next(h, n...);
     }
 
     template <class Loop>
@@ -1106,7 +1146,7 @@ class [[nodiscard]] deferring_handle {
 template <placement P, class H, class D>
 TH_INLINE void launch_child(D d, deferral& node, H start) noexcept {
     if constexpr (is_none<decltype(start(d))>) {
-        start(d); // never writes `next`
+        (void)start(d); // never writes `next`
     } else {
         (void)start(d);
         if (erased_handle e = d.erased().take_next()) {
@@ -1229,6 +1269,17 @@ class operation_handle<R, Op> {
     // Makes the handle for Sig; runs nothing.
     template <class Sig>
     TH_INLINE operation_handle<R, Sig> complete() const noexcept {
+#if defined(TH_CHECK_NODES) && TH_MODE == TH_SLOT
+        // In SLOT whoever asks for a completion runs it, so twice is a mistake.
+        // (An inlined receiver is made afresh each time, and can't tell.)
+        if !consteval {
+            if (completed_) {
+                std::fprintf(stderr, "TH_CHECK_NODES: a receiver completed twice\n");
+                std::abort();
+            }
+            completed_ = true;
+        }
+#endif
         return operation_handle<R, Sig>(static_cast<void*>(op_));
     }
 
@@ -1306,6 +1357,9 @@ class operation_handle<R, Op> {
     }
 
     Op* op_;
+#if defined(TH_CHECK_NODES) && TH_MODE == TH_SLOT
+    mutable bool completed_ = false;
+#endif
 };
 
 // Complete a receiver of type R with Tag(Args...). The pointer is to R's
@@ -1911,7 +1965,12 @@ template <class Sig, class R>
 TH_INLINE auto later(R& rcvr TH_AND_DRIVER) noexcept {
     auto h = rcvr.template complete<Sig>();
 #if TH_MODE == TH_SLOT
-    return settle(h, th_deferrer_);
+    #if TH_PUSH
+    if constexpr (is_erased<decltype(h)>) {
+        return th_deferrer_.set_next(h, rcvr.node());
+    } else
+    #endif
+        return settle(h, th_deferrer_);
 #elif TH_MODE == TH_EAGER
     if constexpr (is_erased<decltype(h)>) {
         return h;

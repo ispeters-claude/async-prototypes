@@ -107,6 +107,9 @@ struct fn_record {
     explicit fn_record(const fn_table_base* t) noexcept : table(t) {}
 
     const fn_table_base* table;
+#if TH_PUSH
+    deferral node{}; // the completion's, in the driver's list
+#endif
 #if SLICE_DEST == SLICE_DEST_RECORD
     void* dests[N];
 #endif
@@ -179,6 +182,9 @@ struct fn_receiver {
     strand* sp;
 
     TH_INLINE fn_env get_env() const noexcept { return {&k->table, sp}; }
+#if TH_PUSH
+    TH_INLINE deferral& node() const noexcept { return k->node; }
+#endif
 
     template <class Sig>
     TH_INLINE void* destination() noexcept {
@@ -719,7 +725,11 @@ struct fn_op : fn_record<Fn::n> {
         SLICE_NOTE_STACK(out);
         fn_op* self = self_of(k);
         self->sp()->pop_to(self->mark); // release at completion
+#if TH_MODE == TH_SLOT
+        TH_FINISH_STEP(later<Sig>(self->rcvr, TH_BOTTOM));
+#else
         TH_FINISH(self->rcvr.template complete<Sig>());
+#endif
     }
     template <class Sig>
     static constexpr void* dest(void* k) noexcept {
