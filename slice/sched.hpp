@@ -100,7 +100,7 @@ class task_queue {
     // Run the tasks queued now, and any they queue, without waiting for more
     // (a run_loop's owner draining it in place).
     void poll(const void* context = nullptr) noexcept {
-#if TH_MODE == TH_DEFER
+#if TH_HAS_DEFERRER
         trampoline driver(context);
         while (work_item* t = try_pop()) {
             erased_handle work = t->work;
@@ -124,7 +124,7 @@ class task_queue {
 #ifdef SLICE_RESOURCE_PROBE
         resource_scope scope(context);
 #endif
-#if TH_MODE == TH_DEFER
+#if TH_HAS_DEFERRER
         trampoline driver(context);
         while (work_item* t = pop()) {
             erased_handle work = t->work;
@@ -147,7 +147,6 @@ class task_queue {
     bool                    finishing_ = false;
 };
 
-#if TH_MODE != TH_SLOT // SLOT has only the queue so far
 // ---- schedule() -----------------------------------------------------------
 // Onto any queue with push(task*).
 template <class Queue>
@@ -173,21 +172,26 @@ struct basic_schedule_sender {
 
         // Run from the queue: complete, then settle what the completion hands
         // back, so that a typed chain runs inline here.
-        static erased_handle execute(TH_ERASED_PARAMS(p)) noexcept {
+        static erased_result execute(TH_ERASED_PARAMS(p)) noexcept {
             auto& self = *static_cast<op*>(p);
+#if TH_MODE == TH_SLOT
+            return self.complete(driver_ref<>(th_deferrer_));
+#else
+            TH_FINISH(self.complete());
+#endif
+        }
+        TH_INLINE auto complete(TH_DRIVER) noexcept {
             if constexpr (unstoppable<stop_token_of_t<R>>) {
-                erased_handle e = TH_SETTLE(th::set_value(self.rcvr));
-                TH_CONTINUE(e);
+                return th::set_value(rcvr TH_AND_PASS);
             } else {
-                erased_handle e = TH_SETTLE(either(
-                    get_stop_token(th::get_env(self.rcvr)).stop_requested(),
-                    [&] { return th::set_stopped(self.rcvr); },
-                    [&] { return th::set_value(self.rcvr); }));
-                TH_CONTINUE(e);
+                return either(
+                    get_stop_token(th::get_env(rcvr)).stop_requested(),
+                    [&] TH_BRANCH { return th::set_stopped(rcvr TH_AND_PASS); },
+                    [&] TH_BRANCH { return th::set_value(rcvr TH_AND_PASS); });
             }
         }
 
-        TH_INLINE no_operation start() & noexcept {
+        TH_INLINE no_operation start(TH_DRIVER) & noexcept {
             this->work = erased_handle(&execute, static_cast<void*>(this));
             queue->push(this);
             return {};
@@ -307,31 +311,31 @@ class serial_executor {
         return t;
     }
 
-    static erased_handle drain(TH_ERASED_PARAMS(p)) noexcept {
+    static erased_result drain(TH_ERASED_PARAMS(p)) noexcept {
         auto& self = *static_cast<serial_executor*>(p);
         {
     #ifdef SLICE_RESOURCE_PROBE
             resource_scope scope(&self);
     #endif
-    #if TH_MODE == TH_DEFER
+#if TH_HAS_DEFERRER
             trampoline driver(&self);
-    #endif
+#endif
             for (int i = 0; i < self.batch_; ++i) {
                 work_item* t = self.pop();
                 if (t == nullptr) {
-                    return {}; // inactive: the next push starts a drain
+                    return no_operation{}; // inactive: the next push starts a drain
                 }
                 erased_handle work = t->work;
-    #if TH_MODE == TH_DEFER
+#if TH_HAS_DEFERRER
                 driver.run(work); // the task and everything it deferred
-    #else
+#else
                 th::run(work);
     #endif
             }
         }
         // Still active: give the thread back and carry on later.
         self.under_.queue->push(&self.drain_);
-        return {};
+        return no_operation{};
     }
 
     queue_scheduler under_;
@@ -411,20 +415,24 @@ struct continues_on_op {
 
         // Remember which completion arrived, then hop (affine: perhaps).
         template <class Sig>
-        TH_INLINE static auto resume(continues_on_op& self) noexcept {
+        TH_INLINE static auto resume(continues_on_op& self TH_AND_DRIVER) noexcept {
             self.which = int(index_in<Sig, child_list>);
     #if TH_MODE == TH_DEFER
             if constexpr (Affine) {
                 return deferring_handle<check_step>(&self.check_);
             } else
-    #endif
+#elif TH_MODE == TH_SLOT
+            if constexpr (Affine) {
+                return self.check(th_deferrer_);
+            } else
+#endif
             {
-    #ifdef SLICE_COUNT
+#ifdef SLICE_COUNT
                 if constexpr (Affine) {
                     g_affine_hops.fetch_add(1, std::memory_order_relaxed);
                 }
     #endif
-                return start_later(self.hop);
+                return start_later(self.hop TH_AND_PASS);
             }
         }
     };
@@ -458,12 +466,12 @@ struct continues_on_op {
         }
 
         template <class Sig>
-        TH_INLINE static auto resume(continues_on_op& self) noexcept {
+        TH_INLINE static auto resume(continues_on_op& self TH_AND_DRIVER) noexcept {
             if constexpr (std::same_as<Sig, set_value_t()>) {
-                return self.deliver();
+                return self.deliver(TH_PASS);
             } else {
                 self.drop(); // the child's payload won't be delivered
-                return later<Sig>(self.rcvr);
+                return later<Sig>(self.rcvr TH_AND_PASS);
             }
         }
     };
@@ -500,7 +508,27 @@ struct continues_on_op {
     const void* token = nullptr;
     start_step  start_{this};
     check_step  check_{this};
+#elif TH_MODE == TH_SLOT
+    // Every step has the driver, so affine's check is an ordinary step.
+    TH_INLINE auto check(auto d) noexcept {
+        const void* here = d.context();
+        return either(
+            token != nullptr && token == here,
+            [&] TH_BRANCH {
+    #ifdef SLICE_COUNT
+                g_affine_fast.fetch_add(1, std::memory_order_relaxed);
     #endif
+                return deliver(d);
+            },
+            [&] TH_BRANCH {
+    #ifdef SLICE_COUNT
+                g_affine_hops.fetch_add(1, std::memory_order_relaxed);
+    #endif
+                return start_later(hop, d);
+            });
+    }
+    const void* token = nullptr;
+#endif
 
     [[no_unique_address]] receiver_member_t<R, continues_on_op> rcvr;
     int                                    which = -1;
@@ -512,35 +540,41 @@ struct continues_on_op {
         : rcvr(std::move(r)),
           child(th::connect(std::move(c), child_rcvr(this))),
           hop(th::connect(th::schedule(sch), hop_rcvr(this))) {
-    #if TH_MODE == TH_DEFER
+#if TH_HAS_DEFERRER
         if constexpr (Affine && sch_token) {
             token = sch.context();
         }
-    #endif
+#endif
     }
     continues_on_op(continues_on_op&&) = delete;
 
-    TH_INLINE auto start() & noexcept {
+    TH_INLINE auto start(TH_DRIVER) & noexcept {
     #if TH_MODE == TH_DEFER
         if constexpr (Affine && !sch_token) {
             return deferring_handle<start_step>(&start_);
         } else
-    #endif
+#elif TH_MODE == TH_SLOT
+        if constexpr (Affine && !sch_token) {
+            token = th_deferrer_.context();
+        }
+#endif
         {
-            return th::start(child);
+            return th::start(child TH_AND_PASS);
         }
     }
 
-    TH_INLINE auto deliver() noexcept {
-        return by_index<n>(which, [this]<std::size_t I>() {
+    TH_INLINE auto deliver(TH_DRIVER) noexcept {
+        return by_index<n>(which, [this TH_AND_CAPTURE]<std::size_t I>() TH_BRANCH_ATTR {
             using Sig = nth_t<I, child_list>;
             if constexpr (!decays<Sig>) {
-                return later<Sig>(rcvr);
+                return later<Sig>(rcvr TH_AND_PASS);
             } else {
-                return apply_payload<Sig>(staged.template address<Sig>(), [this](auto&&... as) {
-                    return try_complete_with<decayed_t<Sig>>(
-                        rcvr, static_cast<decltype(as)&&>(as)...);
-                });
+                return apply_payload<Sig>(
+                    staged.template address<Sig>(),
+                    [this TH_AND_CAPTURE](auto&&... as) TH_BRANCH_ATTR {
+                        return try_complete_with<decayed_t<Sig>>(
+                            rcvr TH_AND_PASS, static_cast<decltype(as)&&>(as)...);
+                    });
             }
         });
     }
@@ -665,28 +699,31 @@ struct task_scheduler::sender {
         op(R r, push_fn p, void* q) noexcept : rcvr(std::move(r)), push(p), queue(q) {}
         op(op&&) = delete;
 
-        static erased_handle execute(TH_ERASED_PARAMS(p)) noexcept {
+        static erased_result execute(TH_ERASED_PARAMS(p)) noexcept {
             auto& self = *static_cast<op*>(p);
-            erased_handle e = TH_SETTLE(self.complete());
-            TH_CONTINUE(e);
+#if TH_MODE == TH_SLOT
+            return self.complete(driver_ref<>(th_deferrer_));
+#else
+            TH_FINISH(self.complete());
+#endif
         }
-        TH_INLINE auto complete() noexcept {
+        TH_INLINE auto complete(TH_DRIVER) noexcept {
             if constexpr (unstoppable<stop_token_of_t<R>>) {
-                return th::set_value(rcvr);
+                return th::set_value(rcvr TH_AND_PASS);
             } else {
                 return either(
                     get_stop_token(th::get_env(rcvr)).stop_requested(),
-                    [&] { return th::set_stopped(rcvr); },
-                    [&] { return th::set_value(rcvr); });
+                    [&] TH_BRANCH { return th::set_stopped(rcvr TH_AND_PASS); },
+                    [&] TH_BRANCH { return th::set_value(rcvr TH_AND_PASS); });
             }
         }
 
         // Inline (no queue): complete now. Otherwise queue, through the
         // erased push.
-        TH_INLINE auto start() & noexcept {
+        TH_INLINE auto start(TH_DRIVER) & noexcept {
             return either(
                 push == nullptr,
-                [this] { return complete(); },
+                [this TH_AND_CAPTURE] TH_BRANCH { return complete(TH_PASS); },
                 [this] {
                     this->work = erased_handle(&execute, static_cast<void*>(this));
                     push(queue, this);
@@ -772,8 +809,8 @@ struct starts_on_op {
         }
 
         template <class Sig>
-        TH_INLINE static auto resume(starts_on_op& self) noexcept {
-            return later<Sig>(self.rcvr);
+        TH_INLINE static auto resume(starts_on_op& self TH_AND_DRIVER) noexcept {
+            return later<Sig>(self.rcvr TH_AND_PASS);
         }
     };
 
@@ -801,11 +838,11 @@ struct starts_on_op {
         }
 
         template <class Sig>
-        TH_INLINE static auto resume(starts_on_op& self) noexcept {
+        TH_INLINE static auto resume(starts_on_op& self TH_AND_DRIVER) noexcept {
             if constexpr (std::same_as<Sig, set_value_t()>) {
-                return start_later(self.child);
+                return start_later(self.child TH_AND_PASS);
             } else {
-                return later<Sig>(self.rcvr);
+                return later<Sig>(self.rcvr TH_AND_PASS);
             }
         }
     };
@@ -822,7 +859,7 @@ struct starts_on_op {
           hop(th::connect(th::schedule(s), hop_rcvr(this))) {}
     starts_on_op(starts_on_op&&) = delete;
 
-    TH_INLINE auto start() & noexcept { return th::start(hop); }
+    TH_INLINE auto start(TH_DRIVER) & noexcept { return th::start(hop TH_AND_PASS); }
 };
 
 template <class Sch, class Child>
@@ -924,7 +961,7 @@ struct sync_wait_rcvr : operation_handle<sync_wait_rcvr<Sigs>, sync_wait_state<S
 
     // Record which completion arrived, then let the loop's run() return.
     template <class Sig>
-    TH_INLINE static no_operation resume(state_t& self) noexcept {
+    TH_INLINE static no_operation resume(state_t& self TH_AND_DRIVER) noexcept {
         self.which = int(index_in<Sig, typename state_t::list>);
         self.loop.finish();
         return {};
@@ -949,7 +986,7 @@ auto sync_wait(S&& s) {
 
     sync_wait_state<Sigs> st;
     auto                  op = th::connect(std::forward<S>(s), sync_wait_rcvr<Sigs>(&st));
-    th::run(th::start(op));
+    th::run_start(op);
     st.loop.run();
 
     if (st.which == int(index_in<value_sig, list>)) {
@@ -974,7 +1011,5 @@ auto sync_wait(S&& s) {
     });
     return result(); // stopped
 }
-
-#endif
 
 } // namespace th

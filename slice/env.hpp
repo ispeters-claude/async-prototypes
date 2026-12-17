@@ -5,7 +5,8 @@
 // stop_possible() is a constant false, so code that asks can be compiled
 // away for receivers that can't be stopped.
 //
-// Stop tokens, sources and callbacks are stdexec's, except under DEFER,
+// Stop tokens, sources and callbacks are stdexec's, except under DEFER
+// and SLOT,
 // where the inplace ones are stop_source.hpp's: their callbacks may return
 // handles, which a stop request defers.
 #pragma once
@@ -69,7 +70,7 @@ struct env { // the join of two environments, the first winning
 template <class E1, class E2>
 env(E1, E2) -> env<E1, E2>;
 
-#if TH_MODE != TH_DEFER
+#if !TH_HAS_DEFERRER
 using stdexec::inplace_stop_source;
 using stdexec::inplace_stop_token;
 template <class F>

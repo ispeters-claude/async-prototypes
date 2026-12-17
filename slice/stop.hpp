@@ -33,14 +33,18 @@ struct stop_leaf {
         static_assert(!unstoppable<token_t>, "a stop_leaf with no way to stop never completes");
 
         static constexpr bool returns_handle =
-#if TH_MODE == TH_DEFER
+#if TH_HAS_DEFERRER
             same_as<token_t, inplace_stop_token>;
 #else
             false;
 #endif
         // Named, not deduced: the callback's type asks for it while op is
         // still being defined.
+#if TH_MODE == TH_SLOT
+        using stopped_t = erased_handle; // tokens can't be run later, and handles can
+#else
         using stopped_t = common_handle_t<later_t<set_stopped_t(), R>, no_operation>;
+#endif
         struct on_stop {
             op*                                                  self;
             std::conditional_t<returns_handle, stopped_t, void> operator()() noexcept {
@@ -65,15 +69,15 @@ struct stop_leaf {
         op(R r) noexcept : rcvr(std::move(r)) {}
         op(op&&) = delete;
 
-        TH_INLINE auto start() & noexcept {
+        TH_INLINE auto start(TH_DRIVER) & noexcept {
             token_t token = get_stop_token(th::get_env(rcvr));
             return either(
                 token.stop_requested(),
-                [this] {
+                [this TH_AND_CAPTURE] TH_BRANCH {
                     state.store(done, std::memory_order_relaxed);
-                    return later<set_stopped_t()>(rcvr);
+                    return later<set_stopped_t()>(rcvr TH_AND_PASS);
                 },
-                [this, token] {
+                [this, token TH_AND_CAPTURE] TH_BRANCH {
                     callback.emplace_from([&] { return callback_t(token, on_stop{this}); });
                     int  expected = starting;
                     bool registered =
@@ -81,9 +85,10 @@ struct stop_leaf {
                     return either(
                         registered,
                         [] { return no_operation{}; },
-                        [this] { // the callback ran during registration
+                        [this TH_AND_CAPTURE] TH_BRANCH { // the callback ran during
+                                                          // registration
                             callback.reset();
-                            return later<set_stopped_t()>(rcvr);
+                            return later<set_stopped_t()>(rcvr TH_AND_PASS);
                         });
                 });
         }
@@ -92,10 +97,15 @@ struct stop_leaf {
         // registering the callback, completes us instead.
         TH_INLINE stopped_t stopped() noexcept {
             bool ours = state.exchange(done, std::memory_order_acq_rel) == waiting;
+#if TH_MODE == TH_SLOT
+            return ours ? erased_handle(rcvr.template complete<set_stopped_t()>())
+                        : erased_handle();
+#else
             return either(
                 ours,
                 [this] { return later<set_stopped_t()>(rcvr); },
                 [] { return no_operation{}; });
+#endif
         }
     };
 

@@ -359,17 +359,19 @@ struct locked_op {
     TH_INLINE auto release(TH_DRIVER) noexcept {
 #if TH_MODE == TH_SLOT
         serial_gate::waiter* w = gate->release();
-        if (w == nullptr) {
-            later<Sig>(rcvr, th_deferrer_);
-            return;
-        }
-        waiting.then = erased_handle(rcvr.template complete<Sig>());
+        return either(
+            w == nullptr,
+            [&] TH_BRANCH { return later<Sig>(rcvr, th_deferrer_); },
+            [&] TH_BRANCH {
+                waiting.then = erased_handle(rcvr.template complete<Sig>());
     #ifdef TH_GATE_W_BACK
-        th_deferrer_.push_back(*w);
+                th_deferrer_.push_back(*w);
     #else
-        th_deferrer_.push_front(*w);
+                th_deferrer_.push_front(*w);
     #endif
-        th_deferrer_.push_back(waiting);
+                th_deferrer_.push_back(waiting);
+                return no_operation{};
+            });
 #elif TH_GATE_RELEASE == 4
         serial_gate::waiter* w = gate->release_competitive();
         return either(

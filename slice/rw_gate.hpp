@@ -46,7 +46,7 @@ class rw_gate {
     // next: the queue's link; then: the admission, starting the protected
     // child. In DEFER a waiter is a deferral, so that once it's out of the
     // queue a release can defer it as it is (serial_gate's, for this gate).
-#if TH_MODE == TH_DEFER
+#if TH_HAS_DEFERRER
     struct waiter : deferral {
         bool writer = false;
     };
@@ -210,6 +210,22 @@ class par_list {
 };
 #endif
 
+#if TH_MODE == TH_SLOT
+// The launch of a run of readers, as DEFER's par_list: start each now, and
+// defer what it leaves in `next` at the back, in its own node.
+TH_INLINE void launch_readers(deferrer& d, rw_gate::waiter* w) noexcept {
+    do {
+        rw_gate::waiter* next = rw_gate::next_of(w); // before w can complete
+        (void)w->then(d); // erased: one call, which runs its typed chain
+        if (erased_handle e = d.take_next()) {
+            w->then = e; // out of the queue, and not yet released
+            d.push_back(*w);
+        }
+        w = next;
+    } while (w != nullptr);
+}
+#endif
+
 template <bool Shared, class Child, class R>
 struct rw_locked_op {
     struct rcvr_t : operation_handle<rcvr_t, rw_locked_op> {
@@ -234,8 +250,8 @@ struct rw_locked_op {
         }
 
         template <class Sig>
-        TH_INLINE static auto resume(rw_locked_op& self) noexcept {
-            return self.template release<Sig>();
+        TH_INLINE static auto resume(rw_locked_op& self TH_AND_DRIVER) noexcept {
+            return self.template release<Sig>(TH_PASS);
         }
     };
 
@@ -258,6 +274,8 @@ struct rw_locked_op {
     };
     TH_INLINE rw_gate::waiter& w() noexcept { return waiting; }
 #else
+    // SLOT: our place in the queue, then the node of our admission or of what
+    // it left, then R's. They're never live at once.
     rw_gate::waiter waiting;
     TH_INLINE rw_gate::waiter& w() noexcept { return waiting; }
 #endif
@@ -268,7 +286,7 @@ struct rw_locked_op {
     rw_locked_op(rw_locked_op&&) = delete;
     TH_CHECKS_NODES(rw_locked_op)
 
-    TH_INLINE auto start() & noexcept {
+    TH_INLINE auto start(TH_DRIVER) & noexcept {
 #if TH_MODE == TH_DEFER
         std::construct_at(&waiting);
 #endif
@@ -276,14 +294,16 @@ struct rw_locked_op {
         w().writer = !Shared;
         return either(
             gate->acquire(w()),
-            [this] { return th::start(child); }, // ours now: start in tail position
-            [] { return no_operation{}; });      // queued: admitted later
+            [this TH_AND_CAPTURE] TH_BRANCH {
+                return th::start(child TH_AND_PASS);
+            },                              // ours now: start in tail position
+            [] { return no_operation{}; }); // queued: admitted later
     }
 
     // The protected child has completed with Sig, its payload already at our
     // parent's destination.
     template <class Sig>
-    TH_INLINE auto release() noexcept {
+    TH_INLINE auto release(TH_DRIVER) noexcept {
         rw_gate::handoff h = Shared ? gate->release_shared() : gate->release();
 #if TH_MODE == TH_DEFER
         auto r = [this] { return erased_handle(later<Sig>(rcvr)); };
@@ -302,6 +322,25 @@ struct rw_locked_op {
                 return yield(no_operation{}, r());
             }
         });
+#elif TH_MODE == TH_SLOT
+        return either(
+            h.next == rw_gate::next_t::free,
+            [&] TH_BRANCH { return later<Sig>(rcvr, th_deferrer_); },
+            [&] TH_BRANCH {
+                // R goes to the back whatever we do for the waiters: in the
+                // queue before the launch, so that what the readers leave goes
+                // behind it. W, if it's a writer, goes to the front.
+                deferrer& d  = th_deferrer_.erased();
+                waiting.then = erased_handle(rcvr.template complete<Sig>());
+                if (h.next == rw_gate::next_t::writer) {
+                    d.push_front(*h.first);
+                }
+                d.push_back(waiting);
+                if (h.next == rw_gate::next_t::readers) {
+                    launch_readers(d, h.first);
+                }
+                return no_operation{};
+            });
 #else
         if (h.next == rw_gate::next_t::writer) {
             th::run(h.first->then); // nested

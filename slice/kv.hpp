@@ -435,28 +435,34 @@ struct mem_body {
             const str* v = self->lookup(*key);
             if constexpr (!Fetch) {
                 using sig = set_value_t(value_t);
-                if (v) {
-                    ::new (destination_of<R, sig>(rcvr)) value_t(*v);
-                } else {
-                    ::new (destination_of<R, sig>(rcvr)) value_t();
-                }
-                return later<sig>(rcvr TH_AND_PASS);
+                return complete_after<sig>(rcvr TH_AND_PASS, [&] TH_LAMBDA_INLINE {
+                    if (v) {
+                        ::new (destination_of<R, sig>(rcvr)) value_t(*v);
+                    } else {
+                        ::new (destination_of<R, sig>(rcvr)) value_t();
+                    }
+                });
             } else {
                 return either(
                     v != nullptr,
                     [&] TH_BRANCH {
-                        ::new (destination_of<R, set_value_t(str)>(rcvr)) str(*v);
-                        return later<set_value_t(str)>(rcvr TH_AND_PASS);
+                        return complete_after<set_value_t(str)>(
+                            rcvr TH_AND_PASS, [&] TH_LAMBDA_INLINE {
+                                ::new (destination_of<R, set_value_t(str)>(rcvr)) str(*v);
+                            });
                     },
                     [&] TH_BRANCH {
-                        ::new (destination_of<R, set_error_t(not_found)>(rcvr)) not_found{};
-                        return later<set_error_t(not_found)>(rcvr TH_AND_PASS);
+                        return complete_after<set_error_t(not_found)>(
+                            rcvr TH_AND_PASS, [&] TH_LAMBDA_INLINE {
+                                ::new (destination_of<R, set_error_t(not_found)>(rcvr))
+                                    not_found{};
+                            });
                     });
             }
         }
         static erased_result execute(TH_ERASED_PARAMS(p)) noexcept {
 #if TH_MODE == TH_SLOT
-            static_cast<op*>(p)->now(driver_ref<>(th_deferrer_));
+            return static_cast<op*>(p)->now(driver_ref<>(th_deferrer_));
 #else
             TH_FINISH(static_cast<op*>(p)->now());
 #endif
@@ -595,13 +601,14 @@ struct cache_get_op {
     }
     template <int, class Sig>
     TH_INLINE auto on(TH_DRIVER) noexcept {
-        call.reset();
-        if constexpr (same_as<Sig, vsig>) {
-            if (*value) {
-                self->insert(*key, **value);
+        return complete_after<Sig>(rcvr TH_AND_PASS, [&] TH_LAMBDA_INLINE {
+            call.reset();
+            if constexpr (same_as<Sig, vsig>) {
+                if (*value) {
+                    self->insert(*key, **value);
+                }
             }
-        }
-        return later<Sig>(rcvr TH_AND_PASS);
+        });
     }
 };
 
@@ -635,8 +642,8 @@ struct pass_op {
     }
     template <int, class Sig>
     TH_INLINE auto on(TH_DRIVER) noexcept {
-        call.reset();
-        return later<Sig>(rcvr TH_AND_PASS);
+        return complete_after<Sig>(rcvr TH_AND_PASS,
+                                   [&] TH_LAMBDA_INLINE { call.reset(); });
     }
 };
 
@@ -731,18 +738,19 @@ struct tier_fetch_op {
     template <int W, class Sig>
     TH_INLINE auto on(TH_DRIVER) noexcept {
         if constexpr (W == 0) {
-            first.reset();
             if constexpr (same_as<Sig, set_error_t(not_found)>) {
+                first.reset();
                 std::destroy_at(&caught.value);
                 return second.start_later(
                     [&] { return self->secondary->fetch(std::move(*key)); },
                     a2(this) TH_AND_PASS);
             } else {
-                return later<Sig>(rcvr TH_AND_PASS);
+                return complete_after<Sig>(rcvr TH_AND_PASS,
+                                           [&] TH_LAMBDA_INLINE { first.reset(); });
             }
         } else {
-            second.reset();
-            return later<Sig>(rcvr TH_AND_PASS);
+            return complete_after<Sig>(rcvr TH_AND_PASS,
+                                       [&] TH_LAMBDA_INLINE { second.reset(); });
         }
     }
 };
@@ -790,8 +798,8 @@ struct tier_get_op {
     template <int W, class Sig>
     TH_INLINE auto on(TH_DRIVER) noexcept {
         if constexpr (W == 0 && !same_as<Sig, vsig>) {
-            first.reset();
-            return later<Sig>(rcvr TH_AND_PASS);
+            return complete_after<Sig>(rcvr TH_AND_PASS,
+                                       [&] TH_LAMBDA_INLINE { first.reset(); });
         } else if constexpr (W == 0) {
             first.reset();
             return either(
@@ -804,8 +812,8 @@ struct tier_get_op {
                         a2(this) TH_AND_PASS);
                 });
         } else {
-            second.reset();
-            return later<Sig>(rcvr TH_AND_PASS);
+            return complete_after<Sig>(rcvr TH_AND_PASS,
+                                       [&] TH_LAMBDA_INLINE { second.reset(); });
         }
     }
 };
@@ -863,13 +871,15 @@ struct get_or_op {
     }
     template <int, class Sig>
     TH_INLINE auto on(TH_DRIVER) noexcept {
-        call.reset();
         if constexpr (same_as<Sig, set_error_t(not_found)>) {
-            std::destroy_at(&caught.value);
-            ::new (destination_of<R, vsig>(rcvr)) str(std::move(*fallback));
-            return later<vsig>(rcvr TH_AND_PASS);
+            return complete_after<vsig>(rcvr TH_AND_PASS, [&] TH_LAMBDA_INLINE {
+                call.reset();
+                std::destroy_at(&caught.value);
+                ::new (destination_of<R, vsig>(rcvr)) str(std::move(*fallback));
+            });
         } else {
-            return later<Sig>(rcvr TH_AND_PASS);
+            return complete_after<Sig>(rcvr TH_AND_PASS,
+                                       [&] TH_LAMBDA_INLINE { call.reset(); });
         }
     }
 };
@@ -898,10 +908,12 @@ struct mem5_op {
     // exception_ptr error, as none of the slice's functions do.
     template <class Sig, class... Xs>
     TH_INLINE auto finish(TH_DRIVER_AND Xs&&... xs) noexcept {
-        if constexpr (has_payload<Sig>) {
-            construct_payload<Sig>(destination_of<R, Sig>(rcvr), std::forward<Xs>(xs)...);
-        }
-        return later<Sig>(rcvr TH_AND_PASS);
+        return complete_after<Sig>(rcvr TH_AND_PASS, [&] TH_LAMBDA_INLINE {
+            if constexpr (has_payload<Sig>) {
+                construct_payload<Sig>(destination_of<R, Sig>(rcvr),
+                                       std::forward<Xs>(xs)...);
+            }
+        });
     }
     // str fetch(str key) const {
     //   switch (classify(key)) {
@@ -972,12 +984,17 @@ struct pinned_fetch_op {
         return either(
             *key == str("k1"),
             [&] TH_BRANCH {
-                ::new (destination_of<R, set_value_t(pinned)>(rcvr)) pinned(42);
-                return later<set_value_t(pinned)>(rcvr TH_AND_PASS);
+                return complete_after<set_value_t(pinned)>(
+                    rcvr TH_AND_PASS, [&] TH_LAMBDA_INLINE {
+                        ::new (destination_of<R, set_value_t(pinned)>(rcvr)) pinned(42);
+                    });
             },
             [&] TH_BRANCH {
-                ::new (destination_of<R, set_error_t(not_found)>(rcvr)) not_found{};
-                return later<set_error_t(not_found)>(rcvr TH_AND_PASS);
+                return complete_after<set_error_t(not_found)>(
+                    rcvr TH_AND_PASS, [&] TH_LAMBDA_INLINE {
+                        ::new (destination_of<R, set_error_t(not_found)>(rcvr))
+                            not_found{};
+                    });
             });
     }
 };
@@ -1016,13 +1033,15 @@ struct pinned_get_or_op {
     }
     template <int, class Sig>
     TH_INLINE auto on(TH_DRIVER) noexcept {
-        call.reset();
         if constexpr (same_as<Sig, set_error_t(not_found)>) {
-            std::destroy_at(&caught.value);
-            ::new (destination_of<R, vsig>(rcvr)) pinned(7);
-            return later<vsig>(rcvr TH_AND_PASS);
+            return complete_after<vsig>(rcvr TH_AND_PASS, [&] TH_LAMBDA_INLINE {
+                call.reset();
+                std::destroy_at(&caught.value);
+                ::new (destination_of<R, vsig>(rcvr)) pinned(7);
+            });
         } else {
-            return later<Sig>(rcvr TH_AND_PASS);
+            return complete_after<Sig>(rcvr TH_AND_PASS,
+                                       [&] TH_LAMBDA_INLINE { call.reset(); });
         }
     }
 };

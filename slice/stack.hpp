@@ -196,11 +196,8 @@ class strand {
             return;
         }
         auto* m = static_cast<std::byte*>(mark);
-        while (m < cur_->base || m > cur_->base + cur_->size) [[unlikely]] {
-#ifdef SLICE_COUNT
-            g_frame_bytes -= std::size_t(top_ - cur_->base);
-#endif
-            pop_slab();
+        if (m < cur_->base || m > cur_->base + cur_->size) [[unlikely]] {
+            pop_slabs_to(m);
         }
 #ifdef SLICE_COUNT
         g_frame_bytes -= std::size_t(top_ - m);
@@ -226,6 +223,23 @@ class strand {
     template <class T>
     constexpr void* push_frame();
     constexpr void  pop_frame() noexcept;
+
+    // Pop the slabs above the one holding m. Out of line, because every
+    // completion through a `function` pops its frame and almost none leaves
+    // a slab; and where the compiler offers it, with a convention that has the
+    // caller save nothing for it.
+#if defined(__clang__) && (defined(__x86_64__) || defined(__aarch64__))
+    [[clang::preserve_most]]
+#endif
+    [[gnu::noinline, gnu::cold]] void
+    pop_slabs_to(std::byte* m) noexcept {
+        do {
+#ifdef SLICE_COUNT
+            g_frame_bytes -= std::size_t(top_ - cur_->base);
+#endif
+            pop_slab();
+        } while (m < cur_->base || m > cur_->base + cur_->size);
+    }
 
     struct slab {
         slab*       prev;
@@ -350,16 +364,6 @@ TH_INLINE strand* frame_allocator_of(const R& r) noexcept {
 
 // either(), for a branch that pushes: where a push can fail, the failure
 // passes through to the entry point that reports it.
-#if TH_MODE == TH_SLOT
-template <class F, class G>
-TH_INLINE void either_pushing(bool first, F f, G g) SLICE_PUSH_NOEXCEPT {
-    if (first) {
-        f();
-    } else {
-        g();
-    }
-}
-#else
 template <class F, class G>
 TH_INLINE auto either_pushing(bool first, F f, G g) SLICE_PUSH_NOEXCEPT
     -> common_handle_t<std::invoke_result_t<F>, std::invoke_result_t<G>> {
@@ -368,6 +372,5 @@ TH_INLINE auto either_pushing(bool first, F f, G g) SLICE_PUSH_NOEXCEPT
     }
     return g();
 }
-#endif
 
 } // namespace th

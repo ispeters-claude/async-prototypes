@@ -70,12 +70,12 @@ struct leaf {
     struct op {
         R   rcvr;
         int id;
-        TH_INLINE auto start() & noexcept {
+        TH_INLINE auto start(TH_DRIVER) & noexcept {
             touch();
             if (id != 0) {
                 g_trace.push_back(id);
             }
-            return later<set_value_t()>(rcvr);
+            return later<set_value_t()>(rcvr TH_AND_PASS);
         }
     };
     template <class R>
@@ -96,7 +96,7 @@ struct manual {
     struct op {
         R              rcvr;
         erased_handle* slot;
-        TH_INLINE no_operation start() & noexcept {
+        TH_INLINE no_operation start(TH_DRIVER) & noexcept {
             *slot = erased_handle(rcvr.template complete<set_value_t()>());
             return {};
         }
@@ -120,7 +120,7 @@ struct task {
         op.emplace_from([&] { return th::connect(std::move(s), root_rcvr<sigs>{&st}); });
     }
     task(task&&) = delete;
-    void start() noexcept { th::run(th::start(*op)); }
+    void start() noexcept { th::run_start(*op); }
     bool done() const noexcept { return st.which >= 0; }
 };
 
@@ -176,7 +176,7 @@ static bool check_burst(int n) {
         }
         std::printf("\n");
     }
-#if TH_MODE == TH_DEFER
+#if TH_HAS_DEFERRER
     ok = ok && all_first;
 #endif
     char line[128];
@@ -243,7 +243,7 @@ static bool check_cascade(int n) {
     for (auto& r : rs) {
         ok = ok && r->done();
     }
-#if TH_MODE == TH_DEFER
+#if TH_HAS_DEFERRER
     ok = ok && paired;
 #endif
     if (!ok && n <= 3) {
@@ -282,7 +282,7 @@ static bool check_sharing() {
     // a's release is the last reader's: to w, whose release admits c. In
     // DEFER a's parent and w's are deferred, in that order; nested, w and c
     // run inside a's release, before a's parent.
-#if TH_MODE == TH_DEFER
+#if TH_HAS_DEFERRER
     std::vector<int> want{2, -2, 3, 4, -4, -1, -3};
 #else
     std::vector<int> want{2, -2, 3, 4, -4, -3, -1};
@@ -333,7 +333,7 @@ struct root_task {
             return nullptr;
         }
         template <class Sig>
-        TH_INLINE static no_operation resume(state& st) noexcept {
+        TH_INLINE static no_operation resume(state& st TH_AND_DRIVER) noexcept {
             st.done->arrive();
             return {};
         }
@@ -345,7 +345,7 @@ struct root_task {
         op.emplace_from([&] { return th::connect(std::move(s), rcvr_t{&st}); });
     }
     root_task(root_task&&) = delete;
-    void start() noexcept { th::run(th::start(*op)); }
+    void start() noexcept { th::run_start(*op); }
 };
 
 struct exclusion {
@@ -449,7 +449,7 @@ static bool check_rt5(thread_pool& pool, int rounds) {
 }
 
 int main(int argc, char** argv) {
-    static const char* modes[] = {"EAGER", "ERASED", "TYPED", "VARIANT", "DEFER"};
+    static const char* modes[] = {"EAGER", "ERASED", "TYPED", "VARIANT", "DEFER", "SLOT"};
 #ifdef TH_MUSTTAIL
     std::printf("mode %s, guaranteed tail calls\n", modes[TH_MODE]);
 #else

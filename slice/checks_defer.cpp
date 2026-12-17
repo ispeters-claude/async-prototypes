@@ -217,7 +217,7 @@ struct vleaf {
 
 } // namespace th
 
-#if TH_MODE != TH_EAGER && TH_MODE != TH_SLOT // EAGER: see check_loop; SLOT: unwritten
+#if TH_MODE != TH_EAGER // see check_loop
 // A 10-child when_all, run n times by a loop of known types: every child
 // starts once per trip, and the stack doesn't grow with n.
 static bool check_when_all(int n) {
@@ -284,7 +284,6 @@ static bool check_nested_loops(int n) {
 }
 #endif
 
-#if TH_MODE != TH_SLOT // unwritten
 // when_any: the first child to complete with a value wins.
 static bool check_when_any() {
     bool ok = true;
@@ -322,8 +321,6 @@ static bool check_when_any() {
     return ok;
 }
 
-#endif
-
 int main(int argc, char** argv) {
     static const char* modes[] = {"EAGER", "ERASED", "TYPED", "VARIANT", "DEFER", "SLOT"};
 #ifdef TH_MUSTTAIL
@@ -344,10 +341,8 @@ int main(int argc, char** argv) {
         ok = check_nested_loops(int(n)) && ok;
 #endif
     }
-#if TH_MODE != TH_SLOT
     ok = check_when_any() && ok;
-#endif
-#if TH_MODE != TH_EAGER && TH_MODE != TH_SLOT
+#if TH_MODE != TH_EAGER
     for (long n : {1L, 1000L, 1000000L}) {
         if (n <= cap) {
             ok = check_when_all(int(n)) && ok;

@@ -1,4 +1,4 @@
-// A stop source for the deferral protocol (DEFER only): stdexec's
+// A stop source for the deferral protocol (DEFER and SLOT): stdexec's
 // inplace_stop_source, with the one change trampolines ask for.
 //
 // C++26's stop request runs each callback and discards its result
@@ -59,7 +59,7 @@
 #include <type_traits>
 #include <utility>
 
-#if TH_MODE == TH_DEFER
+#if TH_HAS_DEFERRER
 
 namespace th {
 
@@ -99,8 +99,8 @@ class callback_base {
   public:
     void execute(deferrer& d) noexcept { execute_(this, d); }
 
-    // A deferring step that runs the callback: for one registered too late,
-    // which runs in its constructor, on a local trampoline.
+    // A step that runs the callback: for one registered too late, which runs
+    // in its constructor, on a local trampoline.
     no_operation defer(deferrer& d) noexcept {
         execute(d);
         return {};

@@ -2,7 +2,7 @@
 // thread while it registers (run under ThreadSanitizer too), and inside
 // when_any, where the winner's stop request completes the loser through its
 // callback, in a loop whose machine-stack depth is reported by N. Under
-// DEFER, the stop source too: callbacks that return handles, which run in
+// DEFER and SLOT, the stop source too: callbacks that return handles, which run in
 // the request and whose handles run after it has visited every callback;
 // stop forwarded down a tree of when_alls; and a leaf that can complete by
 // value or by stop, whose callback arbitrates when the request runs it.
@@ -44,10 +44,10 @@ struct value_leaf {
     struct op {
         R   rcvr;
         int v;
-        TH_INLINE auto start() & noexcept {
+        TH_INLINE auto start(TH_DRIVER) & noexcept {
             touch();
             construct_payload<set_value_t(int)>(destination_of<R, set_value_t(int)>(rcvr), v);
-            return later<set_value_t(int)>(rcvr);
+            return later<set_value_t(int)>(rcvr TH_AND_PASS);
         }
     };
     template <class R>
@@ -68,10 +68,10 @@ struct root_task {
         op.emplace_from([&] { return th::connect(std::move(s), root_rcvr<sigs, Token>{&st}); });
     }
     root_task(root_task&&) = delete;
-    void start() noexcept { th::run(th::start(*op)); }
+    void start() noexcept { th::run_start(*op); }
 };
 
-#if TH_MODE == TH_DEFER
+#if TH_HAS_DEFERRER
 // A handle that logs a letter when it runs.
 std::string g_log;
 struct log_step {
@@ -91,7 +91,7 @@ struct log_callback {
 };
 #endif
 
-#if TH_MODE == TH_DEFER
+#if TH_HAS_DEFERRER
 // Completes with set_value_t() when the handle it leaves in *slot runs, or
 // with set_stopped_t() if stop is requested first: a timer's shape. The two
 // paths arbitrate; the loser does nothing. The callback is destroyed by
@@ -112,30 +112,36 @@ struct race_leaf {
         template <class Sig>
         struct path {
             op*       self;
-            TH_INLINE auto start() & noexcept {
+            TH_INLINE auto start(TH_DRIVER) & noexcept {
                 self->callback.reset();
-                return later<Sig>(self->rcvr);
+                return later<Sig>(self->rcvr TH_AND_PASS);
             }
         };
+    #if TH_MODE == TH_SLOT
+        using won_t = erased_handle;
+    #else
         using won_t = common_handle_t<operation_handle<path<set_stopped_t()>>, no_operation>;
+    #endif
 
         struct on_stop {
             op*   self;
             won_t operator()() noexcept {
-                return either(
-                    self->decide(),
-                    [s = self] { return operation_handle<path<set_stopped_t()>>(&s->stopping); },
-                    [] { return no_operation{}; });
+                if (self->decide()) {
+                    return operation_handle<path<set_stopped_t()>>(&self->stopping);
+                }
+                return no_operation{};
             }
         };
         using callback_t = stdexec::stop_callback_for_t<token_t, on_stop>;
 
         struct value_path {
             op*       self;
-            TH_INLINE auto start() & noexcept {
+            TH_INLINE auto start(TH_DRIVER) & noexcept {
                 return either(
                     self->decide(),
-                    [s = self] { return th::start(s->valuing); },
+                    [s = self TH_AND_CAPTURE] TH_BRANCH {
+                        return th::start(s->valuing TH_AND_PASS);
+                    },
                     [] { return no_operation{}; });
             }
         };
@@ -153,7 +159,7 @@ struct race_leaf {
 
         bool decide() noexcept { return !decided.exchange(true, std::memory_order_acq_rel); }
 
-        TH_INLINE no_operation start() & noexcept {
+        TH_INLINE no_operation start(TH_DRIVER) & noexcept {
             token_t token = get_stop_token(th::get_env(rcvr));
             callback.emplace_from([&] { return callback_t(token, on_stop{this}); });
             *pending = erased_handle(operation_handle<value_path>(&value));
@@ -188,7 +194,7 @@ struct freeing_task {
             return self.st.storage.template destination<Sig>();
         }
         template <class Sig>
-        TH_INLINE static no_operation resume(freeing_task& self) noexcept {
+        TH_INLINE static no_operation resume(freeing_task& self TH_AND_DRIVER) noexcept {
             *self.result = std::same_as<Sig, set_stopped_t()> ? 2 : 1;
             delete &self;
             return {};
@@ -262,7 +268,7 @@ int main(int argc, char** argv) {
         }
         ok = expect("stop racing start, 2000 times: each completes once", good == 2000) && ok;
     }
-#if TH_MODE == TH_DEFER
+#if TH_HAS_DEFERRER
     {
         // The request reaches callbacks newest first, as in stdexec, and
         // runs each there; the handles they return run after, in the order
@@ -304,7 +310,7 @@ int main(int argc, char** argv) {
         erased_handle       value;
         int                 result = 0;
         auto* t = new freeing_task<race_leaf>(race_leaf{&value}, src.get_token(), &result);
-        th::run(th::start(t->op));
+        th::run_start(t->op);
         stop_then step{&src, &value};
         th::run(deferring_handle<stop_then>(&step));
         ok = expect("a two-path leaf: stop, then the value, on one driver", result == 2) && ok;

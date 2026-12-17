@@ -483,20 +483,12 @@ TH_INLINE auto complete_with(R& rcvr TH_AND_DRIVER, Xs&&... xs) noexcept {
     } else
 #endif
     {
-#if TH_MODE == TH_SLOT
-        // `next` runs when we've returned, so it can be named before there's
-        // anything for it to find, and then nothing has to keep the deferrer
-        // across the call for the destination.
-        if constexpr (has_payload<Sig> && completes_through_next<R, Sig>) {
-            later<Sig>(rcvr, th_deferrer_);
-            construct_payload<Sig>(destination_of<R, Sig>(rcvr), std::forward<Xs>(xs)...);
-            return;
-        }
-#endif
-        if constexpr (has_payload<Sig>) {
-            construct_payload<Sig>(destination_of<R, Sig>(rcvr), std::forward<Xs>(xs)...);
-        }
-        return later<Sig>(rcvr TH_AND_PASS);
+        return complete_after<Sig>(rcvr TH_AND_PASS, [&] TH_LAMBDA_INLINE {
+            if constexpr (has_payload<Sig>) {
+                construct_payload<Sig>(destination_of<R, Sig>(rcvr),
+                                       std::forward<Xs>(xs)...);
+            }
+        });
     }
 }
 

@@ -406,9 +406,10 @@ struct fn_gen {
         // Expanded in place, not through std::apply: see body_sender::submit.
         auto run = [&]<std::size_t... I>(std::index_sequence<I...>) __attribute__((always_inline)) {
 #if TH_MODE == TH_SLOT
-            th::submit(Factory{}(*static_cast<const Obj*>(obj), std::get<I>(*args)...),
-                       rcvr_t{k SLICE_OUT_ARG, sp},
-                       driver_ref<>(th_deferrer_));
+            return th::submit(
+                Factory{}(*static_cast<const Obj*>(obj), std::get<I>(*args)...),
+                rcvr_t{k SLICE_OUT_ARG, sp},
+                driver_ref<>(th_deferrer_));
 #else
             return settle(th::submit(Factory{}(*static_cast<const Obj*>(obj), std::get<I>(*args)...),
                                      rcvr_t{k SLICE_OUT_ARG, sp}));

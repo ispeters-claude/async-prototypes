@@ -36,7 +36,7 @@ using std::exception_ptr;
 using std::same_as;
 
 template <class Sig, class R>
-using later_t = decltype(later<Sig>(std::declval<R&>())); // (not SLOT: void)
+using later_t = decltype(later<Sig>(std::declval<R&>())); // (not SLOT: see arrive_t)
 
 // A receiver with environment Env, to ask whether connecting to one may
 // throw while computing completion signatures (connect is checked again
@@ -318,17 +318,11 @@ struct then_op {
             }
         };
         if constexpr (nothrow_apply<F, Sig>) {
-#if TH_MODE == TH_SLOT
-            if constexpr (completes_through_next<R, Out>) { // as complete_with
-                later<Out>(rcvr, th_deferrer_);
+            return complete_after<Out>(rcvr TH_AND_PASS, [&] TH_LAMBDA_INLINE {
                 construct_payload_from<Out>(dest(), call);
-                destroy_payload<Sig>(p);
-                return;
-            }
-#endif
-            construct_payload_from<Out>(dest(), call);
-            destroy_payload<Sig>(p); // before completing: the parent may destroy *this
-            return later<Out>(rcvr TH_AND_PASS);
+                destroy_payload<Sig>(
+                    p); // before completing: the parent may destroy *this
+            });
         } else {
             bool ok = true;
             TH_TRY {
@@ -697,9 +691,6 @@ struct when_all_types {
 
 template <class R, class... Ss>
 struct when_all_op {
-#if TH_MODE == TH_SLOT
-    static_assert(sizeof...(Ss) < 0, "when_all isn't written for SLOT yet");
-#endif
     using types                    = when_all_types<env_of_t<R>, Ss...>;
     static constexpr std::size_t n = sizeof...(Ss);
     template <std::size_t I>
@@ -760,17 +751,17 @@ struct when_all_op {
         }
 
         template <class Sig>
-        TH_INLINE static auto resume(when_all_op& self) noexcept {
+        TH_INLINE static auto resume(when_all_op& self TH_AND_DRIVER) noexcept {
             if constexpr (same_as<tag_of_t<Sig>, set_error_t>) {
                 self.template part<I>().error_index = int(index_in<Sig, error_list<I>>);
                 self.fail(int(I));
-                return self.stop_others();
+                return self.stop_others(TH_PASS);
             } else if constexpr (same_as<Sig, set_stopped_t()>) {
                 self.stop();
-                return self.stop_others();
+                return self.stop_others(TH_PASS);
             } else {
                 self.template part<I>().has_value = true;
-                return self.arrive();
+                return self.arrive(TH_PASS);
             }
         }
     };
@@ -802,7 +793,7 @@ struct when_all_op {
                   "only inplace_stop_token is forwarded");
     struct forward_stop {
         when_all_op* op;
-#if TH_MODE == TH_DEFER
+#if TH_HAS_DEFERRER
         // On the requester's driver: our children's handles join its list.
         void operator()(deferrer& d) noexcept { op->stop_source.request_stop(d); }
 #else
@@ -823,7 +814,7 @@ struct when_all_op {
     std::atomic<int> state{none};
     std::atomic<int> count{int(n)};
     parts_t<std::make_index_sequence<n>> parts;
-#if TH_MODE == TH_DEFER
+#if TH_HAS_DEFERRER
     par<placement::back, when_all_op, n> launch;
 #endif
 
@@ -850,7 +841,7 @@ struct when_all_op {
         }
     }
 
-    TH_INLINE auto start() & noexcept {
+    TH_INLINE auto start(TH_DRIVER) & noexcept {
         if constexpr (!unstoppable<parent_token>) {
             on_stop.emplace_from([&] {
                 return on_stop_t(get_stop_token(th::get_env(rcvr)), forward_stop{this});
@@ -866,6 +857,8 @@ struct when_all_op {
         // Start every child; erased leftovers go to the back of the driver's
         // list, and the last child is started in tail position.
         return launch(this);
+#elif TH_MODE == TH_SLOT
+        return launch(this, th_deferrer_); // the same, with what each leaves in `next`
 #else
         // A fork: run what each child but the last hands back, each in a
         // nested driver.
@@ -894,6 +887,11 @@ struct when_all_op {
     TH_INLINE auto defer(deferrer& d) noexcept {
         stop_source.request_stop(d);
         return arrive();
+    }
+#elif TH_MODE == TH_SLOT
+    TH_INLINE auto stop_others(TH_DRIVER) noexcept {
+        stop_source.request_stop(th_deferrer_.erased());
+        return arrive(th_deferrer_);
     }
 #else
     TH_INLINE auto stop_others() noexcept {
@@ -936,6 +934,11 @@ struct when_all_op {
         });
     }
 
+#if TH_MODE == TH_SLOT
+    // Named: what a completion returns is what the parent's work returns, and
+    // the parent isn't complete where this class is instantiated.
+    using arrive_t = passed_on;
+#else
     template <class E>
     using error_handle_t = later_t<set_error_t(std::decay_t<E>), R>;
     template <std::size_t I, class List>
@@ -967,16 +970,17 @@ struct when_all_op {
         typename error_handles<
             0,
             select_t<set_error_t, typename types::template sigs<Ss>>>::type()))>::type;
+#endif
 
     // Hand on child I's error J, decayed.
     template <std::size_t I, std::size_t J = 0>
-    TH_INLINE arrive_t pass_error() noexcept {
+    TH_INLINE arrive_t pass_error(TH_DRIVER) noexcept {
         using List = error_list<I>;
         if constexpr (J == size_of<List>) {
             __builtin_unreachable();
         } else {
             if (part<I>().error_index != int(J)) {
-                return pass_error<I, J + 1>();
+                return pass_error<I, J + 1>(TH_PASS);
             }
             using Sig    = nth_t<J, List>;
             using E      = std::decay_t<arg_t<Sig, 0>>;
@@ -986,7 +990,7 @@ struct when_all_op {
                     E(static_cast<decltype(e)&&>(e));
             });
             destroy_payload<Sig>(staged);
-            return later<set_error_t(E)>(rcvr);
+            return later<set_error_t(E)>(rcvr TH_AND_PASS);
         }
     }
     // Destroy the errors staged by children other than the one handed on.
@@ -1006,15 +1010,16 @@ struct when_all_op {
     }
 
     template <std::size_t I = 0>
-    TH_INLINE arrive_t error_from(int i) noexcept {
+    TH_INLINE arrive_t error_from(int i TH_AND_DRIVER) noexcept {
         if constexpr (I + 1 == n) {
-            return pass_error<I>();
+            return pass_error<I>(TH_PASS);
         } else {
-            return i == int(I) ? pass_error<I>() : error_from<I + 1>(i);
+            return i == int(I) ? pass_error<I>(TH_PASS)
+                               : error_from<I + 1>(i TH_AND_PASS);
         }
     }
 
-    TH_INLINE arrive_t arrive() noexcept {
+    TH_INLINE arrive_t arrive(TH_DRIVER) noexcept {
         if (count.fetch_sub(1, std::memory_order_acq_rel) != 1) {
             return no_operation{};
         }
@@ -1024,25 +1029,25 @@ struct when_all_op {
         } else if (state.load() == none) {
             if constexpr (types::nothrow_values) {
                 for_each_index<n>([&]<std::size_t I>() { move_in<I>(); });
-                return later<result_sig>(rcvr);
+                return later<result_sig>(rcvr TH_AND_PASS);
             } else {
                 TH_TRY {
                     for_each_index<n>([&]<std::size_t I>() { move_in<I>(); });
-                    return later<result_sig>(rcvr);
+                    return later<result_sig>(rcvr TH_AND_PASS);
                 } TH_CATCH_ALL {
                     abandon();
                     ::new (destination_of<R, set_error_t(exception_ptr)>(rcvr))
                         exception_ptr(std::current_exception());
-                    return later<set_error_t(exception_ptr)>(rcvr);
+                    return later<set_error_t(exception_ptr)>(rcvr TH_AND_PASS);
                 }
             }
         }
         abandon();
         if (state.load() == stopped) {
-            return later<set_stopped_t()>(rcvr);
+            return later<set_stopped_t()>(rcvr TH_AND_PASS);
         }
         drop_errors(failed);
-        return error_from(failed);
+        return error_from(failed TH_AND_PASS);
     }
 };
 
@@ -1119,7 +1124,7 @@ struct when_any_op {
         }
 
         template <class Sig>
-        TH_INLINE static auto resume(when_any_op& self) noexcept {
+        TH_INLINE static auto resume(when_any_op& self TH_AND_DRIVER) noexcept {
             if constexpr (!same_as<Sig, set_stopped_t()>) {
                 bool first = !self.won.exchange(true, std::memory_order_acq_rel);
                 if (first) {
@@ -1129,9 +1134,11 @@ struct when_any_op {
                     destroy_payload<Sig>(self.template part<I>().staged.template address<Sig>());
                 }
                 return either(
-                    first, [&] { return self.stop_others(); }, [&] { return self.arrive(1); });
+                    first,
+                    [&] TH_BRANCH { return self.stop_others(TH_PASS); },
+                    [&] TH_BRANCH { return self.arrive(1 TH_AND_PASS); });
             } else {
-                return self.arrive(1);
+                return self.arrive(1 TH_AND_PASS);
             }
         }
     };
@@ -1158,7 +1165,7 @@ struct when_any_op {
                   "only inplace_stop_token is forwarded");
     struct forward_stop {
         when_any_op* op;
-#if TH_MODE == TH_DEFER
+#if TH_HAS_DEFERRER
         // On the requester's driver: our children's handles join its list.
         void operator()(deferrer& d) noexcept { op->stop_source.request_stop(d); }
 #else
@@ -1170,6 +1177,9 @@ struct when_any_op {
         void reset() noexcept {}
     };
 
+#if TH_MODE == TH_SLOT
+    using arrive_t = passed_on; // as when_all's
+#else
     // What arrive can hand back: nothing yet, or any completion of ours.
     template <class List>
     struct arrive_type;
@@ -1178,6 +1188,7 @@ struct when_any_op {
         using type = common_handle_t<no_operation, later_t<Sigs, R>...>;
     };
     using arrive_t = typename arrive_type<as_list_t<typename types::completions>>::type;
+#endif
 
     [[no_unique_address]] receiver_member_t<R, when_any_op> rcvr;
     inplace_stop_source stop_source;
@@ -1187,7 +1198,7 @@ struct when_any_op {
     int               winner = -1;
     std::atomic<int>  count{int(n) + 1}; // the children, and the launch
     parts_t<std::make_index_sequence<n>> parts;
-#if TH_MODE == TH_DEFER
+#if TH_HAS_DEFERRER
     par_until<placement::back, when_any_op, n> launch;
 #endif
 
@@ -1205,7 +1216,7 @@ struct when_any_op {
         return operation_handle<connect_result_t<child_t<I>, rcvr_t<I>>>(&part<I>().op);
     }
 
-    TH_INLINE auto start() & noexcept {
+    TH_INLINE auto start(TH_DRIVER) & noexcept {
         if constexpr (!unstoppable<parent_token>) {
             on_stop.emplace_from([&] {
                 return on_stop_t(get_stop_token(th::get_env(rcvr)), forward_stop{this});
@@ -1213,6 +1224,8 @@ struct when_any_op {
         }
 #if TH_MODE == TH_DEFER
         return launch(this);
+#elif TH_MODE == TH_SLOT
+        return launch(this, th_deferrer_);
 #else
         int skipped = 0;
         for_each_index<n>([&]<std::size_t I>() {
@@ -1228,17 +1241,19 @@ struct when_any_op {
 
     // par_until's questions: has a child won, and the launch is done.
     TH_INLINE bool     decided() const noexcept { return won.load(std::memory_order_acquire); }
-    TH_INLINE arrive_t launched(int k) noexcept { return arrive(k); }
+    TH_INLINE arrive_t launched(int k TH_AND_DRIVER) noexcept {
+        return arrive(k TH_AND_PASS);
+    }
 
     // Child I's payload, of its J'th signature, moved to our parent.
     template <std::size_t I, std::size_t J = 0>
-    TH_INLINE arrive_t deliver() noexcept {
+    TH_INLINE arrive_t deliver(TH_DRIVER) noexcept {
         using List = list_of<I>;
         if constexpr (J == size_of<List>) {
             __builtin_unreachable();
         } else {
             if (part<I>().which != int(J)) {
-                return deliver<I, J + 1>();
+                return deliver<I, J + 1>(TH_PASS);
             }
             using Sig = nth_t<J, List>;
             if constexpr (has_payload<Sig>) {
@@ -1249,15 +1264,15 @@ struct when_any_op {
                 });
                 destroy_payload<Sig>(staged);
             }
-            return later<Sig>(rcvr);
+            return later<Sig>(rcvr TH_AND_PASS);
         }
     }
     template <std::size_t I = 0>
-    TH_INLINE arrive_t deliver_from(int i) noexcept {
+    TH_INLINE arrive_t deliver_from(int i TH_AND_DRIVER) noexcept {
         if constexpr (I + 1 == n) {
-            return deliver<I>();
+            return deliver<I>(TH_PASS);
         } else {
-            return i == int(I) ? deliver<I>() : deliver_from<I + 1>(i);
+            return i == int(I) ? deliver<I>(TH_PASS) : deliver_from<I + 1>(i TH_AND_PASS);
         }
     }
 
@@ -1271,6 +1286,11 @@ struct when_any_op {
         stop_source.request_stop(d);
         return arrive(1);
     }
+#elif TH_MODE == TH_SLOT
+    TH_INLINE arrive_t stop_others(TH_DRIVER) noexcept {
+        stop_source.request_stop(th_deferrer_.erased());
+        return arrive(1, th_deferrer_);
+    }
 #else
     TH_INLINE arrive_t stop_others() noexcept {
         stop_source.request_stop();
@@ -1278,15 +1298,15 @@ struct when_any_op {
     }
 #endif
 
-    TH_INLINE arrive_t arrive(int k) noexcept {
+    TH_INLINE arrive_t arrive(int k TH_AND_DRIVER) noexcept {
         if (count.fetch_sub(k, std::memory_order_acq_rel) != k) {
             return no_operation{};
         }
         on_stop.reset(); // before completing: the parent may destroy *this
         if (winner < 0) {
-            return later<set_stopped_t()>(rcvr);
+            return later<set_stopped_t()>(rcvr TH_AND_PASS);
         }
-        return deliver_from(winner);
+        return deliver_from(winner TH_AND_PASS);
     }
 };
 
@@ -1405,54 +1425,63 @@ struct repeat_until_op {
     // Run laps from a fresh child, until one ends without asking for another
     // from inside its start. *this may be gone by then, so a lap asks here.
     template <class D>
-    TH_INLINE static void run_laps(void* c, D d) noexcept {
-        do {
-            void* asked = nullptr;
-            static_cast<child_op_t*>(c)->start(d.template within<repeat_until_op>(asked));
+    TH_INLINE static passed_on run_laps(void* c, D d) noexcept {
+        for (;;) {
+            void*     asked  = nullptr;
+            passed_on passed = static_cast<child_op_t*>(c)->start(
+                d.template within<repeat_until_op>(asked));
+            if (asked == nullptr) {
+                return passed;
+            }
             c = asked;
-        } while (c != nullptr);
+        }
     }
 
-    TH_INLINE void start(auto d) & noexcept {
-        connect_then([&](child_op_t& c) TH_BRANCH_ATTR { run_laps(&c, d); }, d);
+    TH_INLINE passed_on start(auto d) & noexcept {
+        return connect_then([&](child_op_t& c) TH_BRANCH_ATTR { return run_laps(&c, d); },
+                            d);
     }
 
     // If the child completed inside its start, starting another here would
     // go a level deeper each lap, so ask run_laps for it. If not, it came
     // from the driver, and this is the bottom: start it.
     template <class D>
-    TH_INLINE void again(bool done, D d) noexcept {
+    TH_INLINE auto again(bool done, D d) noexcept {
         child_op.reset(); // the child has completed
-        if (done) {
-            later<set_value_t()>(rcvr, d);
-            return;
-        }
-        connect_then(
-            [&](child_op_t& c) TH_BRANCH_ATTR {
-                if constexpr (D::template inside<repeat_until_op>) {
-                    d.template ask<repeat_until_op>(&c);
-                } else {
-                    run_laps(&c, d);
-                }
-            },
-            d);
+        return either(
+            done,
+            [&] TH_BRANCH { return later<set_value_t()>(rcvr, d); },
+            [&] TH_BRANCH {
+                return connect_then(
+                    [&](child_op_t& c) TH_BRANCH_ATTR {
+                        if constexpr (D::template inside<repeat_until_op>) {
+                            return d.template ask<repeat_until_op>(&c);
+                        } else {
+                            return run_laps(&c, d);
+                        }
+                    },
+                    d);
+            });
     }
     #else
-    static void lap(void* c, deferrer& d) noexcept {
-        static_cast<child_op_t*>(c)->start(driver_ref<>(d));
+    static passed_on lap(void* c, deferrer& d) noexcept {
+        return static_cast<child_op_t*>(c)->start(driver_ref<>(d));
     }
-    TH_INLINE void start(driver_ref<> d) & noexcept {
-        connect_then([&](child_op_t& c) TH_BRANCH_ATTR { c.start(d); }, d);
+    TH_INLINE auto start(driver_ref<> d) & noexcept {
+        return connect_then([&](child_op_t& c) TH_BRANCH_ATTR { return c.start(d); }, d);
     }
     // The child may have completed inside its start, and nothing says, so
     // always start the next one from the driver.
-    TH_INLINE void again(bool done, driver_ref<> d) noexcept {
+    TH_INLINE passed_on again(bool done, driver_ref<> d) noexcept {
         child_op.reset(); // the child has completed
-        if (done) {
-            later<set_value_t()>(rcvr, d);
-            return;
-        }
-        connect_then([&](child_op_t& c) TH_BRANCH_ATTR { d.set_next({&lap, &c}); }, d);
+        return either(
+            done,
+            [&] TH_BRANCH { return later<set_value_t()>(rcvr, d); },
+            [&] TH_BRANCH {
+                return connect_then([&](child_op_t& c)
+                                        TH_BRANCH_ATTR { return d.set_next({&lap, &c}); },
+                                    d);
+            });
     }
     #endif
 #else
@@ -1639,10 +1668,12 @@ struct boundary_op : boundary_base<completions_of_t<Child, erased_env>, R> {
 
     // The callee's start, as if called through an entry in another TU.
 #if TH_MODE == TH_SLOT
-    [[gnu::noinline]] static void start_child(child_op_t* c, deferrer& d) noexcept {
-        th::start(*c, driver_ref<>(d));
+    [[gnu::noinline]] static passed_on start_child(child_op_t* c, deferrer& d) noexcept {
+        return th::start(*c, driver_ref<>(d));
     }
-    TH_INLINE void start(auto d) & noexcept { start_child(opaque(&child), d.erased()); }
+    TH_INLINE passed_on start(auto d) & noexcept {
+        return start_child(opaque(&child), d.erased());
+    }
 #else
     [[gnu::noinline]] constexpr static erased_handle start_child(child_op_t* c) noexcept {
         return settle(th::start(*c));

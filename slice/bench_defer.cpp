@@ -120,7 +120,7 @@ struct mixed_leaf {
                 [&] {
                     erased_handle h = rcvr.template complete<set_value_t()>();
 #if TH_MODE == TH_SLOT
-                    th_deferrer_.set_next(h);
+                    return th_deferrer_.set_next(h);
 #else
                     return h;
 #endif
@@ -151,7 +151,7 @@ struct pattern_leaf {
                 [&] TH_BRANCH {
                     erased_handle h = rcvr.template complete<set_value_t()>();
 #if TH_MODE == TH_SLOT
-                    th_deferrer_.set_next(h);
+                    return th_deferrer_.set_next(h);
 #else
                     return h;
 #endif
@@ -325,7 +325,6 @@ int main(int argc, char** argv) {
             measured(f);
             g_sink += t.st.template get<set_value_t(int)>();
         }
-#if TH_MODE != TH_SLOT // SLOT has no reader-writer gate yet
     } else if (!std::strcmp(s, "rw_read_alone") || !std::strcmp(s, "rw_write_alone")) {
         rw_gate g;
         if (s[3] == 'r') {
@@ -375,7 +374,6 @@ int main(int argc, char** argv) {
                 rs[j]->~reader_t();
             }
         }
-#endif
     } else if (!std::strcmp(s, "gate_alone")) {
         serial_gate g;
         for (long i = 0; i < n; ++i) {
@@ -406,7 +404,7 @@ int main(int argc, char** argv) {
             measured(f);
             g_sink += holder.st.which + waiter.st.which;
         }
-#if TH_MODE != TH_EAGER && TH_MODE != TH_SLOT // EAGER can't build them
+#if TH_MODE != TH_EAGER // EAGER can't build them
     } else if (!std::strcmp(s, "stop_tree")) {
         for (long i = 0; i < n; ++i) {
             inplace_stop_source src;

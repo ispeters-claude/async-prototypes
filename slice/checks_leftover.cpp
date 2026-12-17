@@ -63,9 +63,9 @@ struct leaf {
     struct op {
         R   rcvr;
         int id;
-        TH_INLINE auto start() & noexcept {
+        TH_INLINE auto start(TH_DRIVER) & noexcept {
             g_trace.push_back(id);
-            return later<set_value_t()>(rcvr);
+            return later<set_value_t()>(rcvr TH_AND_PASS);
         }
     };
     template <class R>
@@ -91,10 +91,10 @@ struct poke {
         int   id;
         void  (*f)(void*);
         void* p;
-        TH_INLINE auto start() & noexcept {
+        TH_INLINE auto start(TH_DRIVER) & noexcept {
             g_trace.push_back(id);
             f(p);
-            return later<set_value_t()>(rcvr);
+            return later<set_value_t()>(rcvr TH_AND_PASS);
         }
     };
     template <class R>
@@ -117,7 +117,7 @@ struct manual {
         R              rcvr;
         int            id;
         erased_handle* slot;
-        TH_INLINE no_operation start() & noexcept {
+        TH_INLINE no_operation start(TH_DRIVER) & noexcept {
             g_trace.push_back(id);
             *slot = erased_handle(rcvr.template complete<set_value_t()>());
             return {};
@@ -142,7 +142,7 @@ struct task {
         op.emplace_from([&] { return th::connect(std::move(s), root_rcvr<sigs>{&st}); });
     }
     task(task&&) = delete;
-    void start() noexcept { th::run(th::start(*op)); }
+    void start() noexcept { th::run_start(*op); }
     bool done() const noexcept { return st.which >= 0; }
 };
 
@@ -164,7 +164,7 @@ struct freeing_root {
             return self.st.storage.template destination<Sig>();
         }
         template <class Sig>
-        TH_INLINE static no_operation resume(freeing_root& self) noexcept {
+        TH_INLINE static no_operation resume(freeing_root& self TH_AND_DRIVER) noexcept {
             g_trace.push_back(-self.id);
             delete &self;
             return {};
@@ -180,7 +180,7 @@ struct freeing_root {
 
     static void start_detached(int id, S s) {
         auto* r = new freeing_root(id, std::move(s));
-        th::run(th::start(r->op));
+        th::run_start(r->op);
     }
 };
 
@@ -234,10 +234,10 @@ static bool check_rw() {
 
     bool ok = queued && mid && r2.done() && rg.idle() && g.idle();
     // The other operation's critical section ran before reader 1's
-    // continuation; in DEFER, so did reader 2's start (the nested modes run
+    // continuation; in DEFER and SLOT, so did reader 2's start (the nested modes run
     // reader 1 to its continuation before starting reader 2).
     ok = ok && index_of(1) < index_of(-1) && index_of(3) >= 0 && index_of(3) < index_of(-1);
-#if TH_MODE == TH_DEFER
+#if TH_HAS_DEFERRER
     ok = ok && index_of(2) < index_of(-1);
 #endif
     return expect("rw_gate: a reader's release over a queued node", ok);
