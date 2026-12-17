@@ -42,6 +42,11 @@
 //   any_stop     when_any(stop_leaf, a leaf that completes inline), whole:
 //                the race a timeout makes, when the work wins
 //
+//   all3_typed, all3_erased
+//                a when_all of three leaves that complete inline, and of
+//                three behind an erased boundary: a launch whose children
+//                succeed, leaving nothing and leaving work
+//
 //   bench_defer <scenario> <n>
 #include "gate.hpp"
 #include "rw_gate.hpp"
@@ -242,7 +247,7 @@ int main(int argc, char** argv) {
             "alone|gate_"
             "handoff|rw_read_alone|"
             "rw_write_alone|rw_to_writer|rw_to_readers1|rw_to_readers4|stop_tree|"
-            "any_stop <n>\n");
+            "any_stop|all3_typed|all3_erased <n>\n");
         return 2;
     }
     const char* s = argv[1];
@@ -412,6 +417,22 @@ int main(int argc, char** argv) {
                    src.get_token());
             t.start();
             auto f = [&] { src.request_stop(); };
+            measured(f);
+            g_sink += t.st.which;
+        }
+    } else if (!std::strcmp(s, "all3_typed")) {
+        for (long i = 0; i < n; ++i) {
+            task t(when_all(inline_leaf{}, inline_leaf{}, inline_leaf{}));
+            auto f = [&] { t.start(); };
+            measured(f);
+            g_sink += t.st.which;
+        }
+    } else if (!std::strcmp(s, "all3_erased")) {
+        for (long i = 0; i < n; ++i) {
+            task t(when_all(erase_boundary(inline_leaf{}),
+                            erase_boundary(inline_leaf{}),
+                            erase_boundary(inline_leaf{})));
+            auto f = [&] { t.start(); };
             measured(f);
             g_sink += t.st.which;
         }

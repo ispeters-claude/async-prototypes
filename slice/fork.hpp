@@ -51,9 +51,9 @@ struct own_strand_op {
             return {alloc_prop{&self.sp}, th::get_env(self.rcvr)};
         }
         template <class Sig>
-        TH_INLINE static auto resume(own_strand_op& self) noexcept {
+        TH_INLINE static auto resume(own_strand_op& self TH_AND_DRIVER) noexcept {
             assert(self.sp.empty() && "a fork completed with frames on its strand");
-            return later<Sig>(self.rcvr);
+            return later<Sig>(self.rcvr TH_AND_PASS);
         }
     };
 
@@ -66,7 +66,7 @@ struct own_strand_op {
         : rcvr(std::move(r)), child(th::connect(std::move(c), rcvr_t(this))) {}
     own_strand_op(own_strand_op&&) = delete;
 
-    TH_INLINE auto start() & noexcept { return th::start(child); }
+    TH_INLINE auto start(TH_DRIVER) & noexcept { return th::start(child TH_AND_PASS); }
 };
 
 template <class Child, std::size_t Bytes>

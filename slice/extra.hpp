@@ -47,33 +47,41 @@ struct slow5_op : work_item {
     slow5_op(slow5_op&&) = delete;
 
     template <class Sig, class... Xs>
-    TH_INLINE auto finish(Xs&&... xs) noexcept {
-        if constexpr (has_payload<Sig>) {
-            construct_payload<Sig>(destination_of<R, Sig>(rcvr), std::forward<Xs>(xs)...);
-        }
-        return later<Sig>(rcvr);
+    TH_INLINE auto finish(TH_DRIVER_AND Xs&&... xs) noexcept {
+        return complete_after<Sig>(rcvr TH_AND_PASS, [&] TH_LAMBDA_INLINE {
+            if constexpr (has_payload<Sig>) {
+                construct_payload<Sig>(destination_of<R, Sig>(rcvr), std::forward<Xs>(xs)...);
+            }
+        });
     }
-    // One TH_CONTINUE: GCC at -O2 merges two into a shared return and then
-    // can't make either a tail call.
-    static erased_handle execute(TH_ERASED_PARAMS(p)) noexcept {
-        auto& o = *static_cast<slow5_op*>(p);
-        ++o.self->ran;
-        erased_handle e;
-        if (get_stop_token(th::get_env(o.rcvr)).stop_requested()) {
-            ++o.self->stops_seen;
-            e = TH_SETTLE(o.template finish<set_stopped_t()>());
-        } else {
-            auto it = o.self->data.find(*o.key);
-            e       = TH_SETTLE(either(
-                it != o.self->data.end(),
-                [&] { return o.template finish<set_value_t(str)>(it->second); },
-                [&] { return o.template finish<set_error_t(not_found)>(not_found{}); }));
-        }
-        TH_CONTINUE(e);
+    static erased_result execute(TH_ERASED_PARAMS(p)) noexcept {
+#if TH_MODE == TH_SLOT
+        return static_cast<slow5_op*>(p)->answer(driver_ref<>(th_deferrer_));
+#else
+        TH_FINISH(static_cast<slow5_op*>(p)->answer());
+#endif
+    }
+    TH_INLINE auto answer(TH_DRIVER) noexcept {
+        ++self->ran;
+        return either(
+            get_stop_token(th::get_env(rcvr)).stop_requested(),
+            [&] TH_BRANCH {
+                ++self->stops_seen;
+                return finish<set_stopped_t()>(TH_PASS);
+            },
+            [&] TH_BRANCH {
+                auto it = self->data.find(*key);
+                return either(
+                    it != self->data.end(),
+                    [&] TH_BRANCH { return finish<set_value_t(str)>(TH_PASS_AND it->second); },
+                    [&] TH_BRANCH {
+                        return finish<set_error_t(not_found)>(TH_PASS_AND not_found{});
+                    });
+            });
     }
     // It always waits, so it always pushes itself.
     TH_INLINE static auto
-    submit(R rcvr, const slow5_store* s, str* k) SLICE_PUSH_NOEXCEPT {
+    submit(R rcvr TH_AND_DRIVER, const slow5_store* s, str* k) SLICE_PUSH_NOEXCEPT {
         SLICE_WITH_FRAME(rcvr, slow5_op, p, {
             auto* o = ::new (p) slow5_op(std::move(rcvr), s, k);
             o->work = erased_handle(&execute, static_cast<void*>(o));
@@ -131,8 +139,8 @@ struct retry_op {
         : rcvr(std::move(r)), self(s), key(k) {}
     retry_op(retry_op&&) = delete;
 
-    TH_INLINE auto start() & noexcept {
-        return call.start([&] { return self->inner->fetch(str(*key)); }, ar(this));
+    TH_INLINE auto start(TH_DRIVER) & noexcept {
+        return call.start([&] { return self->inner->fetch(str(*key)); }, ar(this) TH_AND_PASS);
     }
     template <int, class Sig>
     TH_INLINE void* dest() noexcept {
@@ -144,14 +152,14 @@ struct retry_op {
         }
     }
     template <int, class Sig>
-    TH_INLINE auto on() noexcept {
+    TH_INLINE auto on(TH_DRIVER) noexcept {
         call.reset();
         if constexpr (same_as<tag_of_t<Sig>, set_error_t>) {
             ++self->retries;
             return call.start_later([&] { return self->inner->fetch(str(*key)); },
-                                    ar(this));
+                                    ar(this) TH_AND_PASS);
         } else {
-            return later<Sig>(rcvr);
+            return later<Sig>(rcvr TH_AND_PASS);
         }
     }
 };
@@ -189,33 +197,33 @@ struct flaky5_op {
     // if (failures_left_ > 0) { --failures_left_; throw timed_out{1}; }
     // co_return co_await inner_->fetch(std::move(key));
     TH_INLINE static auto
-    submit(R rcvr, const flaky5_store* s, str* k) SLICE_PUSH_NOEXCEPT {
+    submit(R rcvr TH_AND_DRIVER, const flaky5_store* s, str* k) SLICE_PUSH_NOEXCEPT {
         return either_pushing(
             s->failures_left > 0,
-            [&] {
+            [&] TH_BRANCH {
                 --s->failures_left;
                 ::new (destination_of<R, set_error_t(timed_out)>(rcvr)) timed_out{1};
-                return later<set_error_t(timed_out)>(rcvr);
+                return later<set_error_t(timed_out)>(rcvr TH_AND_PASS);
             },
-            [&] {
+            [&] TH_BRANCH {
                 SLICE_WITH_FRAME(rcvr, flaky5_op, p, {
                     auto* b = ::new (p) flaky5_op(std::move(rcvr), s, k);
                     return b->call.start(
-                        [&] { return b->self->inner->fetch(std::move(*b->key)); }, ar(b));
+                        [&] TH_BRANCH { return b->self->inner->fetch(std::move(*b->key)); }, ar(b) TH_AND_PASS);
                 });
             });
     }
-    TH_INLINE auto start() & noexcept {
-        return call.start([&] { return self->inner->fetch(std::move(*key)); }, ar(this));
+    TH_INLINE auto start(TH_DRIVER) & noexcept {
+        return call.start([&] { return self->inner->fetch(std::move(*key)); }, ar(this) TH_AND_PASS);
     }
     template <int, class Sig>
     TH_INLINE void* dest() noexcept {
         return destination_of<R, Sig>(rcvr);
     }
     template <int, class Sig>
-    TH_INLINE auto on() noexcept {
+    TH_INLINE auto on(TH_DRIVER) noexcept {
         call.reset();
-        return later<Sig>(rcvr);
+        return later<Sig>(rcvr TH_AND_PASS);
     }
 };
 inline fetch5_fn flaky5_store::fetch(str key) const {
@@ -286,26 +294,26 @@ struct search_op {
 
     // A null node and a match answer without waiting, and push nothing.
     TH_INLINE static auto
-    submit(R rcvr, const tree_search* s, const node** at) SLICE_PUSH_NOEXCEPT {
+    submit(R rcvr TH_AND_DRIVER, const tree_search* s, const node** at) SLICE_PUSH_NOEXCEPT {
         ++s->visits;
         const node* here = *at;
         return either_pushing(
             here == nullptr || here->value == s->target,
-            [&] {
+            [&] TH_BRANCH {
                 ::new (destination_of<R, vsig>(rcvr)) const node*(here);
-                return later<vsig>(rcvr);
+                return later<vsig>(rcvr TH_AND_PASS);
             },
-            [&] {
+            [&] TH_BRANCH {
                 SLICE_WITH_FRAME(rcvr, search_op, p, {
                     auto* b = ::new (p) search_op(std::move(rcvr), s, here);
-                    return b->descend();
+                    return b->descend(TH_PASS);
                 });
             });
     }
-    TH_INLINE auto start() & noexcept { return descend(); }
-    TH_INLINE auto descend() noexcept {
+    TH_INLINE auto start(TH_DRIVER) & noexcept { return descend(TH_PASS); }
+    TH_INLINE auto descend(TH_DRIVER) noexcept {
         found = static_cast<const node**>(destination_of<R, vsig>(rcvr));
-        return left.start([&] { return self->search(n->left); }, a1(this));
+        return left.start([&] { return self->search(n->left); }, a1(this) TH_AND_PASS);
     }
     template <int W, class Sig>
     TH_INLINE void* dest() noexcept {
@@ -316,22 +324,22 @@ struct search_op {
         }
     }
     template <int W, class Sig>
-    TH_INLINE auto on() noexcept {
+    TH_INLINE auto on(TH_DRIVER) noexcept {
         if constexpr (W == 0 && same_as<Sig, vsig>) {
             left.reset();
             return either(
                 *found != nullptr,
-                [&] { return later<vsig>(rcvr); },
-                [&] {
+                [&] TH_BRANCH { return later<vsig>(rcvr TH_AND_PASS); },
+                [&] TH_BRANCH {
                     return right.start_later([&] { return self->search(n->right); },
-                                             a2(this));
+                                             a2(this) TH_AND_PASS);
                 });
         } else if constexpr (W == 0) {
             left.reset();
-            return later<Sig>(rcvr);
+            return later<Sig>(rcvr TH_AND_PASS);
         } else {
             right.reset();
-            return later<Sig>(rcvr);
+            return later<Sig>(rcvr TH_AND_PASS);
         }
     }
 };
@@ -371,13 +379,13 @@ struct read_op {
     int*                                                fd;
     read_op(R r, const reader*, int* f) noexcept : rcvr(std::move(r)), fd(f) {}
     read_op(read_op&&) = delete;
-    TH_INLINE auto start() & noexcept {
+    TH_INLINE auto start(TH_DRIVER) & noexcept {
         using sig = set_value_t(int, std::size_t);
         // fd 3 reads 100 bytes; any other fails with error 104 after 7.
         construct_payload<sig>(destination_of<R, sig>(rcvr),
                                *fd == 3 ? 0 : 104,
                                *fd == 3 ? std::size_t(100) : std::size_t(7));
-        return later<sig>(rcvr);
+        return later<sig>(rcvr TH_AND_PASS);
     }
 };
 template <class R>
@@ -400,8 +408,8 @@ struct read_or_zero_op {
         : rcvr(std::move(r)), self(s), fd(f) {}
     read_or_zero_op(read_or_zero_op&&) = delete;
 
-    TH_INLINE auto start() & noexcept {
-        return call.start([&] { return self->read(*fd); }, ar(this));
+    TH_INLINE auto start(TH_DRIVER) & noexcept {
+        return call.start([&] { return self->read(*fd); }, ar(this) TH_AND_PASS);
     }
     template <int, class Sig>
     TH_INLINE void* dest() noexcept {
@@ -412,16 +420,16 @@ struct read_or_zero_op {
         }
     }
     template <int, class Sig>
-    TH_INLINE auto on() noexcept {
+    TH_INLINE auto on(TH_DRIVER) noexcept {
         call.reset();
         if constexpr (same_as<Sig, in>) {
             int         ec = got.value.template get<0>();
             std::size_t n  = got.value.template get<1>();
             std::destroy_at(&got.value);
             ::new (destination_of<R, out>(rcvr)) std::size_t(ec == 0 ? n : 0);
-            return later<out>(rcvr);
+            return later<out>(rcvr TH_AND_PASS);
         } else {
-            return later<Sig>(rcvr);
+            return later<Sig>(rcvr TH_AND_PASS);
         }
     }
 };

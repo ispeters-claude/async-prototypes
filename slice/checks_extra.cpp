@@ -51,7 +51,7 @@ struct waiting_rcvr : operation_handle<waiting_rcvr<Sigs>, waiting_state<Sigs>> 
         return self.storage.template destination<Sig>();
     }
     template <class Sig>
-    static no_operation resume(state_t& self) noexcept {
+    static no_operation resume(state_t& self TH_AND_DRIVER) noexcept {
         self.which        = int(index_in<Sig, typename state_t::list>);
         self.completed_on = std::this_thread::get_id();
         std::lock_guard lock(self.mutex); // notified under the lock: see task_queue
@@ -103,7 +103,7 @@ result run_waiting(S&& s, Drive drive) {
     result r{};
     {
         auto op = th::connect(std::forward<S>(s), waiting_rcvr<Sigs>(&st));
-        th::run(th::start(op));
+        th::run_start(op);
         drive();
         std::unique_lock lock(st.mutex);
         st.cv.wait(lock, [&] { return st.done; });
