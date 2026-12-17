@@ -182,6 +182,18 @@
     #define TH_CAPTURE &th_deferrer_
     #define TH_AND_CAPTURE , &th_deferrer_
     #define TH_BRANCH_ATTR __attribute__((always_inline))
+    // A join's completion, which each child's may turn out to be. In the other
+    // modes it returns a handle; here it runs everything that follows, so
+    // inlined it would be copied into every child, and nested joins would
+    // multiply.
+    #ifndef TH_JOIN_INLINE
+        #define TH_JOIN_INLINE 0 // 1: as it was, for measuring
+    #endif
+    #if TH_JOIN_INLINE
+        #define TH_JOIN TH_INLINE
+    #else
+        #define TH_JOIN [[gnu::noinline]]
+    #endif
     #define TH_BRANCH () TH_BRANCH_ATTR
 #else
     #define TH_DRIVER
@@ -195,6 +207,7 @@
     #define TH_CAPTURE
     #define TH_AND_CAPTURE
     #define TH_BRANCH_ATTR
+    #define TH_JOIN TH_INLINE
     #define TH_BRANCH
 #endif
 
@@ -286,8 +299,8 @@ struct no_operation;
 // return, and one that names two drops a token, and the compiler warns of
 // both.
 //
-// The two types also say whether `next` can have been written: a start that
-// returns no_operation never writes it, so a launcher needn't look.
+// The two types also say whether `next` should have been written. Nothing may
+// rely on that for more than speed.
 class [[nodiscard]] passed_on {
   public:
     constexpr passed_on(no_operation) noexcept;
@@ -1145,14 +1158,12 @@ class [[nodiscard]] deferring_handle {
 // through the driver, so it can't find itself inside the loops d names.
 template <placement P, class H, class D>
 TH_INLINE void launch_child(D d, deferral& node, H start) noexcept {
-    if constexpr (is_none<decltype(start(d))>) {
-        (void)start(d); // never writes `next`
-    } else {
-        (void)start(d);
-        if (erased_handle e = d.erased().take_next()) {
-            node.then = e;
-            defer_at<P>(d.erased(), node);
-        }
+    // Whatever its type says: a step that names its successor and then returns
+    // no_operation would lose it here, and nowhere else.
+    (void)start(d);
+    if (erased_handle e = d.erased().take_next()) {
+        node.then = e;
+        defer_at<P>(d.erased(), node);
     }
 }
 

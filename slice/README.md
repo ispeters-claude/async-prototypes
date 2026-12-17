@@ -83,6 +83,10 @@ each child but the last leaves in `next`, and defer it in that child's node,
 before it starts another. The debug check for writing `next` while it's full
 catches one that doesn't.
 
+A join's completion (`TH_JOIN`) is out of line in SLOT, because it runs everything
+that follows and every child may be the one to reach it. Inlined
+(`TH_JOIN_INLINE=1`), nested `when_any`s ran Clang out of memory.
+
 `TH_TAIL=1` works as for DEFER: an erased function takes `next` and jumps to it.
 `TH_PUSH=1` measures the alternative to `next`, the front of the driver's list,
 with a node in each boundary's record.

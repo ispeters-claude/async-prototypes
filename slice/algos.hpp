@@ -1023,6 +1023,9 @@ struct when_all_op {
         if (count.fetch_sub(1, std::memory_order_acq_rel) != 1) {
             return no_operation{};
         }
+        return arrived(TH_PASS);
+    }
+    TH_JOIN arrive_t arrived(TH_DRIVER) noexcept {
         on_stop.reset(); // before completing: the parent may destroy *this
         if constexpr (!types::has_values) {
             // state can't be none: some child can't complete with a value
@@ -1302,6 +1305,9 @@ struct when_any_op {
         if (count.fetch_sub(k, std::memory_order_acq_rel) != k) {
             return no_operation{};
         }
+        return arrived(TH_PASS);
+    }
+    TH_JOIN arrive_t arrived(TH_DRIVER) noexcept {
         on_stop.reset(); // before completing: the parent may destroy *this
         if (winner < 0) {
             return later<set_stopped_t()>(rcvr TH_AND_PASS);
