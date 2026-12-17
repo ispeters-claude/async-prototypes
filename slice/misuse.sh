@@ -17,7 +17,7 @@ export ASAN_OPTIONS=detect_stack_use_after_return=0
 build() { "$CXX" -std=c++26 "$@" ${FLAGS:-} -isystem "$STDEXEC" -I"$DIR" "$DIR/misuse.cpp"; }
 field() { sed -n 's/.*depth=//p' "$1"; }
 
-for m in ${MISTAKES:-0 11 12 13 21 22 31 32 41 42 51 61 71 72 73 74}; do
+for m in ${MISTAKES:-0 11 12 13 21 22 23 24 31 32 41 42 43 51 61 63 64 71 72 73 74}; do
   for mode in ${MODES:-4 5}; do
     case $m.$mode in 7[123].4|74.5) continue ;; esac
     d="-DTH_MODE=$mode -DMISTAKE=$m"

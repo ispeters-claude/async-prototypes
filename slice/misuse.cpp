@@ -11,12 +11,17 @@
 //   13  a gate's release calls the next waiter instead of deferring it
 //   21  one branch of a completion forgets its successor
 //   22  a completion makes the right call, and drops what it returns
+//   23  one branch says that nothing follows, when something does
+//   24  a completion goes into a variable that nothing returns
 //   31  a step names two successors, both typed
 //   32  a step names two successors, both erased
 //   41  a launcher ignores what its first child leaves; both leave something
 //   42  the same, where only the first does
+//   43  a launcher keeps what each start returns in one variable
 //   51  a loop runs each lap on a driver of its own
 //   61  an operation touches itself after handing over its successor
+//   63  a step returns what starting a local operation returned
+//   64  a step completes while it holds a lock that its successor takes
 //   71  a step in the middle takes no deferrer, and passes none
 //   72  it takes one, but not the loops it's inside of
 //   73  it passes a new driver_ref, without them
@@ -27,6 +32,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 #ifndef MISTAKE
@@ -50,6 +56,13 @@ int                    g_laps = 0;
         g_low = a;
     }
 }
+#if MISTAKE == 64
+std::mutex g_lock;
+void       hung() noexcept {
+    std::puts("HANGS");
+    std::exit(0);
+}
+#endif
 } // namespace
 
 // Completes inline.
@@ -122,41 +135,44 @@ struct loop_op {
     }
 #if PUSHING
     #if MISTAKE == 0
-    void laps(child_t& c, auto d) noexcept {
-        void* asked;
-        do {
-            asked = nullptr;
-            c.start(d.template within<loop_op>(asked));
-        } while (asked != nullptr);
+    passed_on laps(child_t& c, auto d) noexcept {
+        for (;;) {
+            void*     asked  = nullptr;
+            passed_on passed = c.start(d.template within<loop_op>(asked));
+            if (asked == nullptr) {
+                return passed;
+            }
+        }
     }
     #endif
-    void start(auto d) & noexcept {
+    passed_on start(auto d) & noexcept {
     #if MISTAKE == 0
-        laps(fresh(), d);
+        return laps(fresh(), d);
     #elif MISTAKE == 51
         th::run_start(fresh());
+        return no_operation{};
     #else
-        fresh().start(d);
+        return fresh().start(d);
     #endif
     }
     template <class D>
-    void done(D d) noexcept {
+    passed_on done(D d) noexcept {
         op.reset();
         if (--left == 0) {
-            later<set_value_t()>(rcvr, d);
-            return;
+            return later<set_value_t()>(rcvr, d);
         }
         child_t& c = fresh();
     #if MISTAKE == 0
         if constexpr (D::template inside<loop_op>) {
-            d.template ask<loop_op>(&c);
+            return d.template ask<loop_op>(&c);
         } else {
-            laps(c, d);
+            return laps(c, d);
         }
     #elif MISTAKE == 51
         th::run_start(c);
+        return no_operation{};
     #else
-        c.start(d); // as C++26 would
+        return c.start(d); // as C++26 would
     #endif
     }
 #else
@@ -201,29 +217,46 @@ struct middle_op {
           op(th::connect(std::move(c), base_rcvr<middle_op, R>{this})) {}
 #if PUSHING
     #if MISTAKE == 71
-    void start() & noexcept { op.start(); }
+    passed_on start() & noexcept { return op.start(); }
     #elif MISTAKE == 72
-    void start(driver_ref<> d) & noexcept { op.start(d); }
+    passed_on start(driver_ref<> d) & noexcept { return op.start(d); }
     #elif MISTAKE == 73
-    void start(auto d) & noexcept { op.start(driver_ref<>(d.erased())); }
+    passed_on start(auto d) & noexcept { return op.start(driver_ref<>(d.erased())); }
     #else
-    void start(auto d) & noexcept { op.start(d); }
+    passed_on start(auto d) & noexcept { return op.start(d); }
     #endif
-    void done(auto d) noexcept {
+    passed_on done(auto d) noexcept {
     #if MISTAKE == 21
         if (n == 0) {
-            later<set_value_t()>(rcvr, d);
+            return later<set_value_t()>(rcvr, d);
         }
     #elif MISTAKE == 22
+        (void)n;
         rcvr.template complete<set_value_t()>();
+        return no_operation{};
+    #elif MISTAKE == 23
+        if (n == 0) {
+            return later<set_value_t()>(rcvr, d);
+        }
+        return no_operation{};
+    #elif MISTAKE == 24
+        auto passed = later<set_value_t()>(rcvr, d);
+        return no_operation{};
     #elif MISTAKE == 31 || MISTAKE == 32
         later<set_value_t()>(rcvr, d);
-        later<set_value_t()>(rcvr, d);
+        return later<set_value_t()>(rcvr, d);
     #elif MISTAKE == 61
-        later<set_value_t()>(rcvr, d);
+        passed_on passed = later<set_value_t()>(rcvr, d);
         ++mine;
+        return passed;
+    #elif MISTAKE == 64
+        std::unique_lock lock(g_lock, std::try_to_lock);
+        if (!lock) {
+            hung();
+        }
+        return later<set_value_t()>(rcvr, d);
     #else
-        later<set_value_t()>(rcvr, d);
+        return later<set_value_t()>(rcvr, d);
     #endif
     }
 #else
@@ -243,6 +276,14 @@ struct middle_op {
         #elif MISTAKE == 22
         later<set_value_t()>(rcvr);
         return {};
+        #elif MISTAKE == 23
+        if (n == 0) {
+            return later<set_value_t()>(rcvr);
+        }
+        return {};
+        #elif MISTAKE == 24
+        auto h = later<set_value_t()>(rcvr);
+        return {};
         #elif MISTAKE == 31 || MISTAKE == 32
         later<set_value_t()>(rcvr);
         return later<set_value_t()>(rcvr);
@@ -250,6 +291,12 @@ struct middle_op {
         auto h = later<set_value_t()>(rcvr);
         ++mine;
         return h;
+        #elif MISTAKE == 64
+        std::unique_lock lock(g_lock, std::try_to_lock);
+        if (!lock) {
+            hung();
+        }
+        return later<set_value_t()>(rcvr);
         #else
         return later<set_value_t()>(rcvr);
         #endif
@@ -274,6 +321,19 @@ struct freeing_op {
     }
 };
 
+// ---- starts a child that lives on the machine stack ------------------------------
+template <class Child, class R>
+struct local_op {
+    Child child;
+    R     rcvr;
+    local_op(Child c, int, R r) noexcept : child(c), rcvr(std::move(r)) {}
+    auto start(TH_DRIVER) & noexcept {
+        auto op = th::connect(Child(child), base_rcvr<local_op, R>{this});
+        return th::start(op TH_AND_PASS);
+    }
+    auto done(TH_DRIVER) noexcept { return later<set_value_t()>(rcvr TH_AND_PASS); }
+};
+
 // ---- starts two children, and completes when both have -----------------------------
 template <class Child, class R>
 struct both_op {
@@ -292,20 +352,37 @@ struct both_op {
           a(th::connect(first_t{c}, base_rcvr<both_op, R>{this})),
           b(th::connect(second_t{c}, base_rcvr<both_op, R>{this})) {}
 #if PUSHING
-    void start(auto d) & noexcept {
-        a.start(d);
-        b.start(d);
+    #if MISTAKE == 43
+    passed_on start(auto d) & noexcept {
+        passed_on passed = a.start(d);
+        passed           = b.start(d);
+        return passed;
     }
-    void done(auto d) noexcept {
+    #else
+    passed_on start(auto d) & noexcept {
+        a.start(d);
+        return b.start(d);
+    }
+    #endif
+    passed_on done(auto d) noexcept {
         if (--left == 0) {
-            later<set_value_t()>(rcvr, d);
+            return later<set_value_t()>(rcvr, d);
         }
+        return no_operation{};
     }
 #else
+    #if MISTAKE == 43
+    erased_handle start() & noexcept {
+        erased_handle h = th::start(a);
+        h               = th::start(b);
+        return h;
+    }
+    #else
     erased_handle start() & noexcept {
         th::start(a);
         return th::start(b);
     }
+    #endif
     erased_handle done() noexcept {
         if (--left == 0) {
             return later<set_value_t()>(rcvr);
@@ -331,25 +408,26 @@ struct holding_op {
           gate(&the_gate),
           op(th::connect(std::move(c), base_rcvr<holding_op, R>{this})) {}
 #if PUSHING
-    void start(auto d) & noexcept {
+    passed_on start(auto d) & noexcept {
         waiting.then = operation_handle<decltype(op)>(&op);
         if (gate->acquire(waiting)) {
-            op.start(d);
+            return op.start(d);
         }
+        return no_operation{};
     }
-    void done(auto d) noexcept {
+    passed_on done(auto d) noexcept {
         serial_gate::waiter* w = gate->release();
         if (w == nullptr) {
-            later<set_value_t()>(rcvr, d);
-            return;
+            return later<set_value_t()>(rcvr, d);
         }
     #if MISTAKE == 13
-        w->then(d.erased());
-        later<set_value_t()>(rcvr, d);
+        (void)w->then(d.erased());
+        return later<set_value_t()>(rcvr, d);
     #else
         waiting.then = erased_handle(rcvr.template complete<set_value_t()>());
         d.push_front(*w);
         d.push_back(waiting);
+        return no_operation{};
     #endif
     }
 #else
@@ -483,11 +561,15 @@ int main(int argc, char** argv) {
     return run_gate(n, leaf{});
 #elif MISTAKE == 74
     return run_gate(n, algorithm<middle_op, leaf>{});
-#elif MISTAKE == 21 || MISTAKE == 22 || MISTAKE == 31
+#elif MISTAKE == 63
+    return run_one(algorithm<local_op, algorithm<middle_op, leaf>>{{{}, 1}, 1}, 1);
+#elif MISTAKE == 64
+    return run_one(algorithm<middle_op, algorithm<middle_op, leaf>>{{{}, 1}, 1}, 1);
+#elif (MISTAKE >= 21 && MISTAKE <= 24) || MISTAKE == 31
     return run_one(algorithm<middle_op, leaf>{{}, 1}, 1);
 #elif MISTAKE == 32
     return run_one(erase_boundary(algorithm<middle_op, leaf>{{}, 1}), 1);
-#elif MISTAKE == 41 || MISTAKE == 42
+#elif MISTAKE >= 41 && MISTAKE <= 43
     return run_one(algorithm<both_op, leaf>{}, 2);
 #elif MISTAKE == 61
     return run_one(algorithm<freeing_op, algorithm<middle_op, leaf>>{}, 1);
